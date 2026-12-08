@@ -4480,6 +4480,115 @@ void MaaHubWindow::draw_edit_schedule_overlay() {
     }
 }
 
+// ---------------------------------------------------------------- 定时计划页：分组与排序
+// 展示口径（不改调度语义）：按执行器分组，组顺序沿用执行器列表；组内按「下一次执行
+// 时间」升序，未启用的计划排在组内末尾。时间算法与 hub::Hub::schedule_due_slot 对齐
+// （精确到分钟、weekdays 为空=每天），只用于显示，不参与触发判定。
+static bool sched_parse_hhmm(const std::string& s, int& h, int& m) {
+    size_t col = s.find(':');
+    if (col == std::string::npos || col == 0 || col + 1 >= s.size()) return false;
+    try {
+        h = std::stoi(s.substr(0, col));
+        m = std::stoi(s.substr(col + 1));
+    } catch (...) {
+        return false;
+    }
+    return h >= 0 && h <= 23 && m >= 0 && m <= 59;
+}
+
+static std::vector<int> sched_slot_minutes(const mj::Value& e) {
+    std::vector<int> out;
+    if (auto* ts = e.find("times"); ts && ts->is_array()) {
+        for (const auto& t : ts->items()) {
+            int h = -1, m = -1;
+            if (sched_parse_hhmm(t.as_string(), h, m)) out.push_back(h * 60 + m);
+        }
+    }
+    if (out.empty()) {
+        int h = (int)e.get_int("hour", -1), m = (int)e.get_int("min", -1);
+        if (h >= 0 && h <= 23 && m >= 0 && m <= 59) out.push_back(h * 60 + m);
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+static bool sched_day_allowed(const mj::Value& e, int wday) {
+    if (auto* wd = e.find("weekdays"); wd && wd->is_array() && !wd->items().empty()) {
+        for (const auto& d : wd->items())
+            if ((int)d.as_int(-1) == wday) return true;
+        return false;
+    }
+    return true;
+}
+
+// now 之后最近的一次触发时刻（含跨天）。未启用或无有效时段返回 false。
+static bool sched_next_run(const mj::Value& e, const SYSTEMTIME& now, SYSTEMTIME& out) {
+    if (!e.get_bool("enabled", false)) return false;
+    const std::vector<int> slots = sched_slot_minutes(e);
+    if (slots.empty()) return false;
+    const int cur = (int)now.wHour * 60 + (int)now.wMinute;
+    FILETIME ft;
+    if (!SystemTimeToFileTime(&now, &ft)) return false;
+    ULARGE_INTEGER base;
+    base.LowPart = ft.dwLowDateTime;
+    base.HighPart = ft.dwHighDateTime;
+    for (int off = 0; off <= 7; ++off) {
+        if (!sched_day_allowed(e, ((int)now.wDayOfWeek + off) % 7)) continue;
+        for (int slot : slots) {
+            if (off == 0 && slot <= cur) continue;   // 今天该时刻已过（含当前这一分钟）
+            ULARGE_INTEGER cand;
+            cand.QuadPart = base.QuadPart + (ULONGLONG)off * 864000000000ULL;
+            FILETIME cf;
+            cf.dwLowDateTime = cand.LowPart;
+            cf.dwHighDateTime = cand.HighPart;
+            SYSTEMTIME day;
+            if (!FileTimeToSystemTime(&cf, &day)) continue;
+            day.wHour = (WORD)(slot / 60);
+            day.wMinute = (WORD)(slot % 60);
+            day.wSecond = 0;
+            day.wMilliseconds = 0;
+            out = day;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool sched_same_day(const SYSTEMTIME& a, const SYSTEMTIME& b) {
+    return a.wYear == b.wYear && a.wMonth == b.wMonth && a.wDay == b.wDay;
+}
+
+static bool sched_is_day_after(const SYSTEMTIME& t, const SYSTEMTIME& now) {
+    FILETIME ft;
+    if (!SystemTimeToFileTime(&now, &ft)) return false;
+    ULARGE_INTEGER u;
+    u.LowPart = ft.dwLowDateTime;
+    u.HighPart = ft.dwHighDateTime;
+    u.QuadPart += 864000000000ULL;
+    FILETIME cf;
+    cf.dwLowDateTime = u.LowPart;
+    cf.dwHighDateTime = u.HighPart;
+    SYSTEMTIME nd;
+    if (!FileTimeToSystemTime(&cf, &nd)) return false;
+    return sched_same_day(t, nd);
+}
+
+static std::wstring sched_hhmm(int minutes) {
+    wchar_t buf[8];
+    swprintf(buf, 8, L"%02d:%02d", minutes / 60, minutes % 60);
+    return buf;
+}
+
+static std::wstring sched_when_label(const SYSTEMTIME& t, const SYSTEMTIME& now) {
+    const std::wstring hhmm = sched_hhmm((int)t.wHour * 60 + (int)t.wMinute);
+    if (sched_same_day(t, now)) return L"今天 " + hhmm;
+    if (sched_is_day_after(t, now)) return L"明天 " + hhmm;
+    wchar_t buf[24];
+    swprintf(buf, 24, L"%d/%d ", (int)t.wMonth, (int)t.wDay);
+    return std::wstring(buf) + hhmm;
+}
+
 void MaaHubWindow::page_schedules(RECT content) {
     mj::Value snap;
     {
@@ -4490,156 +4599,316 @@ void MaaHubWindow::page_schedules(RECT content) {
     RECT bar{ content.left, content.top, content.right, content.top + 42 };
     gui_.panel(bar);
     int bx = bar.left + 10;
-    if (gui_.button("sched-new", { bx, bar.top + 7, bx + 104, bar.top + 34 }, L"\uff0b \u65b0\u5efa\u5b9a\u65f6", 1)) {
+    if (gui_.button("sched-new", { bx, bar.top + 7, bx + 104, bar.top + 34 }, L"＋ 新建定时", 1)) {
         open_edit_schedule(nullptr, selected_exec_);
     }
     bx += 112;
     int fh = gui_.option_strip("sched-filter", { bx, bar.top + 7, (std::min)((int)bar.right - 10, bx + 240), bar.top + 34 },
-                               { L"\u5168\u90e8", L"\u5df2\u542f\u7528", L"MAA", L"End" }, sched_filter_);
+                               { L"全部", L"已启用", L"MAA", L"End" }, sched_filter_);
     if (fh >= 0) sched_filter_ = fh;
 
-    int y = bar.bottom + 8;
+    int y = bar.bottom + 6;
+    // 原面板标题里的说明保留为一行小字（沿用次级文字色，不新增样式）
+    gui_.text_clipped({ content.left + 4, y, content.right - 4, y + 18 },
+                      L"⏰ 按执行器分组，组内按下一次执行时间排序（分钟精确触发，忙时跳过）",
+                      gui_.theme.dim, gui_.font_small);
+    y += 22;
     {
         std::string notice;
         { std::lock_guard<std::mutex> lk(msg_mtx_); notice = core_msg_; }
         if (!notice.empty()) {
             gui_.text_clipped({ content.left + 4, y, content.right - 4, y + 18 },
                               gui::widen(notice),
-                              notice.find("\u5931\u8d25") != std::string::npos ? gui_.theme.err : gui_.theme.ok,
+                              notice.find("失败") != std::string::npos ? gui_.theme.err : gui_.theme.ok,
                               gui_.font_small);
             y += 22;
         }
     }
 
-    RECT panel{ content.left, y, content.right, content.bottom };
-    gui_.panel(panel, L"\u23f0 MaaHub \u7edf\u4e00\u5b9a\u65f6\u8ba1\u5212\uff08\u8bed\u4e49\u5bf9\u9f50 Core \u5b9a\u65f6\u5668\uff1a\u5206\u949f\u7cbe\u786e\u89e6\u53d1\uff0c\u5fd9\u65f6\u8df3\u8fc7\uff09");
+    SYSTEMTIME now;
+    GetLocalTime(&now);
 
-    std::vector<mj::Value> rows;
+    auto pass_filter = [&](const mj::Value& e) -> bool {
+        if (sched_filter_ == 1 && !e.get_bool("enabled", false)) return false;
+        if (sched_filter_ == 2 && e.get_str("kind", "") != "maa") return false;
+        if (sched_filter_ == 3 && e.get_str("kind", "") != "maaend") return false;
+        return true;
+    };
+    auto row_less = [&](const mj::Value& a, const mj::Value& b) -> bool {
+        const bool ae = a.get_bool("enabled", false), be = b.get_bool("enabled", false);
+        if (ae != be) return ae;   // 已启用的排在前面，暂停的排在组内末尾
+        SYSTEMTIME ta{}, tb{};
+        const bool va = sched_next_run(a, now, ta), vb = sched_next_run(b, now, tb);
+        if (va != vb) return va;
+        int cmp = 0;
+        if (va) {
+            if (ta.wYear != tb.wYear) cmp = ta.wYear < tb.wYear ? -1 : 1;
+            else if (ta.wMonth != tb.wMonth) cmp = ta.wMonth < tb.wMonth ? -1 : 1;
+            else if (ta.wDay != tb.wDay) cmp = ta.wDay < tb.wDay ? -1 : 1;
+            else if (ta.wHour != tb.wHour) cmp = ta.wHour < tb.wHour ? -1 : 1;
+            else if (ta.wMinute != tb.wMinute) cmp = ta.wMinute < tb.wMinute ? -1 : 1;
+        }
+        if (cmp != 0) return cmp < 0;
+        if (!va) {   // 暂停的计划没有「下次执行」，退回按设定时刻排序
+            const std::vector<int> sa = sched_slot_minutes(a), sb = sched_slot_minutes(b);
+            if (sa != sb) return sa < sb;
+        }
+        const std::string na = a.get_str("label", a.get_str("id", ""));
+        const std::string nb = b.get_str("label", b.get_str("id", ""));
+        if (na != nb) return na < nb;
+        return a.get_str("id", "") < b.get_str("id", "");
+    };
+
+    struct SchedGroup {
+        std::string id;
+        std::string kind;
+        std::string label;
+        std::vector<mj::Value> rows;
+        bool has_next = false;
+        SYSTEMTIME next{};
+    };
+    std::vector<SchedGroup> groups;
+    std::map<std::string, size_t> group_of;
+    if (auto* exs = snap.find("executors"); exs && exs->is_array()) {
+        for (const auto& e : exs->items()) {
+            const std::string eid = e.get_str("id", "");
+            if (eid.empty() || group_of.count(eid)) continue;
+            SchedGroup g;
+            g.id = eid;
+            g.kind = e.get_str("kind", "");
+            g.label = e.get_str("label", eid);
+            group_of[eid] = groups.size();
+            groups.push_back(std::move(g));
+        }
+    }
+    std::vector<SchedGroup> orphans;   // 执行器已不存在但计划还在
     if (auto* sc = snap.find("schedules"); sc && sc->is_object()) {
         if (auto* ent = sc->find("entries"); ent && ent->is_array()) {
             for (const auto& e : ent->items()) {
-                if (sched_filter_ == 1 && !e.get_bool("enabled", false)) continue;
-                if (sched_filter_ == 2 && e.get_str("kind", "") != "maa") continue;
-                if (sched_filter_ == 3 && e.get_str("kind", "") != "maaend") continue;
-                rows.push_back(e);
+                if (!pass_filter(e)) continue;
+                const std::string eid = e.get_str("exec_id", "");
+                auto it = group_of.find(eid);
+                if (it != group_of.end()) {
+                    groups[it->second].rows.push_back(e);
+                    continue;
+                }
+                SchedGroup* hit = nullptr;
+                for (auto& g : orphans)
+                    if (g.id == eid) { hit = &g; break; }
+                if (!hit) {
+                    orphans.push_back(SchedGroup{});
+                    hit = &orphans.back();
+                    hit->id = eid;
+                    hit->kind = e.get_str("kind", "");
+                    hit->label = e.get_str("label", eid);
+                }
+                hit->rows.push_back(e);
             }
         }
     }
+    for (auto& g : orphans) groups.push_back(std::move(g));
 
-    int ty = panel.top + 36;
-    int pw = panel.right - panel.left;
-    int cols[] = {
-        panel.left + pw * 2 / 100,
-        panel.left + pw * 8 / 100,
-        panel.left + pw * 34 / 100,
-        panel.left + pw * 52 / 100,
-        panel.left + pw * 66 / 100,
-        panel.left + pw * 81 / 100
-    };
-    const wchar_t* heads[] = { L"\u542f\u7528", L"\u6267\u884c\u5668", L"\u65f6\u6bb5", L"\u661f\u671f", L"\u7b56\u7565/\u4e0a\u6b21", L"\u64cd\u4f5c" };
-    for (int i = 0; i < 6; ++i) gui_.text(cols[i], ty, heads[i], gui_.theme.dim, gui_.font_small);
-    ty += 22;
-    gui_.fill({ panel.left + 12, ty - 4, panel.right - 12, ty - 3 }, gui_.theme.border);
+    std::vector<SchedGroup> shown;
+    shown.reserve(groups.size());
+    for (auto& g : groups) {
+        if (g.rows.empty()) continue;
+        std::sort(g.rows.begin(), g.rows.end(), row_less);
+        for (const auto& r : g.rows) {
+            SYSTEMTIME t{};
+            if (sched_next_run(r, now, t)) {
+                g.next = t;
+                g.has_next = true;
+                break;
+            }
+        }
+        shown.push_back(std::move(g));
+    }
 
     auto fmt_weekdays = [](const mj::Value* wd) -> std::wstring {
-        if (!wd || !wd->is_array() || wd->items().size() >= 7 || wd->items().empty()) return L"\u6bcf\u5929";
+        if (!wd || !wd->is_array() || wd->items().size() >= 7 || wd->items().empty()) return L"每天";
         bool has[7] = {};
         for (const auto& d : wd->items()) {
             int v = (int)d.as_int(-1);
             if (v >= 0 && v < 7) has[v] = true;
         }
-        if (has[1] && has[2] && has[3] && has[4] && has[5] && !has[0] && !has[6]) return L"\u5de5\u4f5c\u65e5";
-        static const wchar_t* kW[] = { L"\u65e5", L"\u4e00", L"\u4e8c", L"\u4e09", L"\u56db", L"\u4e94", L"\u516d" };
+        if (has[1] && has[2] && has[3] && has[4] && has[5] && !has[0] && !has[6]) return L"工作日";
+        static const wchar_t* kW[] = { L"日", L"一", L"二", L"三", L"四", L"五", L"六" };
         std::wstring out;
         for (int i = 0; i < 7; ++i) {
             if (!has[i]) continue;
             if (!out.empty()) out += L" ";
             out += kW[i];
         }
-        return out.empty() ? L"\u6bcf\u5929" : out;
+        return out.empty() ? L"每天" : out;
     };
 
+    const int gap = 10;
+    const int pad = 12;
+    const int head_h = 40;
+    const int colhead_h = 20;
     const int row_h = 38;
-    gui_.begin_scroll({ panel.left + 8, ty, panel.right - 8, panel.bottom - 10 },
-                      (int)rows.size() * row_h + 10, scroll_["sched-list"]);
-    int ry = ty + 4 - (int)scroll_["sched-list"];
-    if (rows.empty()) {
-        gui_.text(panel.left + 16, ry + 8,
-                  L"\u6682\u65e0\u5b9a\u65f6\u8ba1\u5212 \u2014 \u53ef\u70b9\u300c\uff0b \u65b0\u5efa\u5b9a\u65f6\u300d\u6216\u5728\u6838\u5fc3\u9875\u5bfc\u5165\u914d\u7f6e",
+    const int card_pad_b = 8;
+
+    // 右侧预留滚动条宽度，避免卡片右缘被滚动条压住
+    const int view_right = (int)content.right - 10;
+    const int avail = view_right - (int)content.left;
+    const bool wide = avail >= 1120 && shown.size() > 1;   // 窄窗口自动退回单列
+    const int cols_n = wide ? 2 : 1;
+    const int card_w = (avail - gap * (cols_n - 1)) / cols_n;
+
+    std::vector<int> heights;
+    heights.reserve(shown.size());
+    for (const auto& g : shown) {
+        const bool collapsed = sched_collapsed_.count(g.id) > 0;
+        heights.push_back(collapsed ? head_h
+                                    : head_h + colhead_h + (int)g.rows.size() * row_h + card_pad_b);
+    }
+
+    int total = 4;
+    for (size_t i = 0; i < shown.size(); i += (size_t)cols_n) {
+        int band = 0;
+        for (int k = 0; k < cols_n && i + (size_t)k < shown.size(); ++k)
+            band = (std::max)(band, heights[i + (size_t)k]);
+        total += band + gap;
+    }
+    if (shown.empty()) total = 60;
+
+    RECT view{ content.left, y, view_right, content.bottom };
+    gui_.begin_scroll(view, total, scroll_["sched-list"]);
+    int gy = view.top + 4 - (int)scroll_["sched-list"];
+
+    if (shown.empty()) {
+        gui_.text(content.left + 16, gy + 8,
+                  L"暂无定时计划 — 可点「＋ 新建定时」或在核心页导入配置",
                   gui_.theme.dim, gui_.font_small);
     }
-    for (const auto& r : rows) {
-        if (ry + row_h < ty) { ry += row_h; continue; }
-        if (!gui_.row_fully_visible(ry, row_h)) break;
-        std::string sid = r.get_str("id", "");
-        bool en = r.get_bool("enabled", false);
-        CheckState st = en ? CheckState::On : CheckState::Off;
-        if (gui_.checkbox3(("sch-en-" + sid).c_str(), { cols[0], ry + 6, cols[0] + 28, ry + 28 }, L"", st)) {
-            bool nv = (st == CheckState::On);
-            post_action([this, sid, nv] {
-                hub_->toggle_schedule(sid, nv);
-                refresh_snapshot();
-            }, "\u5207\u6362\u5b9a\u65f6");
-        }
 
-        std::string kind = r.get_str("kind", "");
-        std::string lbl = r.get_str("label", r.get_str("exec_id", ""));
-        gui_.text_clipped({ cols[1], ry + 6, cols[2] - 8, ry + 28 },
-                          gui::widen((kind == "maa" ? "[MAA] " : "[End] ") + lbl),
-                          gui_.theme.text, gui_.font_small);
+    for (size_t i = 0; i < shown.size(); i += (size_t)cols_n) {
+        int band = 0;
+        for (int k = 0; k < cols_n && i + (size_t)k < shown.size(); ++k)
+            band = (std::max)(band, heights[i + (size_t)k]);
+        for (int k = 0; k < cols_n && i + (size_t)k < shown.size(); ++k) {
+            const SchedGroup& g = shown[i + (size_t)k];
+            const int cx0 = content.left + k * (card_w + gap);
+            RECT card{ cx0, gy, cx0 + card_w, gy + heights[i + (size_t)k] };
+            if (card.bottom < view.top || card.top > view.bottom) continue;
+            gui_.round_rect(card, gui_.theme.card_bg, gui_.theme.border, 4);
 
-        std::string tstr;
-        if (auto* ts = r.find("times"); ts && ts->is_array()) {
-            for (const auto& t : ts->items()) {
-                if (!tstr.empty()) tstr += ", ";
-                tstr += t.as_string();
+            const int cx = card.left + pad;
+            const int cr = card.right - pad;
+            gui_.text_clipped({ cx, card.top + 8, cr - 22, card.top + 27 },
+                              gui::widen((g.kind == "maa" ? "[MAA] " : "[End] ") + g.label),
+                              gui_.theme.text, gui_.font_bold);
+            int en_count = 0;
+            for (const auto& r : g.rows)
+                if (r.get_bool("enabled", false)) ++en_count;
+            std::wstring meta = std::to_wstring(en_count) + L" 个启用";
+            if (g.has_next) meta += L" · 下次 " + sched_when_label(g.next, now);
+            gui_.text_clipped({ cx, card.top + 23, cr - 22, card.top + 39 }, meta, gui_.theme.dim,
+                              gui_.font_small);
+
+            const bool collapsed = sched_collapsed_.count(g.id) > 0;
+            RECT tog{ cr - 16, card.top + 12, cr, card.top + 28 };
+            gui_.icon_chevron(tog, gui_.theme.dim, !collapsed);
+            if (gui_.click_in(tog)) {
+                if (collapsed) sched_collapsed_.erase(g.id);
+                else sched_collapsed_.insert(g.id);
+                continue;
+            }
+            if (collapsed) continue;
+
+            const int inner = cr - cx;
+            const int x_time = cx + 30;
+            const int w_time = inner * 26 / 100;
+            const int x_wd = x_time + w_time;
+            const int w_wd = inner * 20 / 100;
+            const int x_last = x_wd + w_wd;
+            const int w_last = inner * 24 / 100;
+            const int x_act = x_last + w_last;
+
+            int hy = card.top + head_h;
+            gui_.text(cx, hy, L"启用", gui_.theme.dim, gui_.font_small);
+            gui_.text(x_time, hy, L"时段", gui_.theme.dim, gui_.font_small);
+            gui_.text(x_wd, hy, L"星期", gui_.theme.dim, gui_.font_small);
+            gui_.text_clipped({ x_last, hy, x_act - 4, hy + 16 }, L"上次", gui_.theme.dim,
+                              gui_.font_small);
+            gui_.text_clipped({ x_act, hy, cr, hy + 16 }, L"操作", gui_.theme.dim, gui_.font_small);
+            gui_.fill({ cx, hy + 17, cr, hy + 18 }, gui_.theme.border);
+
+            int ry = hy + colhead_h + 2;
+            for (const auto& r : g.rows) {
+                if (ry + row_h < view.top || ry > view.bottom) { ry += row_h; continue; }
+                std::string sid = r.get_str("id", "");
+                bool en = r.get_bool("enabled", false);
+                CheckState st = en ? CheckState::On : CheckState::Off;
+                if (gui_.checkbox3(("sch-en-" + sid).c_str(), { cx, ry + 6, cx + 28, ry + 28 }, L"", st)) {
+                    bool nv = (st == CheckState::On);
+                    post_action([this, sid, nv] {
+                        hub_->toggle_schedule(sid, nv);
+                        refresh_snapshot();
+                    }, "切换定时");
+                }
+
+                std::string tstr;
+                if (auto* ts = r.find("times"); ts && ts->is_array()) {
+                    for (const auto& t : ts->items()) {
+                        if (!tstr.empty()) tstr += ", ";
+                        tstr += t.as_string();
+                    }
+                }
+                if (tstr.empty()) {
+                    char buf[8];
+                    snprintf(buf, sizeof(buf), "%02d:%02d", (int)r.get_int("hour", 0), (int)r.get_int("min", 0));
+                    tstr = buf;
+                }
+                SYSTEMTIME nxt{};
+                const bool has_next = sched_next_run(r, now, nxt);
+                gui_.text_clipped({ x_time, ry + 4, x_wd - 6, ry + 22 }, gui::widen(tstr),
+                                  gui_.theme.primary, gui_.font_small);
+                const std::wstring next_txt = has_next ? sched_when_label(nxt, now) : std::wstring(L"暂停");
+                gui_.text_clipped({ x_time, ry + 20, x_wd - 6, ry + 36 }, next_txt,
+                                  has_next ? gui_.theme.dim : gui_.theme.faint, gui_.font_small);
+
+                gui_.text_clipped({ x_wd, ry + 4, x_last - 6, ry + 28 },
+                                  fmt_weekdays(r.find("weekdays")), gui_.theme.dim, gui_.font_small);
+
+                std::string meta_row;
+                if (r.get_bool("force_start", false)) meta_row += "强制 ";
+                if (r.get_bool("close_game_after", false)) meta_row += "关游 ";
+                if (r.get_str("last_run_status", "") == "skipped_busy") meta_row += "跳过 ";
+                std::string lr = r.get_str("last_run_date", "");
+                if (!lr.empty()) {
+                    std::string lrt = r.get_str("last_run_time", "");
+                    meta_row += lr.substr(lr.size() > 5 ? 5 : 0) + (lrt.empty() ? "" : (" " + lrt));
+                }
+                if (meta_row.empty()) meta_row = "—";
+                gui_.text_clipped({ x_last, ry + 4, x_act - 6, ry + 28 }, gui::widen(meta_row),
+                                  gui_.theme.dim, gui_.font_small);
+
+                int bw = ((cr - x_act) - 8) / 3;
+                if (bw < 26) bw = 26;
+                if (gui_.button(("sch-run-" + sid).c_str(), { x_act, ry + 4, x_act + bw, ry + 28 }, L"跑", 0)) {
+                    post_action([this, sid] {
+                        bool ok = hub_->run_schedule_now(sid);
+                        set_notice(ok ? "已触发定时任务序列" : "无法触发（执行器忙或任务列表为空）");
+                    }, "执行定时");
+                }
+                if (gui_.button(("sch-ed-" + sid).c_str(), { x_act + bw + 4, ry + 4, x_act + bw * 2 + 4, ry + 28 }, L"编", 0)) {
+                    open_edit_schedule(&r);
+                }
+                if (gui_.button(("sch-del-" + sid).c_str(), { x_act + bw * 2 + 8, ry + 4, x_act + bw * 3 + 8, ry + 28 }, L"删", 2)) {
+                    post_action([this, sid] {
+                        hub_->remove_schedule(sid);
+                        refresh_snapshot();
+                        set_notice("已删除定时计划");
+                    }, "删除定时");
+                }
+
+                gui_.fill({ cx, ry + row_h - 2, cr, ry + row_h - 1 }, gui_.theme.row_alt);
+                ry += row_h;
             }
         }
-        if (tstr.empty()) {
-            char buf[8];
-            snprintf(buf, sizeof(buf), "%02d:%02d", (int)r.get_int("hour", 0), (int)r.get_int("min", 0));
-            tstr = buf;
-        }
-        gui_.text_clipped({ cols[2], ry + 6, cols[3] - 8, ry + 28 },
-                          gui::widen(tstr), gui_.theme.primary, gui_.font_small);
-
-        gui_.text_clipped({ cols[3], ry + 6, cols[4] - 8, ry + 28 },
-                          fmt_weekdays(r.find("weekdays")), gui_.theme.dim, gui_.font_small);
-
-        std::string meta;
-        if (r.get_bool("force_start", false)) meta += "\u5f3a\u5236 ";
-        if (r.get_bool("close_game_after", false)) meta += "\u5173\u6e38 ";
-        if (r.get_str("last_run_status", "") == "skipped_busy") meta += "\u8df3\u8fc7 ";
-        std::string lr = r.get_str("last_run_date", "");
-        if (!lr.empty()) {
-            std::string lrt = r.get_str("last_run_time", "");
-            meta += lr.substr(lr.size() > 5 ? 5 : 0) + (lrt.empty() ? "" : (" " + lrt));
-        }
-        if (meta.empty()) meta = "\u2014";
-        gui_.text_clipped({ cols[4], ry + 6, cols[5] - 8, ry + 28 },
-                          gui::widen(meta), gui_.theme.dim, gui_.font_small);
-
-        int ax = cols[5];
-        int bw = ((panel.right - 12 - ax) - 8) / 3;
-        if (bw < 28) bw = 28;
-        if (gui_.button(("sch-run-" + sid).c_str(), { ax, ry + 4, ax + bw, ry + 28 }, L"\u8dd1", 0)) {
-            post_action([this, sid] {
-                bool ok = hub_->run_schedule_now(sid);
-                set_notice(ok ? "\u5df2\u89e6\u53d1\u5b9a\u65f6\u4efb\u52a1\u5e8f\u5217" : "\u65e0\u6cd5\u89e6\u53d1\uff08\u6267\u884c\u5668\u5fd9\u6216\u4efb\u52a1\u5217\u8868\u4e3a\u7a7a\uff09");
-            }, "\u6267\u884c\u5b9a\u65f6");
-        }
-        if (gui_.button(("sch-ed-" + sid).c_str(), { ax + bw + 4, ry + 4, ax + bw * 2 + 4, ry + 28 }, L"\u7f16", 0)) {
-            open_edit_schedule(&r);
-        }
-        if (gui_.button(("sch-del-" + sid).c_str(), { ax + bw * 2 + 8, ry + 4, ax + bw * 3 + 8, ry + 28 }, L"\u5220", 2)) {
-            post_action([this, sid] {
-                hub_->remove_schedule(sid);
-                refresh_snapshot();
-                set_notice("\u5df2\u5220\u9664\u5b9a\u65f6\u8ba1\u5212");
-            }, "\u5220\u9664\u5b9a\u65f6");
-        }
-        ry += row_h;
-        gui_.fill({ panel.left + 12, ry - 3, panel.right - 12, ry - 2 }, gui_.theme.row_alt);
+        gy += band + gap;
     }
     gui_.end_scroll();
 }

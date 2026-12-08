@@ -202,6 +202,7 @@ private:
 
     // 统一 MaaHub 定时计划页与编辑弹窗
     int sched_filter_ = 0;            // 0=全部 1=已启用 2=MAA 3=MaaEnd
+    std::set<std::string> sched_collapsed_;   // 定时页里折叠起来的执行器分组
     bool show_edit_sched_ = false;
     std::string edit_sched_id_;
     int edit_sched_exec_idx_ = 0;
