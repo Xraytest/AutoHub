@@ -21,6 +21,7 @@
 #include "accounts.hpp"
 #include "adapters/adapter.hpp"
 #include "core_manager.hpp"
+#include "emulator_manager.hpp"
 #include "json.hpp"
 #include "planner.hpp"
 #include "settings.hpp"
@@ -95,6 +96,7 @@ struct ExecutorEntry {
     std::string label;
     std::string account_id;
     std::string core_id;
+    std::string emulator_id;
     bool enabled = true;
     double created_at = 0;
     mj::Value config = mj::Value::object();   // worker 配置
@@ -114,6 +116,7 @@ struct ExecutorEntry {
         v.set("label", label);
         v.set("account_id", account_id);
         v.set("core_id", core_id);
+        if (!emulator_id.empty()) v.set("emulator_id", emulator_id);
         v.set("enabled", enabled);
         v.set("created_at", created_at);
         if (connect.is_object() && !connect.members().empty()) v.set("connect", connect);
@@ -126,6 +129,7 @@ struct ExecutorEntry {
         e.label = v.get_str("label", "");
         e.account_id = v.get_str("account_id", "");
         e.core_id = v.get_str("core_id", "");
+        e.emulator_id = v.get_str("emulator_id", "");
         e.enabled = v.get_bool("enabled", true);
         e.created_at = v.get_int("created_at", 0);
         if (auto* c = v.find("connect"); c && c->is_object()) e.connect = *c;
@@ -142,6 +146,8 @@ public:
         accounts_ = std::make_unique<AccountStore>(state_dir);
         cores_ = std::make_unique<CoreManager>(state_dir,
                                                CoreManager::default_cores_root());
+        emulators_ = std::make_unique<EmulatorManager>(state_dir,
+                                                       EmulatorManager::default_emulators_root());
         settings_ = std::make_unique<SettingsStore>(state_dir);
         load_executors();
         load_task_params();
@@ -271,6 +277,7 @@ public:
     }
 
     bool update_executor(const std::string& id, const mj::Value& patch) {
+        bool emu_changed = false;
         {
             std::lock_guard<std::mutex> lk(mtx_);
             auto it = executors_.find(id);
@@ -278,10 +285,20 @@ public:
             if (patch.has("label")) it->second.label = patch.get_str("label", it->second.label);
             if (patch.has("account_id")) it->second.account_id = patch.get_str("account_id", "");
             if (patch.has("enabled")) it->second.enabled = patch.get_bool("enabled", true);
+            if (patch.has("emulator_id")) {
+                std::string next_emu = patch.get_str("emulator_id", "");
+                if (next_emu != it->second.emulator_id) {
+                    it->second.emulator_id = next_emu;
+                    emu_changed = true;
+                }
+            }
             CoreInfo latest = cores_->default_core(it->second.kind);
             if (!latest.id.empty()) it->second.core_id = latest.id;
             it->second.config = build_worker_config(it->second);
             save_executors_locked();
+        }
+        if (emu_changed && worker_of(id)) {
+            restart_worker(id);
         }
         return true;
     }
@@ -349,6 +366,39 @@ public:
     bool connect_executor(const std::string& id) {
         ExecutorEntry cur;
         if (get_executor(id, cur) && cur.kind == "maa") {
+            if (!cur.emulator_id.empty() && emulators_) {
+                emulators_->refresh_status();
+                EmulatorInstance inst;
+                if (emulators_->get(cur.emulator_id, inst) && !inst.adb_online) {
+                    auto log_emu = [&](const std::string& msg) {
+                        AdapterEvent ev;
+                        ev.app = "maa";
+                        ev.source = "hub";
+                        ev.category = "emulator";
+                        ev.what = msg;
+                        ev.raw = msg;
+                        on_worker_event(id, ev);
+                    };
+                    std::string err;
+                    if (inst.state != "starting") {
+                        if (!emulators_->start(cur.emulator_id, err)) {
+                            log_emu("托管模拟器启动失败: " + err);
+                        } else {
+                            log_emu("正在启动托管模拟器: " + inst.name + " (" + inst.adb_serial() + ")");
+                        }
+                    }
+                    if (err.empty()) {
+                        int wait_s = (int)cur.config.get_path_int("connect.emulator_wait_sec", 120);
+                        if (wait_s < 30) wait_s = 30;
+                        if (wait_s > 300) wait_s = 300;
+                        if (emulators_->wait_boot(cur.emulator_id, wait_s, err)) {
+                            log_emu("托管模拟器已就绪: " + inst.adb_serial());
+                        } else {
+                            log_emu("托管模拟器等待超时: " + err);
+                        }
+                    }
+                }
+            }
             std::string mode = cur.config.get_path_str("connect.mode", "win32");
             std::string addr = cur.config.get_path_str("adb.address", "");
             if (mode == "adb" && !addr.empty()) {
@@ -903,6 +953,10 @@ public:
         mj::Value cores = mj::Value::array();
         for (auto& c : cores_->list()) cores.push(c.to_json());
         v.set("cores", std::move(cores));
+        mj::Value emus = mj::Value::array();
+        for (auto& em : emulators_->list()) emus.push(em.to_json());
+        v.set("emulators", std::move(emus));
+        v.set("emulator_runtime", emulators_->runtime_status().to_json());
         v.set("plans", mj::Value::array());
         v.set("events", mj::Value::array());
         v.set("data", mj::Value::object());
@@ -966,6 +1020,10 @@ public:
         mj::Value cores = mj::Value::array();
         for (auto& c : cores_->list()) cores.push(c.to_json());
         v.set("cores", std::move(cores));
+        mj::Value emus = mj::Value::array();
+        for (auto& em : emulators_->list()) emus.push(em.to_json());
+        v.set("emulators", std::move(emus));
+        v.set("emulator_runtime", emulators_->runtime_status().to_json());
         v.set("plans", plans(50));
         mj::Value evs = mj::Value::array();
         for (auto& e : recent_events(200)) evs.push(e->to_json());
@@ -1784,6 +1842,8 @@ public:
 
     AccountStore& accounts() { return *accounts_; }
     CoreManager& cores() { return *cores_; }
+    EmulatorManager& emulators() { return *emulators_; }
+    const EmulatorManager& emulators() const { return *emulators_; }
     SettingsStore& settings() { return *settings_; }
     AppSettings app_settings() const { return settings_->get(); }
     // 保存设置后让 LLM 配置立即生效（llm_cfg_ 原先只在构造时读一次）
@@ -2198,6 +2258,21 @@ private:
         if (e.connect.is_object()) {
             for (auto& kv : e.connect.members()) conn.set(kv.first, kv.second);
         }
+        if (e.kind == "maa" && !e.emulator_id.empty() && emulators_) {
+            EmulatorInstance inst;
+            if (emulators_->get(e.emulator_id, inst)) {
+                conn.set("mode", "adb");
+                conn.set("adb_path", emulators_->adb_path());
+                conn.set("address", inst.adb_serial());
+                conn.set("config", "General");
+                if (conn.get_str("touch_mode", "").empty()) conn.set("touch_mode", "maatouch");
+                conn.set("emulator_launch", false);
+                conn.set("managed_emulator_id", e.emulator_id);
+            }
+        }
+        // 游戏包名透传：托管模拟器上要由 hub 预启动的游戏包（如 com.hypergryph.arknights）
+        std::string pkg = conn.get_str("package_name", "");
+        if (e.kind == "maa" && !pkg.empty()) wcfg.set("package_name", pkg);
         std::string mode = conn.get_str("mode", "win32");
         if (mode == "adb") {
             mj::Value adb = mj::Value::object();
@@ -2488,6 +2563,7 @@ private:
     mj::Value config_;
     std::unique_ptr<AccountStore> accounts_;
     std::unique_ptr<CoreManager> cores_;
+    std::unique_ptr<EmulatorManager> emulators_;
     std::unique_ptr<SettingsStore> settings_;
     LlmPlanner::Config llm_cfg_;
     AppSettings llm_proxy_;   // r24：chat 需要复用的代理/凭据快照

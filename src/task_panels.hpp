@@ -242,7 +242,10 @@ inline bool panel_startup(PanelCtx& c) {
     c.g.group_title(c.x, c.y, L"\u8d26\u53f7\u4e0e\u542f\u52a8");
     c.y += 16;
     pc_check(c, "account_name_set", L"\u8d26\u53f7\u5207\u6362",
-             L"\u542f\u7528\u540e\u6309\u6267\u884c\u5668\u7ed1\u5b9a\u7684\u8d26\u53f7\u81ea\u52a8\u5207\u6362");
+             L"\u542f\u7528\u540e\u6309\u4e0b\u65b9\u586b\u5199\u7684\u8d26\u53f7\u540d\u5207\u6362");
+    if (c.get_bool("account_name_set")) {
+        pc_text(c, "account_name", L"\u8d26\u53f7\u540d", L"\u767b\u5f55\u540d\u7247\u6bb5\uff08\u7559\u7a7a\u4e0d\u5207\u6362\uff09");
+    }
     pc_check(c, "start_game_enabled", L"\u662f\u5426\u542f\u52a8\u5ba2\u6237\u7aef");
     c.y += 4;
 

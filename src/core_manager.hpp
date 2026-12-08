@@ -685,6 +685,40 @@ public:
         return http_get(url, timeout_ms, settings, headers);
     }
 
+    static bool download_file(const std::string& url, const std::string& dest,
+                              std::atomic<int>* progress = nullptr,
+                              const AppSettings* settings = nullptr) {
+        return http_download(url, dest, progress, settings);
+    }
+
+    static bool extract_zip(const std::string& zip_path, const std::string& out_dir,
+                            DWORD timeout_ms = 600000) {
+        util::ensure_dir(out_dir);
+        std::wstring cmd = L"tar.exe -xf \"" + util::utf8_to_wide(zip_path) + L"\" -C \""
+                           + util::utf8_to_wide(out_dir) + L"\"";
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION pi{};
+        std::vector<wchar_t> cmdv(cmd.begin(), cmd.end());
+        cmdv.push_back(L'\0');
+        if (!CreateProcessW(nullptr, cmdv.data(), nullptr, nullptr, FALSE,
+                            CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+            return false;
+        }
+        DWORD wr = WaitForSingleObject(pi.hProcess, timeout_ms);
+        DWORD ec = 1;
+        if (wr == WAIT_TIMEOUT) {
+            TerminateProcess(pi.hProcess, 1);
+        } else {
+            GetExitCodeProcess(pi.hProcess, &ec);
+        }
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return wr == WAIT_OBJECT_0 && ec == 0;
+    }
+
     // ---------------------------------------------------------------- 拉取核心
     // 下载 zip → 校验 sha256 → tar 解包 → 定位程序目录 → 登记为新核心（可设为默认）
     // progress: 0~100；返回核心 id（失败返回空）
@@ -744,27 +778,7 @@ public:
         }
         set_stage("解压中");
         std::string out_dir = tmp + "\\extract";
-        util::ensure_dir(out_dir);
-        // 用 Windows 自带 tar 解包 zip
-        std::wstring cmd = L"tar.exe -xf \"" + util::utf8_to_wide(zip) + L"\" -C \""
-                           + util::utf8_to_wide(out_dir) + L"\"";
-        STARTUPINFOW si{};
-        si.cb = sizeof(si);
-        si.dwFlags = STARTF_USESHOWWINDOW;
-        si.wShowWindow = SW_HIDE;
-        PROCESS_INFORMATION pi{};
-        std::vector<wchar_t> cmdv(cmd.begin(), cmd.end());
-        cmdv.push_back(L'\0');
-        if (!CreateProcessW(nullptr, cmdv.data(), nullptr, nullptr, FALSE,
-                            CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-            return "";
-        }
-        WaitForSingleObject(pi.hProcess, 300000);
-        DWORD ec = 0;
-        GetExitCodeProcess(pi.hProcess, &ec);
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-        if (ec != 0) return "";
+        if (!extract_zip(zip, out_dir, 300000)) return "";
 
         set_stage("校验中");
         // 在解包目录中查找核心目录（可能在子目录里）

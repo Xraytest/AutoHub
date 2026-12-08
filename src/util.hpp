@@ -251,6 +251,7 @@ struct ProcHandle {
     HANDLE process = nullptr;
     HANDLE stdin_write = nullptr;   // 主进程写 -> worker 读
     HANDLE stdout_read = nullptr;   // worker 写 -> 主进程读
+    HANDLE stderr_read = nullptr;   // worker stderr 写 -> 主进程读（可选）
     bool alive() const {
         if (!process) return false;
         return WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
@@ -268,6 +269,7 @@ struct ProcHandle {
     void close_pipes() {
         if (stdin_write) { CloseHandle(stdin_write); stdin_write = nullptr; }
         if (stdout_read) { CloseHandle(stdout_read); stdout_read = nullptr; }
+        if (stderr_read) { CloseHandle(stderr_read); stderr_read = nullptr; }
     }
     void close() {
         close_pipes();
@@ -275,11 +277,13 @@ struct ProcHandle {
     }
 };
 
-// 启动子进程，stdin/stdout 重定向到管道，stderr 指向 NUL。
-// 不能直接继承父进程的 stderr：孩子会牵着父进程的输出句柄不放（SSH / 管道调用方
-// 等不到 EOF），而 worker 的诊断本来就写进 asst.log / maahub-crash.log。
+// 启动子进程，stdin/stdout/stderr 均重定向到管道（capture_stderr=true 时）。
+// stderr=false 时退回旧行为：指向 NUL。不能直接继承父进程的 stderr：孩子会牵着
+// 父进程的输出句柄不放（SSH / 管道调用方等不到 EOF），而 worker 的诊断本来就
+// 写进 asst.log / maahub-crash.log。
 inline bool spawn_process(const std::wstring& cmdline, const std::wstring& workdir,
-                          const std::wstring& env_block, ProcHandle& out) {
+                          const std::wstring& env_block, ProcHandle& out,
+                          bool capture_stderr = false) {
     SECURITY_ATTRIBUTES sa{ sizeof(sa), nullptr, TRUE };
     HANDLE in_read = nullptr, in_write = nullptr, out_read = nullptr, out_write = nullptr;
     if (!CreatePipe(&in_read, &in_write, &sa, 0)) return false;
@@ -290,9 +294,20 @@ inline bool spawn_process(const std::wstring& cmdline, const std::wstring& workd
     SetHandleInformation(in_write, HANDLE_FLAG_INHERIT, 0);
     SetHandleInformation(out_read, HANDLE_FLAG_INHERIT, 0);
 
+    HANDLE err_read = nullptr, err_write = nullptr;
+    if (capture_stderr) {
+        if (!CreatePipe(&err_read, &err_write, &sa, 0)) {
+            CloseHandle(in_read); CloseHandle(in_write);
+            CloseHandle(out_read); CloseHandle(out_write);
+            return false;
+        }
+        SetHandleInformation(err_read, HANDLE_FLAG_INHERIT, 0);
+    }
+
     HANDLE nul = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_WRITE, &sa,
                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     HANDLE use_err = (nul != nullptr && nul != INVALID_HANDLE_VALUE) ? nul : out_write;
+    if (capture_stderr && err_write) use_err = err_write;
 
     STARTUPINFOEXW si{};
     si.StartupInfo.cb = sizeof(si);
@@ -302,7 +317,7 @@ inline bool spawn_process(const std::wstring& cmdline, const std::wstring& workd
     si.StartupInfo.hStdError = use_err;
     si.StartupInfo.wShowWindow = SW_HIDE;
 
-    // 句柄白名单：只有这三个进得去子进程，父进程其余可继承句柄（包括它自己的
+    // 句柄白名单：只有这些进得去子进程，父进程其余可继承句柄（包括它自己的
     // stdout 管道）一律不带过去
     DWORD flags = CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW;
     LPPROC_THREAD_ATTRIBUTE_LIST attr = nullptr;
@@ -346,6 +361,8 @@ inline bool spawn_process(const std::wstring& cmdline, const std::wstring& workd
     if (!ok) {
         CloseHandle(in_write);
         CloseHandle(out_read);
+        if (err_write) CloseHandle(err_write);
+        if (err_read) CloseHandle(err_read);
         return false;
     }
     CloseHandle(pi.hThread);
@@ -353,6 +370,8 @@ inline bool spawn_process(const std::wstring& cmdline, const std::wstring& workd
     out.process = pi.hProcess;
     out.stdin_write = in_write;
     out.stdout_read = out_read;
+    out.stderr_read = err_read;
+    if (err_write) CloseHandle(err_write);
     return true;
 }
 
@@ -476,9 +495,7 @@ inline void ensure_dir(const std::string& path) {
 
 // ---------------- agent 子进程 stdout 排空 ----------------
 // CreatePipe 默认缓冲只有 ~4KB：子进程把 stdout 管道写满后，任何写入都会永久阻塞。
-// MaaEnd 的 dynamic_html_log 按官方客户端约定往 stdout 打 UI 日志（客户端持续排空），
-// hub 若只建管道不读，AutoEcoFarm 第 4 次倒计时即写满管道、整个 agent 冻成僵尸
-// （2026-11-18 / 11-21 两次实锤，docs/audit-20261123-daily-failures.md）。
+// MaaEnd 的 dynamic_html_log 会持续写 stdout；只建管道不读会让 agent 写满后阻塞。
 // 这里把 stdout_read 移交给后台线程持续排空落盘；ProcHandle 置空避免 close() 双重关闭。
 // 注意：worker_client 的 worker 子进程以 stdout 为 IPC 通道、自己在 read_loop 消费，
 // 绝不能用这个函数。
@@ -686,24 +703,35 @@ inline std::string trim_ascii(const std::string& s) {
     return s.substr(b, e - b + 1);
 }
 
-// 运行命令并捕获 stdout（无窗口；超时即杀）
-inline bool run_capture(const std::wstring& cmdline, std::string& out, DWORD max_wait_ms = 6000) {
+// 运行命令并捕获 stdout（可选同时捕获 stderr；无窗口；超时即杀）
+inline bool run_capture(const std::wstring& cmdline, std::string& out, DWORD max_wait_ms = 6000,
+                        std::string* err_out = nullptr) {
     ProcHandle p;
-    if (!spawn_process(cmdline, L"", L"", p)) return false;
+    if (!spawn_process(cmdline, L"", L"", p, err_out != nullptr)) return false;
     if (p.stdin_write) { CloseHandle(p.stdin_write); p.stdin_write = nullptr; }
     char buf[1024];
     DWORD t0 = GetTickCount();
-    for (;;) {
+    // 读一句：有数据就取走并置 got=true；管道关闭/出错 -> open=false
+    auto drain = [&](HANDLE h, std::string& sink, bool& open, bool& got) {
         DWORD avail = 0;
-        if (!PeekNamedPipe(p.stdout_read, nullptr, 0, nullptr, &avail, nullptr)) break;
-        if (avail == 0) {
-            if (GetTickCount() - t0 > max_wait_ms) break;
-            Sleep(20);
-            continue;
-        }
+        if (!PeekNamedPipe(h, nullptr, 0, nullptr, &avail, nullptr)) { open = false; return; }
+        if (avail == 0) return;
         DWORD n = 0;
-        if (!ReadFile(p.stdout_read, buf, sizeof(buf), &n, nullptr) || n == 0) break;
-        out.append(buf, n);
+        if (!ReadFile(h, buf, sizeof(buf), &n, nullptr) || n == 0) { open = false; return; }
+        sink.append(buf, n);
+        got = true;
+    };
+    bool out_open = true, err_open = true;
+    for (;;) {
+        bool got = false;
+        if (out_open) drain(p.stdout_read, out, out_open, got);
+        if (err_out && p.stderr_read && err_open) drain(p.stderr_read, *err_out, err_open, got);
+        if (got) continue;                                // 本轮读到数据：立即再探
+        bool out_alive = out_open;
+        bool err_alive = !err_out || !p.stderr_read || err_open;
+        if (!out_alive && !err_alive) break;             // 两路管道都关了：输出结束
+        if (GetTickCount() - t0 > max_wait_ms) break;    // 没有新数据且超时
+        Sleep(20);
     }
     if (p.alive()) TerminateProcess(p.process, 0);
     p.close();

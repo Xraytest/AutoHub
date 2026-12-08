@@ -46,7 +46,12 @@ if /i "%CONFIG%"=="debug" (
 )
 
 echo [BUILD] config=%CONFIG%
-cl %CLFLAGS% %SRCS% /link %LINKFLAGS% /OUT:%ROOT%\build\MaaHub.exe
+rc /nologo /fo "%ROOT%\build\maahub.res" "%ROOT%\src\maahub.rc"
+if errorlevel 1 (
+    echo [ERROR] rc failed
+    exit /b 1
+)
+cl %CLFLAGS% %SRCS% "%ROOT%\build\maahub.res" /link %LINKFLAGS% /OUT:%ROOT%\build\MaaHub.exe
 if errorlevel 1 (
     echo [ERROR] build failed
     exit /b 1

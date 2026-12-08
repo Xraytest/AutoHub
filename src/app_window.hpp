@@ -96,6 +96,9 @@ private:
     static constexpr int EXEC_ROW_H = 26;
     // 右列日志区（官方 TaskQueueView Column=2）
     void draw_log_column(RECT area, const std::string& id, const std::string& kind);
+    void merge_log_history(const mj::Value& events);
+    void clear_log_history(const std::string& id, int64_t cleared_ts);
+    void poll_wait_and_stop();
     void page_executor(RECT content);
     void draw_add_task_overlay(RECT area, const std::string& id, const std::string& kind,
                                bool busy = false);
@@ -129,6 +132,9 @@ private:
     std::string next_task_key(const std::string& id, const std::string& type) const;
     void duplicate_task(const std::string& id, const std::string& key);
     void remove_task(const std::string& id, const std::string& key);
+    void request_remove_task(const std::string& id, const std::string& key);
+    void add_task_instance(const std::string& id, const std::string& type);
+    void clear_once_states(const std::string& id);
     std::vector<std::pair<std::string, mj::Value>> ordered_task_entries(
         const std::string& id, const std::vector<mj::Value>& catalog);
     // 官方 CopilotView（自动战斗）
@@ -149,9 +155,14 @@ private:
         std::string stage;
         std::string details;
         std::string opers_summary;
+        std::string minimum_required;
+        bool metadata_valid = false;
     };
+    static bool read_copilot_metadata(const std::string& path, CopilotFileEntry& entry);
     void refresh_copilot_list(const std::string& maa_install_dir, bool force = false);
     void inspect_copilot_file(const std::string& path);
+    bool resolve_copilot_params(const std::string& id, mj::Value& params,
+                                std::string& error) const;
     void action_fetch_copilot_code(const std::string& code_or_url);
 
     std::string copilot_path_;
@@ -170,6 +181,7 @@ private:
     mutable std::mutex copilot_mtx_;
     std::vector<CopilotFileEntry> copilot_files_;
     std::string copilot_preview_path_;
+    std::string copilot_type_bound_path_;
     CopilotFileEntry copilot_preview_;
     std::string fetched_copilot_path_;   // msg_mtx_ 保护：神秘代码拉取回传给 UI 线程
 
@@ -201,8 +213,10 @@ private:
     bool edit_sched_close_ = false;
     std::string edit_sched_config_ = "Default";
     std::string edit_sched_source_;
-    void page_accounts(RECT content);
+    void page_executors(RECT content);
     void page_cores(RECT content);
+    void page_emulators(RECT content);
+    void draw_new_emu_overlay();
     void page_planner(RECT content);
     void page_events(RECT content);
     void page_settings(RECT content);
@@ -255,6 +269,11 @@ private:
     bool is_exec_busy(const std::string& id, const mj::Value& ex) const;
     int scale_dpi(int px) const { return dpi_ == 96 ? px : MulDiv(px, dpi_, 96); }
     int unscale_dpi(int px) const { return dpi_ == 96 ? px : MulDiv(px, 96, dpi_); }
+    RECT logical_client_rect() const {
+        RECT cl{ 0, 0, 0, 0 };
+        if (hwnd_) GetClientRect(hwnd_, &cl);
+        return { 0, 0, unscale_dpi(cl.right), unscale_dpi(cl.bottom) };
+    }
     void refresh_system_theme();
     std::vector<mj::Value> catalog_of(const std::string& kind) const;
     // 取 executor 的 catalog 并按 task_order_（用户拖拽顺序）重排；
@@ -348,7 +367,6 @@ private:
     std::map<std::string, std::set<std::string>> task_ui_init_;
     bool show_new_exec_ = false;
     int new_kind_ = 0;
-    int new_acc_idx_ = 0;                 // 0 = 不绑定
     std::string new_label_;
     // 编辑执行器浮层 & 左侧列表右键菜单
     bool exec_ctx_open_ = false;
@@ -358,7 +376,8 @@ private:
     std::string edit_exec_id_;
     std::string edit_exec_kind_;
     std::string edit_label_;
-    int edit_acc_idx_ = 0;
+    int edit_emu_idx_ = 0;
+    std::vector<std::string> edit_emu_ids_;
     std::string edit_conn_adb_;
     std::string edit_conn_addr_;
     std::string edit_conn_cfg_;
@@ -372,10 +391,24 @@ private:
     std::string last_saved_page_;
     std::string last_saved_exec_;
     std::map<std::string, int64_t> maa_log_cleared_ts_;
-    // 账号表单
-    int acc_form_game_ = 0;
-    int acc_form_match_ = 0;
-    std::string form_label_, form_ident_;
+    // 每个执行器独立保留日志历史，避免 Hub 的全局事件缓冲被其他执行器挤掉。
+    std::mutex log_mtx_;
+    std::map<std::string, std::vector<mj::Value>> log_history_;
+    std::set<std::string> log_seen_;
+    std::set<std::string> log_follow_tail_;
+    // 右键「等待并停止」：等到本次 StageDrops 或 10 分钟上限。
+    std::string wait_stop_exec_;
+    double wait_stop_started_ = 0.0;
+    static constexpr double WAIT_STOP_TIMEOUT_SEC = 600.0;
+    // 一次性状态由序列线程交回 UI 线程清理，原始 checked 始终保持不变。
+    std::mutex once_mtx_;
+    std::set<std::string> once_completed_;
+    std::string confirm_remove_exec_;
+    std::string confirm_remove_task_;
+    // 执行器管理表单
+    int exec_form_kind_ = 0;
+    std::string exec_form_label_;
+    std::string exec_del_confirm_;
     // 设置表单
     int set_proxy_mode_ = 0;      // 0 none 1 http 2 socks5
     std::string set_proxy_host_ = "127.0.0.1";
@@ -428,6 +461,20 @@ private:
     bool startup_checked_ = false;   // backend 线程独占：启动检查是否已尝试过
     std::string dl_stage_;
     std::map<std::string, double> last_auto_conn_;
+
+    // 自托管模拟器工厂状态
+    std::string emu_msg_;
+    std::string emu_dl_stage_;
+    std::atomic<int> emu_dl_progress_{ -1 };
+    std::string emu_confirm_del_;
+    double last_emu_refresh_ = 0.0;
+    bool show_new_emu_ = false;
+    std::string new_emu_name_;
+    int new_emu_preset_ = 0;
+    std::string new_emu_cpu_ = "4";
+    std::string new_emu_ram_ = "4096";
+    std::string new_emu_size_ = "1280x720";
+    bool new_emu_headless_ = false;
 
     static const UINT WM_APP_SNAP = WM_APP + 1;
     static const UINT WM_APP_IMPORT = WM_APP + 2;   // backend 线程完成导入 -> UI 线程合并任务列表

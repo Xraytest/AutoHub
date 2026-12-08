@@ -11,6 +11,7 @@
 #pragma comment(lib, "gdiplus.lib")
 #include <algorithm>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -200,7 +201,6 @@ public:
         if (radius * 2 > h) radius = h / 2;
         using namespace Gdiplus;
         Graphics g(dc_);
-        apply_gdiplus_dpi(g);
         g.SetSmoothingMode(SmoothingModeAntiAlias);
         g.SetPixelOffsetMode(PixelOffsetModeHalf);
         GraphicsPath path;
@@ -319,7 +319,6 @@ public:
     void icon_add_task(RECT r, COLORREF c) {
         using namespace Gdiplus;
         Graphics g(dc_);
-        apply_gdiplus_dpi(g);
         g.SetSmoothingMode(SmoothingModeAntiAlias);
         int w = r.right - r.left, h = r.bottom - r.top;
         int d = w < h ? w : h;
@@ -334,7 +333,6 @@ public:
     void icon_copy_task(RECT r, COLORREF c) {
         using namespace Gdiplus;
         Graphics g(dc_);
-        apply_gdiplus_dpi(g);
         g.SetSmoothingMode(SmoothingModeAntiAlias);
         int w = r.right - r.left, h = r.bottom - r.top;
         int bw = w * 6 / 10, bh = h * 6 / 10;
@@ -348,7 +346,6 @@ public:
     void icon_rename_task(RECT r, COLORREF c) {
         using namespace Gdiplus;
         Graphics g(dc_);
-        apply_gdiplus_dpi(g);
         g.SetSmoothingMode(SmoothingModeAntiAlias);
         int w = r.right - r.left, h = r.bottom - r.top;
         SolidBrush br(Color(255, GetRValue(c), GetGValue(c), GetBValue(c)));
@@ -359,7 +356,6 @@ public:
     void icon_delete_task(RECT r, COLORREF c) {
         using namespace Gdiplus;
         Graphics g(dc_);
-        apply_gdiplus_dpi(g);
         g.SetSmoothingMode(SmoothingModeAntiAlias);
         int w = r.right - r.left, h = r.bottom - r.top;
         Pen pen(Color(255, GetRValue(c), GetGValue(c), GetBValue(c)), 1.6f);
@@ -372,7 +368,6 @@ public:
     void icon_gear(RECT r, COLORREF c) {
         using namespace Gdiplus;
         Graphics g(dc_);
-        apply_gdiplus_dpi(g);
         g.SetSmoothingMode(SmoothingModeAntiAlias);
         int cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
         int rad = (r.right - r.left) / 2 - 1;
@@ -964,6 +959,7 @@ public:
     //       此时传 false 走「单行 + 省略号」，避免折行溢出到下一行。
     bool checkbox3(const char* id, RECT r, const std::wstring& label, CheckState& st,
                    int* label_lines = nullptr, bool wrap = true, bool enabled = true) {
+        enabled = enabled && !control_disabled(id);
         bool hov = enabled && hovered(r);
         if (hov && in_.pressed) {
             active_ = id;
@@ -1388,6 +1384,7 @@ public:
         } else {
             SetMapMode(dc_, MM_TEXT);
         }
+        // Gdiplus::Graphics(dc_) 自动继承 HDC 的 MM_ANISOTROPIC 映射，不可再叠加 ScaleTransform(dpi/96)
         // 文字背景透明 + 高质量拉伸（缩放/位图时不出现块状）
         SetBkMode(dc_, TRANSPARENT);
         SetStretchBltMode(dc_, HALFTONE);
@@ -1399,15 +1396,17 @@ public:
         return !focus_.empty() && focus_.rfind(prefix, 0) == 0;
     }
     void clear_focus() { focus_.clear(); }
-
-private:
-    void apply_gdiplus_dpi(Gdiplus::Graphics& g) const {
-        if (dpi_ != 96) {
-            float sc = (float)dpi_ / 96.0f;
-            g.ScaleTransform(sc, sc);
-        }
+    // 页面可明确禁用尚未接入核心的控件；布局与普通禁用态样式保持不变。
+    void set_control_disabled(const char* id, bool disabled = true) {
+        std::string key = id ? id : "";
+        if (disabled) disabled_controls_.insert(std::move(key));
+        else disabled_controls_.erase(key);
+    }
+    bool control_disabled(const char* id) const {
+        return disabled_controls_.count(id ? id : "") != 0;
     }
 
+private:
     static HFONT make_font(int px, bool bold) {
         // CLEARTYPE_QUALITY：系统「字体平滑」开着时按子像素渲染，与 WPF 一致。
         // 之前用 ANTIALIASED_QUALITY 强制灰度抗锯齿，小字号下发虚，是「看不清」的主因。
@@ -1440,6 +1439,7 @@ private:
         bool dragging = false;
     };
     std::map<std::string, TextEdit> text_edit_;
+    std::set<std::string> disabled_controls_;
     // 下拉框：展开中的控件、待登记的弹出层、帧末回收的点击
     struct ComboPop {
         std::string key;
