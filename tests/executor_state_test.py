@@ -11,7 +11,7 @@ import sys
 import time
 from pathlib import Path
 
-STATE = Path(r"D:\WorkSpace\maa-hub-cpp\build\state")
+STATE = Path(r"D:\WorkSpace\projects\maa\maa-hub-cpp\build\state")
 
 
 def read_json(p):
@@ -22,7 +22,7 @@ def main():
     ok = True
 
     # 0. 先跑一次 --check（确保 cores.json / executors.json 就绪）
-    r0 = subprocess.run([r"D:\WorkSpace\maa-hub-cpp\build\MaaHub.exe", "--check"],
+    r0 = subprocess.run([r"D:\WorkSpace\projects\maa\maa-hub-cpp\build\MaaHub.exe", "--check"],
                         capture_output=True, text=True, encoding="utf-8", timeout=240)
     if "ALL OK" not in r0.stdout:
         print("FAIL: initial check not ALL OK")
@@ -60,7 +60,7 @@ def main():
     bak = STATE / "cores.json.bak"
     bak.write_text((STATE / "cores.json").read_text(encoding="utf-8"), encoding="utf-8")
     (STATE / "cores.json").unlink()
-    r = subprocess.run([r"D:\WorkSpace\maa-hub-cpp\build\MaaHub.exe", "--check"],
+    r = subprocess.run([r"D:\WorkSpace\projects\maa\maa-hub-cpp\build\MaaHub.exe", "--check"],
                        capture_output=True, text=True, encoding="utf-8", timeout=240)
     print("--- check after core removal ---")
     print(r.stdout.strip())

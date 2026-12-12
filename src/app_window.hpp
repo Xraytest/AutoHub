@@ -3,6 +3,7 @@
 //       主区 = 选中执行器的 MAA 风格实例页 / 全局页（账号管理、核心管理、智能规划、事件日志）
 #pragma once
 #include <atomic>
+#include "util.hpp"   // ProcHandle / util 辅助
 #include <functional>
 #include <map>
 #include <set>
@@ -51,6 +52,8 @@ public:
     void debug_open_add_task();
     void debug_open_ctx_menu(const std::string& task);
     void debug_open_new_exec();
+    void debug_open_new_emu();
+    void debug_open_emu_preview(const std::string& id) { start_emu_preview(id); }
     static std::string task_type_name(const std::string& key);
     std::vector<std::string> debug_task_keys(const std::string& id);
     void debug_duplicate_task(const std::string& id, const std::string& key);
@@ -218,6 +221,10 @@ private:
     void page_cores(RECT content);
     void page_emulators(RECT content);
     void draw_new_emu_overlay();
+    void draw_emu_preview_overlay();
+    void start_emu_preview(const std::string& id);
+    void stop_emu_preview();
+    bool emu_preview_active() const { return !emu_preview_id_.empty(); }
     void page_planner(RECT content);
     void page_events(RECT content);
     void page_settings(RECT content);
@@ -233,7 +240,9 @@ private:
     // 后台
     void backend_loop();
     void poll_task_states();
-    void post_action(std::function<void()> fn, const std::string& busy_text);
+    bool post_action(std::function<void()> fn, const std::string& busy_text);
+    bool post_emu_action(const std::string& emu_id, const std::string& pending_text,
+                         std::function<void()> fn, const std::string& busy_text);
     void defer_ui(std::function<void()> fn);
     void refresh_snapshot();
     void refresh_snapshot_fast();   // 即时快照：只读持久化文件，启动首帧用
@@ -388,6 +397,10 @@ private:
     int edit_end_km_ = 0;                 // 0=seize 1=sendmessage 2=postmessage 3=legacyevent
     std::string edit_end_fit_ = "1280x720";
     bool edit_confirm_del_ = false;
+    // 绑定下拉在打开弹窗时冻结 id 与标签：快照变化不会让选项和保存值错位
+    std::vector<std::wstring> edit_emu_labels_;
+    bool edit_emu_changed_ = false;   // 只有用户改过才提交 emulator_id
+    bool edit_saving_ = false;        // UI 线程：已提交保存，等待结果
     // 上次页面记忆 + MAA 日志清空时间戳
     std::string last_saved_page_;
     std::string last_saved_exec_;
@@ -465,17 +478,54 @@ private:
 
     // 自托管模拟器工厂状态
     std::string emu_msg_;
+    // msg_mtx_ 保护：按实例的「已受理/进行中」提示，以及后端当前动作文案
+    std::map<std::string, std::string> emu_pending_;
+    std::string action_now_;
+    int edit_save_state_ = 0;   // 0=无 1=成功 2=失败
+    std::string edit_save_err_;
     std::string emu_dl_stage_;
     std::atomic<int> emu_dl_progress_{ -1 };
     std::string emu_confirm_del_;
     double last_emu_refresh_ = 0.0;
     bool show_new_emu_ = false;
     std::string new_emu_name_;
+    int new_emu_game_ = 0;        // 0 = 不指定；1.. = EmulatorManager::game_presets()
+    bool emu_show_base_ = false;  // 是否在列表里显示基底模板（默认隐藏，模板不参与日常操作）
     int new_emu_preset_ = 0;
     std::string new_emu_cpu_ = "4";
     std::string new_emu_ram_ = "4096";
     std::string new_emu_size_ = "1280x720";
     bool new_emu_headless_ = false;
+
+    // 模拟器画面预览：关闭只收起预览，模拟器继续在后台运行
+    std::string emu_preview_id_;
+    std::thread emu_preview_thread_;
+    std::atomic<bool> emu_preview_run_{ false };
+    std::mutex emu_frame_mtx_;
+    HBITMAP emu_frame_bmp_ = nullptr;
+    int emu_frame_w_ = 0;
+    int emu_frame_h_ = 0;
+
+    // 画面预览的触控映射：把预览区里的点击/拖动换算成设备坐标后发给 adb input
+    RECT emu_dst_{};              // 上一帧画面在客户区的位置（逻辑像素）
+    int emu_dev_w_ = 0;           // 设备画面宽（=emu_frame_w_ 绘制时的快照）
+    int emu_dev_h_ = 0;
+    std::string emu_touch_serial_;
+    bool emu_touch_active_ = false;
+    POINT emu_touch_start_{};
+    uint64_t emu_touch_start_ms_ = 0;
+    // scrcpy 预览通道：优先用它（低延迟视频 + 自带触控），不可用时回退到 adb 抓帧
+    HANDLE emu_scrcpy_proc_ = nullptr;     // scrcpy 进程句柄（只用存活判断和结束）
+    std::thread emu_scrcpy_watch_;
+    std::atomic<bool> emu_scrcpy_run_{ false };
+    std::string emu_scrcpy_title_;
+    bool start_emu_scrcpy(const std::string& id, const std::string& serial);
+    void stop_emu_scrcpy();
+    static std::string find_scrcpy_exe();
+
+    bool emu_touch_begin(int x, int y);
+    void emu_touch_end(int x, int y);
+    void emu_touch_send(bool tap, int x0, int y0, int x1, int y1, int ms);
 
     static const UINT WM_APP_SNAP = WM_APP + 1;
     static const UINT WM_APP_IMPORT = WM_APP + 2;   // backend 线程完成导入 -> UI 线程合并任务列表

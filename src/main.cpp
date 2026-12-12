@@ -377,10 +377,69 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
             }
             std::string gpu = flag_str("--gpu", "auto");
             bool headless = has_flag("--headless");
-            EmulatorInstance inst = em.create(name, api, tag, cpu, ram, w, h, 240, headless, gpu);
+            const int disk = atoi(flag_str("--disk", "65536").c_str());
+            EmulatorInstance inst = em.create(name, api, tag, cpu, ram, w, h, 240, headless, gpu,
+                                              "", disk);
             printf("CREATED id=%s name=%s port=%d adb=%s api=%d tag=%s\n",
                    inst.id.c_str(), inst.name.c_str(), inst.port,
                    inst.adb_serial().c_str(), inst.api_level, inst.image_tag.c_str());
+            return 0;
+        }
+        if (sub == "install-all") {
+            // 首次资源拉取（无 GUI 入口，便于脚本化验收）：运行时 + 系统镜像 + 公用基底
+            std::atomic<int> prog{ 0 };
+            std::string stage, err;
+            SettingsStore ss(util::exe_dir() + "\\state");
+            AppSettings st = ss.get();
+            const bool ok = em.install_all_resources(&prog, &stage, &st, nullptr, false, &err);
+            printf("%s stage=%s err=%s\n", ok ? "RESOURCES_READY" : "RESOURCES_FAILED",
+                   stage.c_str(), err.c_str());
+            return ok ? 0 : 1;
+        }
+        if (sub == "base") {
+            // 标记/取消基底镜像：emulators base <实例> [on|off]
+            std::string key = cli_arg(args, 2);
+            std::string mode = cli_arg(args, 3);
+            EmulatorInstance inst;
+            if (!em.find_by_key(key, inst)) {
+                printf("emulator not found: %s\n", key.c_str());
+                return 1;
+            }
+            std::string err;
+            const bool on = (mode != "off");
+            if (!em.set_base(inst.id, on, err)) {
+                printf("BASE_FAILED %s\n", err.c_str());
+                return 1;
+            }
+            printf("BASE id=%s name=%s is_base=%d game=%s\n", inst.id.c_str(), inst.name.c_str(),
+                   (int)on, inst.game.c_str());
+            return 0;
+        }
+        if (sub == "clone") {
+            // 从基础镜像克隆：emulators clone <基础镜像> [新名字]
+            std::string src = cli_arg(args, 2);
+            std::string nm = cli_arg(args, 3);
+            // 可选：<CPU 核> <内存 MB> <宽x高> <headless|window>
+            int cpu = atoi(cli_arg(args, 4).c_str());
+            int ram = atoi(cli_arg(args, 5).c_str());
+            int cw = 0, ch = 0;
+            const std::string sz = cli_arg(args, 6);
+            const size_t xp = sz.find('x');
+            if (xp != std::string::npos) {
+                cw = atoi(sz.substr(0, xp).c_str());
+                ch = atoi(sz.substr(xp + 1).c_str());
+            }
+            const std::string hl = cli_arg(args, 7);
+            const int headless = hl == "window" ? 0 : (hl == "headless" ? 1 : -1);
+            std::string err;
+            EmulatorInstance inst = em.clone_from(src, nm, err, cpu, ram, cw, ch, headless);
+            if (inst.id.empty()) {
+                printf("CLONE_FAILED %s\n", err.empty() ? "unknown" : err.c_str());
+                return 1;
+            }
+            printf("CLONED id=%s name=%s port=%d adb=%s from=%s\n",
+                   inst.id.c_str(), inst.name.c_str(), inst.port,
+                   inst.adb_serial().c_str(), inst.template_id.c_str());
             return 0;
         }
         if (sub == "start" || sub == "restart") {
@@ -427,6 +486,7 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
                 return 1;
             }
             if (!em.remove(inst.id)) { printf("DELETE_FAILED\n"); return 1; }
+            hub.clear_emulator_bindings(inst.id);
             printf("DELETED id=%s\n", inst.id.c_str());
             return 0;
         }
@@ -896,6 +956,8 @@ int main(int argc, char** argv) {
     bool show_advanced = false;
     bool show_ctx_menu = false;
     bool show_new_exec = false;
+bool show_new_emu = false;   // --show-new-emu：离屏渲染「新建自托管模拟器」浮层
+std::string open_preview_id; // --emu-preview <id>：启动后直接打开该实例的画面预览（联调 scrcpy 用）
     std::string ctx_menu_task;
     bool dump_render = false;
     bool settings_dump = false;
@@ -916,6 +978,8 @@ int main(int argc, char** argv) {
         else if (a == "--show-add-task") show_add_task = true;
         else if (a == "--advanced") show_advanced = true;
         else if (a == "--show-new-exec") show_new_exec = true;
+        else if (a == "--show-new-emu") show_new_emu = true;
+                        else if (a == "--emu-preview" && i + 1 < argc) open_preview_id = argv[++i];
         else if (a == "--show-ctx-menu" && i + 1 < argc) {
             show_ctx_menu = true;
             ctx_menu_task = argv[++i];
@@ -1073,6 +1137,8 @@ int main(int argc, char** argv) {
         if (show_add_task) win.debug_open_add_task();
         if (show_ctx_menu) win.debug_open_ctx_menu(ctx_menu_task);
         if (show_new_exec) win.debug_open_new_exec();
+        if (show_new_emu) win.debug_open_new_emu();
+        if (!open_preview_id.empty()) win.debug_open_emu_preview(open_preview_id);
         Sleep(200);   // 等面板切换过渡（PANEL_ANIM_MS=140）落定，否则截到滑入中途
         win.render_to_file(page, dump_render_path);
         Gdiplus::GdiplusShutdown(gdiplus_token);
@@ -1266,6 +1332,7 @@ int main(int argc, char** argv) {
         MessageBoxW(nullptr, L"窗口创建失败", L"MaaHub", MB_ICONERROR);
         return 1;
     }
+    if (!open_preview_id.empty()) win.debug_open_emu_preview(open_preview_id);   // 真窗口联调画面
     int rc = win.run();
     if (gdiplus_ready) Gdiplus::GdiplusShutdown(gdiplus_token);
     if (single_mtx) CloseHandle(single_mtx);

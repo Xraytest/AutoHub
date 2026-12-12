@@ -145,6 +145,7 @@ public:
     HFONT font_title = nullptr; // 14px 粗体 —— 官方标题
 
     ~Gui() {
+        release_scrim();
         if (font) { DeleteObject(font); font = nullptr; }
         if (font_bold) { DeleteObject(font_bold); font_bold = nullptr; }
         if (font_small) { DeleteObject(font_small); font_small = nullptr; }
@@ -164,24 +165,50 @@ public:
 
     // ------------------------------------------------------------ 帧
     void begin(const Input& in) {
+        ++combo_pass_;
         in_ = in;
-
+        combo_left_down_ = in.down;
+        combo_right_down_ = in.rdown;
+        combo_pop_.live = false;
+        combo_anchor_press_.clear();
         wheel_used_ = false;
+        route_combo_input();
     }
 
     void end() {
-        // active：按住中的控件
+        // 一个绘制帧可能 begin() 两次（底层、模态层），但只提交一次几何。
+        if (combo_drawn_.pop.key.empty() || combo_drawn_.pop.key != combo_open_
+            || combo_drawn_.pop.pass != combo_pass_) {
+            close_combo();
+            combo_drawn_ = {};
+        }
+        combo_shown_ = std::move(combo_drawn_);
+        combo_drawn_ = {};
+        // 只有本帧仍在同一绘制 pass 且可见的 owner 能在下一帧收到选择。
+        combo_pick_ = combo_next_pick_.owner_seen && combo_next_pick_.pass == combo_pass_
+                    ? std::move(combo_next_pick_) : ComboPick{};
+        combo_next_pick_ = {};
+        combo_pass_ = 0;
+
         if (in_.released || !in_.down) {
             active_.clear();
             scroll_drag_ = nullptr;
         }
         if (in_.rreleased || !in_.rdown) r_active_.clear();
+        if (!combo_left_down_) {
+            combo_left_owned_ = false;
+            combo_anchor_held_ = false;
+            combo_scroll_drag_ = false;
+        }
+        if (!combo_right_down_) combo_right_owned_ = false;
     }
 
     void cancel_active() {
         active_.clear();
         r_active_.clear();
         scroll_drag_ = nullptr;
+        combo_anchor_held_ = false;
+        combo_scroll_drag_ = false;
     }
 
     // ------------------------------------------------------------ 图元
@@ -189,6 +216,53 @@ public:
         HBRUSH b = CreateSolidBrush(c);
         FillRect(dc_, &r, b);
         DeleteObject(b);
+    }
+
+    // 模态遮罩：把已经画好的内容整体压暗，而不是盖一块实心纯黑。
+    // alpha 0..255；150 ≈ 59% 黑，底层卡片/文字仍可辨认轮廓。
+    // 立即模式没有真 Alpha，这里用 AlphaBlend + 常亮 alpha 做逐像素混合；
+    // 源是缓存的黑底 DIB，按物理像素 1:1 贴，避免 MM_ANISOTROPIC 下拉伸发虚。
+    void scrim(RECT r, int alpha = 150) {
+        RECT rr{};
+        IntersectRect(&rr, &r, &clip_);
+        if (IsRectEmpty(&rr)) return;
+        const int x0 = MulDiv(rr.left, dpi_, 96), y0 = MulDiv(rr.top, dpi_, 96);
+        const int x1 = MulDiv(rr.right, dpi_, 96), y1 = MulDiv(rr.bottom, dpi_, 96);
+        const int w = x1 - x0, h = y1 - y0;
+        if (w <= 0 || h <= 0) return;
+        ensure_scrim(w, h);
+        if (!scrim_dc_ || scrim_w_ < w || scrim_h_ < h) {
+            // 兜底：混合不可用时退回原来的暗色实底，绝不把遮罩画丢
+            fill(rr, RGB(0x10, 0x10, 0x10));
+            return;
+        }
+        BLENDFUNCTION bf{};
+        bf.BlendOp = AC_SRC_OVER;
+        bf.SourceConstantAlpha = (BYTE)(alpha < 0 ? 0 : (alpha > 255 ? 255 : alpha));
+        bf.AlphaFormat = 0;
+        int save = SaveDC(dc_);
+        SetMapMode(dc_, MM_TEXT);
+        BOOL ok = AlphaBlend(dc_, x0, y0, w, h, scrim_dc_, 0, 0, w, h, bf);
+        if (save) RestoreDC(dc_, save);
+        // 目标 DC 不支持混合（例如 PrintWindow 的兼容位图）时退回暗色实底
+        if (!ok) fill(rr, RGB(0x10, 0x10, 0x10));
+    }
+
+    // 位图绘制：把 HBITMAP 按 src 尺寸拉伸到 dst（沿用当前裁剪区，滚动区里也能用）
+    void image(RECT dst, HBITMAP bmp, int src_w, int src_h) {
+        if (!bmp || src_w <= 0 || src_h <= 0 || dst.right <= dst.left || dst.bottom <= dst.top) return;
+        HDC mem = CreateCompatibleDC(dc_);
+        if (!mem) return;
+        HGDIOBJ old = SelectObject(mem, bmp);
+        int save = SaveDC(dc_);
+        if (save) IntersectClipRect(dc_, clip_.left, clip_.top, clip_.right, clip_.bottom);
+        SetStretchBltMode(dc_, HALFTONE);
+        SetBrushOrgEx(dc_, 0, 0, nullptr);
+        StretchBlt(dc_, dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top,
+                   mem, 0, 0, src_w, src_h, SRCCOPY);
+        if (save) RestoreDC(dc_, save);
+        SelectObject(mem, old);
+        DeleteDC(mem);
     }
 
     void round_rect(RECT r, COLORREF fill, COLORREF line, int radius) {
@@ -428,67 +502,62 @@ public:
     }
 
     // 官方 ComboBox：Height=30、CornerRadius=4、文本左对齐、右侧灰色下拉箭头。
-    // 弹出层必须盖住本帧后续绘制的控件，所以 combo() 只登记，帧末由
-    // 页面调 flush_combo_popup() 统一绘制并回收点击（选中结果下一帧生效）。
+    // combo() 登记弹出层、交付上帧选择；flush_combo_popup() 只绘制并保存命中几何。
+    // keys 与 items 一一对应，使用非空、唯一且稳定的业务键；返回当前 items 的索引。
+    // 不传 keys 时须固定选项映射；若标签序列变动，丢弃旧选择而不猜测索引。
     int combo(const char* id, RECT r, const std::vector<std::wstring>& items, int cur,
               const std::wstring& placeholder = L"", bool item_icon = false,
-              bool searchable = false) {
+              bool searchable = false, const std::vector<std::string>* keys = nullptr) {
         std::string key = id;
+        RECT visible_box{};
+        IntersectRect(&visible_box, &r, &clip_);
         int picked = -1;
-        std::string mark = key + "|";
-        if (combo_pick_.rfind(mark, 0) == 0) {
-            picked = atoi(combo_pick_.c_str() + mark.size());
-            combo_pick_.clear();
+        if (combo_pick_.owner == key && combo_pick_.pass == combo_pass_ && !IsRectEmpty(&visible_box)) {
+            picked = resolve_combo_pick(combo_pick_, items, keys);
+            combo_pick_ = {};
         }
+        if (combo_next_pick_.owner == key && combo_next_pick_.pass == combo_pass_
+            && !IsRectEmpty(&visible_box))
+            combo_next_pick_.owner_seen = true;
+
         int display_cur = picked >= 0 ? picked : cur;
         std::wstring selected_txt = (display_cur >= 0 && display_cur < (int)items.size())
                                   ? items[(size_t)display_cur] : placeholder;
-        bool was_open = combo_open_ == key;
         bool hov = hovered(r);
-        if (searchable) {
-            std::string edit = combo_edit_[key];
-            if (focus_ != key) edit = util::wide_to_utf8(selected_txt);
-            combo_edit_[key] = edit;
-        }
-        if (hov && in_.pressed) {
-            if (combo_open_ != key) {
-                combo_open_.clear();
-                combo_scroll_ = 0;
-                combo_active_ = -1;
-                combo_search_.clear();
-                combo_filter_.clear();
-            }
-            active_ = key;
+        bool anchor_press = combo_anchor_press_ == key && !IsRectEmpty(&visible_box);
+        bool press = anchor_press || (hov && in_.pressed);
+        if (searchable && focus_ != key) combo_edit_[key] = util::wide_to_utf8(selected_txt);
+        if (press) {
+            if (combo_open_ != key) close_combo();
+            if (!anchor_press) active_ = key;
             if (searchable) focus_ = key;
             else focus_.clear();
         }
-        bool open = combo_open_ == key;
         if (hov && active_ == key && in_.released) {
-            open = !open;
-            combo_open_ = open ? key : std::string();
-            combo_scroll_ = 0;
-            if (open) {
+            if (combo_open_ == key) {
+                close_combo();
+                if (searchable) combo_edit_[key] = util::wide_to_utf8(selected_txt);
+            } else {
+                combo_open_ = key;
                 combo_active_ = (display_cur >= 0 && display_cur < (int)items.size())
                               ? display_cur : (items.empty() ? -1 : 0);
-                combo_search_.clear();
-                combo_filter_.clear();
                 combo_follow_active_ = true;
-            } else if (searchable) {
-                combo_edit_[key] = util::wide_to_utf8(selected_txt);
             }
         }
-        if (open && !was_open) {
-            combo_active_ = (display_cur >= 0 && display_cur < (int)items.size())
-                          ? display_cur : (items.empty() ? -1 : 0);
-        }
+        bool open = combo_open_ == key;
 
         round_rect(r, theme.card_bg, open ? theme.primary : theme.border, 4);
         if (searchable) {
-            bool keep_edit_focus = combo_open_ == key && focus_ == key
-                                && in_.pressed && !PtInRect(&r, in_.mouse);
+            // 开着的锚框走专用路由。只给当前编辑框恢复按键，不暴露给其他控件。
+            bool saved_pressed = in_.pressed, saved_down = in_.down;
+            if (open && combo_anchor_held_) {
+                in_.pressed = anchor_press && hov;
+                in_.down = combo_left_down_;
+            }
             text_input(key.c_str(), r, combo_edit_[key], nullptr, 0, false, false, 24);
-            if (keep_edit_focus) focus_ = key;
-            if (hov && in_.pressed && !text_edit_[key].value.empty()) {
+            in_.pressed = saved_pressed;
+            in_.down = saved_down;
+            if (press && hov && !text_edit_[key].value.empty()) {
                 text_edit_[key].anchor = 0;
                 text_edit_[key].caret = text_edit_[key].value.size();
             }
@@ -504,7 +573,7 @@ public:
         }
         icon_chevron_down({ r.right - 18, r.top, r.right - 4, r.bottom }, theme.dim);
 
-        if (open) {
+        if (open && !IsRectEmpty(&visible_box)) {
             std::wstring filter;
             if (searchable) {
                 std::wstring typed = widen(combo_edit_[key]);
@@ -575,165 +644,107 @@ public:
                 if (in_.vk == VK_UP || in_.vk == VK_DOWN || in_.vk == VK_HOME
                     || in_.vk == VK_END || in_.vk == VK_PRIOR || in_.vk == VK_NEXT)
                     combo_follow_active_ = true;
-                if ((in_.vk == VK_RETURN || in_.vk == VK_TAB) && count > 0) {
-                    int original = visible[(size_t)combo_active_];
-                    combo_pick_ = key + "|" + std::to_string(original);
-                    if (searchable) combo_edit_[key] = util::wide_to_utf8(items[(size_t)original]);
-                    combo_open_.clear();
-                    combo_scroll_ = 0;
-                    focus_.clear();
+                if (in_.vk == VK_RETURN || in_.vk == VK_TAB) {
+                    queue_combo_pick(key, items, keys, visible[(size_t)combo_active_], combo_pass_, true);
+                    close_combo();
                     open = false;
                 }
             }
             if (in_.vk == VK_ESCAPE) {
-                combo_open_.clear();
-                combo_scroll_ = 0;
+                close_combo();
                 if (searchable) combo_edit_[key] = util::wide_to_utf8(selected_txt);
-                focus_.clear();
                 open = false;
             }
             if (open) {
                 combo_pop_.key = key;
                 combo_pop_.box = r;
+                combo_pop_.box_hit = visible_box;
                 combo_pop_.items = items;
+                combo_pop_.keyed = keys != nullptr;
+                combo_pop_.keys = keys ? *keys : std::vector<std::string>{};
+                combo_pop_.visible = std::move(visible);
                 combo_pop_.cur = display_cur;
-                combo_pop_.filter = filter;
-                combo_pop_.searchable = searchable;
+                combo_pop_.pass = combo_pass_;
                 combo_pop_.live = true;
             }
         }
         return picked;
     }
 
-    // 帧末调用：绘制展开中的下拉层，并处理选项、滚动、键盘与点击外部关闭。
+    // 只绘制，输入已在 begin() 用上一帧真正绘出的几何处理。
     void flush_combo_popup() {
-        if (!combo_pop_.live) return;
+        if (!combo_pop_.live || combo_pop_.key != combo_open_) return;
         combo_pop_.live = false;
-        RECT b = combo_pop_.box;
-        std::vector<int> visible;
-        visible.reserve(combo_pop_.items.size());
-        for (int i = 0; i < (int)combo_pop_.items.size(); ++i) {
-            if (combo_pop_.filter.empty()) {
-                visible.push_back(i);
-                continue;
-            }
-            std::wstring haystack = combo_pop_.items[(size_t)i];
-            std::wstring needle = combo_pop_.filter;
-            auto lower = [](wchar_t ch) {
-                return ch >= L'A' && ch <= L'Z' ? (wchar_t)(ch - L'A' + L'a') : ch;
-            };
-            for (auto& ch : haystack) ch = lower(ch);
-            for (auto& ch : needle) ch = lower(ch);
-            if (haystack.find(needle) != std::wstring::npos) visible.push_back(i);
-        }
-        int n = (int)visible.size();
-        const int row = 26;
-        int shown = (std::max)(1, n);
+        ComboPopup shown;
+        shown.pop = std::move(combo_pop_);
+        const ComboPop& pop = shown.pop;
+        const RECT& b = pop.box;
+        int n = (int)pop.visible.size();
+        int shown_rows = (std::max)(1, n);
         int avail_below = clip_.bottom - (b.bottom + 2) - 4;
         int avail_above = (b.top - 2) - clip_.top - 4;
-        bool flip_up = avail_below < (std::min)(shown, 4) * row && avail_above > avail_below;
+        bool flip_up = avail_below < (std::min)(shown_rows, 4) * combo_row_h_ && avail_above > avail_below;
         int avail_h = flip_up ? avail_above : avail_below;
-        int max_vis = n == 0 ? 1 : (std::min)(n, (std::max)(1, (std::min)(avail_h / row, 9)));
-        int pop_h = max_vis * row;
+        int max_vis = n == 0 ? 1 : (std::min)(n, (std::max)(1, (std::min)(avail_h / combo_row_h_, 9)));
+        int pop_h = max_vis * combo_row_h_;
         RECT list = flip_up
             ? RECT{ b.left, b.top - 2 - pop_h, b.right, b.top - 2 }
             : RECT{ b.left, b.bottom + 2, b.right, b.bottom + 2 + pop_h };
+        IntersectRect(&shown.list_hit, &list, &clip_);
+        if (IsRectEmpty(&shown.list_hit)) return;
 
-        if (n > max_vis) {
-            if (hovered(list) && in_.wheel) {
-                combo_scroll_ -= in_.wheel * 2;
-                combo_follow_active_ = false;
-                wheel_used_ = true;
-            }
-            if (combo_scroll_ < 0) combo_scroll_ = 0;
-            if (combo_scroll_ > n - max_vis) combo_scroll_ = n - max_vis;
-        } else {
-            combo_scroll_ = 0;
-        }
+        shown.list_top = list.top;
+        shown.max_scroll = (std::max)(0, n - max_vis);
         if (combo_follow_active_ && combo_active_ >= 0) {
             if (combo_active_ < combo_scroll_) combo_scroll_ = combo_active_;
             if (combo_active_ >= combo_scroll_ + max_vis)
                 combo_scroll_ = combo_active_ - max_vis + 1;
-            if (combo_scroll_ < 0) combo_scroll_ = 0;
-            if (n > max_vis && combo_scroll_ > n - max_vis) combo_scroll_ = n - max_vis;
-            combo_follow_active_ = false;
+        }
+        combo_follow_active_ = false;
+        combo_scroll_ = std::clamp(combo_scroll_, 0, shown.max_scroll);
+        shown.scroll = combo_scroll_;
+        if (shown.max_scroll > 0) {
+            shown.thumb_h = (std::max)(16, pop_h * max_vis / n);
+            shown.track_h = pop_h - shown.thumb_h;
+            shown.thumb_top = list.top + shown.track_h * shown.scroll / shown.max_scroll;
+            RECT scroll{ list.right - 8, list.top, list.right, list.bottom };
+            RECT thumb{ list.right - 5, shown.thumb_top + 2, list.right - 2, shown.thumb_top + shown.thumb_h - 2 };
+            IntersectRect(&shown.scroll_hit, &scroll, &shown.list_hit);
+            IntersectRect(&shown.thumb_hit, &thumb, &shown.list_hit);
         }
 
         fill(list, theme.card_bg);
         round_rect(list, CLR_INVALID, theme.border, 4);
-        bool hit = false;
-        RECT scroll_hit{ list.right - 8, list.top, list.right, list.bottom };
-        bool scroll_hov = n > max_vis && hovered(scroll_hit);
         if (n == 0) {
-            hit = hovered(list);
             RECT tr{ list.left + 8, list.top, list.right - 8, list.bottom };
             text_clipped(tr, L"\u65e0\u5339\u914d\u9879", theme.faint, font);
         }
         for (int k = 0; k < max_vis && n > 0; ++k) {
-            int pos = combo_scroll_ + k;
-            if (pos >= n) break;
-            int i = visible[(size_t)pos];
-            RECT ir{ list.left + 1, list.top + k * row, list.right - 1, list.top + (k + 1) * row };
-            bool hov = hovered(ir) && !scroll_hov;
-            if (hov) {
-                hit = true;
-                if (in_.pressed) combo_active_ = pos;
+            int pos = shown.scroll + k;
+            int i = pop.visible[(size_t)pos];
+            RECT ir{ list.left + 1, list.top + k * combo_row_h_,
+                     list.right - 1, list.top + (k + 1) * combo_row_h_ };
+            RECT hit{};
+            RECT row_hit = ir;
+            if (shown.max_scroll > 0) row_hit.right = list.right - 8;
+            IntersectRect(&hit, &row_hit, &shown.list_hit);
+            shown.rows.push_back({ hit, i });
+            if (PtInRect(&hit, in_.mouse)) {
                 push_clip(ir);
                 fill(ir, theme.item_hover);
                 pop_clip();
             }
-            if (scroll_hov) hit = true;
             RECT tr{ ir.left + 8, ir.top, ir.right - 8, ir.bottom };
             push_clip(tr);
-            text_clipped(tr, combo_pop_.items[(size_t)i],
-                         i == combo_pop_.cur || pos == combo_active_ ? theme.primary : theme.text,
-                         font);
+            text_clipped(tr, pop.items[(size_t)i], i == pop.cur || pos == combo_active_ ? theme.primary : theme.text, font);
             pop_clip();
-            if (hov && in_.pressed) {
-                combo_pick_ = combo_pop_.key + "|" + std::to_string(i);
-                if (combo_pop_.searchable)
-                    combo_edit_[combo_pop_.key] = util::wide_to_utf8(combo_pop_.items[(size_t)i]);
-                combo_open_.clear();
-                combo_scroll_ = 0;
-                focus_.clear();
-                return;
-            }
         }
-        if (n > max_vis) {
-            int thumb_h = (std::max)(16, pop_h * max_vis / n);
-            int track_h = pop_h - thumb_h;
-            int ty = list.top + track_h * combo_scroll_ / (std::max)(1, n - max_vis);
-            RECT thumb{ list.right - 5, ty + 2, list.right - 2, ty + thumb_h - 2 };
-            if (in_.pressed && scroll_hov) {
-                combo_follow_active_ = false;
-                if (hovered(thumb)) {
-                    combo_scroll_drag_ = true;
-                    combo_scroll_drag_off_ = in_.mouse.y - ty;
-                } else {
-                    combo_scroll_ = (in_.mouse.y - list.top - thumb_h / 2)
-                                  * (n - max_vis) / (std::max)(1, track_h);
-                    if (combo_scroll_ < 0) combo_scroll_ = 0;
-                    if (combo_scroll_ > n - max_vis) combo_scroll_ = n - max_vis;
-                }
-            }
-            if (combo_scroll_drag_ && in_.down && track_h > 0) {
-                combo_scroll_ = (in_.mouse.y - list.top - combo_scroll_drag_off_)
-                              * (n - max_vis) / track_h;
-                if (combo_scroll_ < 0) combo_scroll_ = 0;
-                if (combo_scroll_ > n - max_vis) combo_scroll_ = n - max_vis;
-            }
-            int drag_ty = list.top + track_h * combo_scroll_ / (std::max)(1, n - max_vis);
-            round_rect({ list.right - 5, drag_ty + 2, list.right - 2, drag_ty + thumb_h - 2 },
+        if (shown.max_scroll > 0) {
+            int ty = shown.thumb_top;
+            round_rect({ list.right - 5, ty + 2, list.right - 2, ty + shown.thumb_h - 2 },
                        RGB(0xA0, 0xA4, 0xAE), CLR_INVALID, 1);
-        } else {
-            combo_scroll_drag_ = false;
         }
-        if (!in_.down) combo_scroll_drag_ = false;
-        if (in_.pressed && !hit && !PtInRect(&b, in_.mouse)) {
-            combo_open_.clear();
-            combo_scroll_ = 0;
-            if (focus_ == combo_pop_.key) focus_.clear();
-        }
+        combo_drawn_ = std::move(shown);
     }
 
     // 官方样式滚动条（HandyControl ScrollBarBaseStyle）：
@@ -1418,6 +1429,46 @@ private:
                            L"Microsoft YaHei");
     }
 
+    // 模态遮罩的源位图（黑底，按物理像素缓存，尺寸只增不减）
+    HDC scrim_dc_ = nullptr;
+    HBITMAP scrim_bmp_ = nullptr;
+    HBITMAP scrim_old_bmp_ = nullptr;
+    int scrim_w_ = 0;
+    int scrim_h_ = 0;
+
+    void release_scrim() {
+        if (scrim_dc_) {
+            if (scrim_old_bmp_) { SelectObject(scrim_dc_, scrim_old_bmp_); scrim_old_bmp_ = nullptr; }
+            DeleteDC(scrim_dc_);
+            scrim_dc_ = nullptr;
+        }
+        if (scrim_bmp_) { DeleteObject(scrim_bmp_); scrim_bmp_ = nullptr; }
+        scrim_w_ = scrim_h_ = 0;
+    }
+
+    void ensure_scrim(int w, int h) {
+        if (scrim_dc_ && scrim_bmp_ && scrim_w_ >= w && scrim_h_ >= h) return;
+        release_scrim();
+        const int cw = (std::max)(w, 64), ch = (std::max)(h, 64);
+        HDC screen = GetDC(nullptr);
+        scrim_dc_ = CreateCompatibleDC(screen);
+        BITMAPINFO bi{};
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = cw;
+        bi.bmiHeader.biHeight = -ch;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        scrim_bmp_ = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        ReleaseDC(nullptr, screen);
+        if (!scrim_dc_ || !scrim_bmp_) { release_scrim(); return; }
+        scrim_old_bmp_ = (HBITMAP)SelectObject(scrim_dc_, scrim_bmp_);
+        if (bits) ZeroMemory(bits, (size_t)cw * ch * 4);
+        scrim_w_ = cw;
+        scrim_h_ = ch;
+    }
+
     HDC dc_ = nullptr;
     HWND hwnd_ = nullptr;
     int dpi_ = 96;
@@ -1440,28 +1491,185 @@ private:
     };
     std::map<std::string, TextEdit> text_edit_;
     std::set<std::string> disabled_controls_;
-    // 下拉框：展开中的控件、待登记的弹出层、帧末回收的点击
+    // 下一帧路由只读上一次已绘制的弹出层，不读取本帧重新布局的数据。
+    static constexpr int combo_row_h_ = 26;
     struct ComboPop {
         std::string key;
         RECT box{};
+        RECT box_hit{};
         std::vector<std::wstring> items;
-        std::wstring filter;
+        std::vector<std::string> keys;
+        std::vector<int> visible;
         int cur = -1;
-        bool searchable = false;
+        int pass = 0;
+        bool keyed = false;
         bool live = false;
     };
+    struct ComboPopup {
+        ComboPop pop;
+        struct Row { RECT hit; int index; };
+        std::vector<Row> rows;
+        RECT list_hit{}, scroll_hit{}, thumb_hit{};
+        int list_top = 0, scroll = 0, max_scroll = 0;
+        int thumb_top = 0, thumb_h = 0, track_h = 0;
+    };
+    struct ComboPick {
+        std::string owner;
+        std::string item_key;
+        std::vector<std::wstring> items;
+        int index = -1;
+        int pass = 0;
+        bool keyed = false;
+        bool owner_seen = false;
+    };
+
+    static int unique_combo_index(const std::vector<std::string>& keys, const std::string& key) {
+        if (key.empty()) return -1;
+        int match = -1;
+        for (int i = 0; i < (int)keys.size(); ++i) {
+            if (keys[(size_t)i] != key) continue;
+            if (match != -1) return -1;
+            match = i;
+        }
+        return match;
+    }
+
+    void queue_combo_pick(const std::string& owner, const std::vector<std::wstring>& items,
+                          const std::vector<std::string>* keys, int index, int pass, bool owner_seen) {
+        ComboPick pick;
+        if (keys) {
+            if (keys->size() != items.size()) return;
+            pick.item_key = (*keys)[(size_t)index];
+            if (unique_combo_index(*keys, pick.item_key) != index) return;
+            pick.keyed = true;
+        } else {
+            pick.items = items;
+        }
+        pick.owner = owner;
+        pick.index = index;
+        pick.pass = pass;
+        pick.owner_seen = owner_seen;
+        combo_next_pick_ = std::move(pick);
+    }
+
+    static int resolve_combo_pick(const ComboPick& pick, const std::vector<std::wstring>& items,
+                                  const std::vector<std::string>* keys) {
+        if (pick.keyed)
+            return keys && keys->size() == items.size() ? unique_combo_index(*keys, pick.item_key) : -1;
+        return !keys && pick.items == items ? pick.index : -1;
+    }
+
+    void close_combo() {
+        if (focus_ == combo_open_) focus_.clear();
+        combo_open_.clear();
+        combo_scroll_ = 0;
+        combo_active_ = -1;
+        combo_search_.clear();
+        combo_filter_.clear();
+        combo_follow_active_ = false;
+        combo_scroll_drag_ = false;
+        combo_anchor_held_ = false;
+        // 手势所有权留到 release；即使 popup 已关或 owner 消失也不能穿透。
+    }
+
+    static int combo_scroll_at(const ComboPopup& shown, long long thumb_top) {
+        if (shown.track_h <= 0) return shown.scroll;
+        auto position = (thumb_top - shown.list_top) * shown.max_scroll / shown.track_h;
+        return (int)std::clamp(position, 0LL, (long long)shown.max_scroll);
+    }
+
+    void route_combo_input() {
+        const ComboPopup& shown = combo_shown_;
+        bool live = !combo_open_.empty() && shown.pop.key == combo_open_ && shown.pop.pass == combo_pass_;
+        bool on_list = live && PtInRect(&shown.list_hit, in_.mouse);
+        bool on_box = live && PtInRect(&shown.pop.box_hit, in_.mouse);
+        if (live && in_.pressed) {
+            combo_left_owned_ = true;
+            active_.clear();
+            scroll_drag_ = nullptr;
+            combo_scroll_drag_ = false;
+            combo_anchor_held_ = false;
+            if (on_list) {
+                if (PtInRect(&shown.scroll_hit, in_.mouse)) {
+                    combo_follow_active_ = false;
+                    if (PtInRect(&shown.thumb_hit, in_.mouse)) {
+                        combo_scroll_drag_ = true;
+                        combo_scroll_drag_off_ = in_.mouse.y - shown.thumb_top;
+                        combo_scroll_drag_y_ = in_.mouse.y;
+                    } else {
+                        combo_scroll_ = combo_scroll_at(shown, (long long)in_.mouse.y - shown.thumb_h / 2);
+                    }
+                } else {
+                    for (const auto& row : shown.rows) {
+                        if (!PtInRect(&row.hit, in_.mouse)) continue;
+                        queue_combo_pick(shown.pop.key, shown.pop.items,
+                                         shown.pop.keyed ? &shown.pop.keys : nullptr,
+                                         row.index, combo_pass_, false);
+                        close_combo();
+                        break;
+                    }
+                }
+            } else if (on_box) {
+                combo_anchor_held_ = true;
+                combo_anchor_press_ = combo_open_;
+            } else {
+                close_combo();
+            }
+        }
+        if (live && combo_scroll_drag_ && (in_.down || in_.released)
+            && in_.mouse.y != combo_scroll_drag_y_) {
+            combo_scroll_drag_y_ = in_.mouse.y;
+            combo_scroll_ = combo_scroll_at(shown, (long long)in_.mouse.y - combo_scroll_drag_off_);
+        }
+        if (live && combo_anchor_held_ && in_.released) {
+            combo_anchor_held_ = false;
+            if (on_box) {
+                close_combo();
+                combo_anchor_press_.clear();  // 同帧按抬起不会重新打开或重新聚焦
+            }
+        }
+        if (in_.wheel && (on_list || on_box || combo_left_owned_)) {
+            // 点击已命中上一帧看到的选项；滚轮只改变下一次绘制。
+            if ((on_list || on_box) && !combo_open_.empty() && !combo_scroll_drag_ && shown.max_scroll > 0) {
+                auto offset = (long long)combo_scroll_ - (long long)in_.wheel * 2;
+                combo_scroll_ = (int)std::clamp(offset, 0LL, (long long)shown.max_scroll);
+                combo_follow_active_ = false;
+            }
+            in_.wheel = 0;
+            wheel_used_ = true;
+        }
+        if (live && (on_list || on_box) && in_.rpressed) {
+            combo_right_owned_ = true;
+            r_active_.clear();
+        }
+        if (combo_left_owned_ || on_list || on_box) {
+            in_.pressed = in_.released = in_.down = false;
+        }
+        if (combo_right_owned_ || on_list || on_box) {
+            in_.rpressed = in_.rreleased = in_.rdown = false;
+        }
+    }
+
     std::string combo_open_;
-    std::string combo_pick_;
     std::map<std::string, std::string> combo_edit_;
     ComboPop combo_pop_;
+    ComboPopup combo_drawn_, combo_shown_;
+    ComboPick combo_pick_, combo_next_pick_;
     std::wstring combo_filter_;
     std::wstring combo_search_;
+    std::string combo_anchor_press_;
     ULONGLONG combo_search_ms_ = 0;
+    int combo_pass_ = 0;
     int combo_active_ = -1;
     int combo_scroll_ = 0;
     bool combo_follow_active_ = false;
+    bool combo_left_owned_ = false, combo_right_owned_ = false;
+    bool combo_left_down_ = false, combo_right_down_ = false;
+    bool combo_anchor_held_ = false;
     bool combo_scroll_drag_ = false;
     int combo_scroll_drag_off_ = 0;
+    LONG combo_scroll_drag_y_ = 0;
+
     bool wheel_used_ = false;
     // 滚动
     RECT scroll_rect_{};

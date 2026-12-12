@@ -18,7 +18,7 @@ import threading
 import time
 from pathlib import Path
 
-BUILD = Path(r"D:\WorkSpace\maa-hub-cpp\build")
+BUILD = Path(r"D:\WorkSpace\projects\maa\maa-hub-cpp\build")
 # 运行状态跟着 exe 走（exe_dir\state），把 exe 复制进沙箱跑，免得删掉开发机正在用的 state
 SANDBOX = BUILD / "_headless"
 EXE = str(SANDBOX / "MaaHub.exe")

@@ -9,6 +9,8 @@
 #include <random>
 #include <mutex>
 #include <thread>
+#include <map>
+#include <algorithm>
 #include <tlhelp32.h>
 
 namespace util {
@@ -183,6 +185,61 @@ inline bool find_emulator_window(WindowInfo& out) {
         return TRUE;
     }, (LPARAM)&ctx);
     return ctx.found;
+}
+
+// 进程树（含自身）：托管模拟器的窗口可能挂在 launcher，也可能挂在 qemu 子进程上
+inline std::vector<DWORD> process_tree_pids(DWORD root) {
+    std::vector<DWORD> out;
+    if (!root) return out;
+    std::map<DWORD, DWORD> parent;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W pe{};
+        pe.dwSize = sizeof(pe);
+        if (Process32FirstW(snap, &pe)) {
+            do { parent[pe.th32ProcessID] = pe.th32ParentProcessID; } while (Process32NextW(snap, &pe));
+        }
+        CloseHandle(snap);
+    }
+    out.push_back(root);
+    bool grew = true;
+    while (grew) {
+        grew = false;
+        for (const auto& kv : parent) {
+            if (std::find(out.begin(), out.end(), kv.first) != out.end()) continue;
+            if (std::find(out.begin(), out.end(), kv.second) != out.end()) {
+                out.push_back(kv.first);
+                grew = true;
+            }
+        }
+    }
+    return out;
+}
+
+// 在这组 PID 的可见顶层窗口里挑客户区最大的那个（模拟器主窗口）
+inline bool find_window_of_pids(const std::vector<DWORD>& pids, HWND& out) {
+    struct Ctx {
+        const std::vector<DWORD>* pids;
+        HWND best = nullptr;
+        long best_area = 0;
+    } ctx{ &pids };
+    EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+        auto* c = (Ctx*)lp;
+        if (!IsWindowVisible(hwnd)) return TRUE;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (std::find(c->pids->begin(), c->pids->end(), pid) == c->pids->end()) return TRUE;
+        RECT cr{};
+        if (!GetClientRect(hwnd, &cr)) return TRUE;
+        const long area = (long)(cr.right - cr.left) * (long)(cr.bottom - cr.top);
+        if (area > c->best_area) {
+            c->best_area = area;
+            c->best = hwnd;
+        }
+        return TRUE;
+    }, (LPARAM)&ctx);
+    out = ctx.best;
+    return ctx.best != nullptr;
 }
 
 inline std::string fix_mojibake(std::string s) {
@@ -710,28 +767,30 @@ inline bool run_capture(const std::wstring& cmdline, std::string& out, DWORD max
     if (!spawn_process(cmdline, L"", L"", p, err_out != nullptr)) return false;
     if (p.stdin_write) { CloseHandle(p.stdin_write); p.stdin_write = nullptr; }
     char buf[1024];
-    DWORD t0 = GetTickCount();
-    // 读一句：有数据就取走并置 got=true；管道关闭/出错 -> open=false
+    const ULONGLONG deadline = GetTickCount64() + max_wait_ms;
+    // 每轮每路最多读一块，保证两路都有机会读取。
     auto drain = [&](HANDLE h, std::string& sink, bool& open, bool& got) {
         DWORD avail = 0;
         if (!PeekNamedPipe(h, nullptr, 0, nullptr, &avail, nullptr)) { open = false; return; }
         if (avail == 0) return;
+        const DWORD chunk = avail < sizeof(buf) ? avail : static_cast<DWORD>(sizeof(buf));
         DWORD n = 0;
-        if (!ReadFile(h, buf, sizeof(buf), &n, nullptr) || n == 0) { open = false; return; }
+        if (!ReadFile(h, buf, chunk, &n, nullptr) || n == 0) { open = false; return; }
         sink.append(buf, n);
         got = true;
     };
-    bool out_open = true, err_open = true;
-    for (;;) {
+    bool out_open = p.stdout_read != nullptr;
+    bool err_open = err_out != nullptr && p.stderr_read != nullptr;
+    while ((out_open || err_open) && GetTickCount64() < deadline) {
         bool got = false;
         if (out_open) drain(p.stdout_read, out, out_open, got);
-        if (err_out && p.stderr_read && err_open) drain(p.stderr_read, *err_out, err_open, got);
-        if (got) continue;                                // 本轮读到数据：立即再探
-        bool out_alive = out_open;
-        bool err_alive = !err_out || !p.stderr_read || err_open;
-        if (!out_alive && !err_alive) break;             // 两路管道都关了：输出结束
-        if (GetTickCount() - t0 > max_wait_ms) break;    // 没有新数据且超时
-        Sleep(20);
+        if (err_open && GetTickCount64() < deadline) drain(p.stderr_read, *err_out, err_open, got);
+        if (!out_open && !err_open) break;
+        if (got) continue;
+        const ULONGLONG now = GetTickCount64();
+        if (now >= deadline) break;
+        const ULONGLONG remaining = deadline - now;
+        Sleep(static_cast<DWORD>(remaining < 20 ? remaining : 20));
     }
     if (p.alive()) TerminateProcess(p.process, 0);
     p.close();

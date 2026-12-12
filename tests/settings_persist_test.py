@@ -13,7 +13,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-BUILD = Path(r"D:\WorkSpace\maa-hub-cpp\build")
+BUILD = Path(r"D:\WorkSpace\projects\maa\maa-hub-cpp\build")
 STATE = BUILD / "state" / "settings.json"
 EXE = str(BUILD / "MaaHub.exe")
 

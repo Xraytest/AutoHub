@@ -759,6 +759,21 @@ public:
             st_.error = "resource load status=" + std::to_string(st);
             return false;
         }
+        // 模拟器走 adb：MaaEnd 用 resource_adb 覆盖窗口相关 pipeline（interface.json: controller ADB）
+        if (cfg_.get_path_str("connect.mode", "win32") == "adb") {
+            const std::string adb_res = st_.install_dir + "\resource_adb";
+            if (util::file_exists(adb_res)) {
+                int64_t rid2 = fn_.MaaResourcePostBundle(res_, adb_res.c_str());
+                int st2 = rid2 > 0 ? fn_.MaaResourceWait(res_, rid2) : -1;
+                util::trace("maaend resource_adb status=" + std::to_string(st2));
+                if (st2 != MAA_STATUS_SUCCEEDED) {
+                    st_.error = "resource_adb load status=" + std::to_string(st2);
+                    return false;
+                }
+            } else {
+                util::trace("maaend WARN resource_adb missing: " + adb_res);
+            }
+        }
         if (!fn_.MaaTaskerBindResource(tasker_, res_)) {
             st_.error = "MaaTaskerBindResource failed";
             return false;
@@ -1044,12 +1059,12 @@ public:
             std::lock_guard<std::mutex> lk(st_mtx_);
             st_.conn = "connecting";
         }
-        std::string mode = cfg_.get_path_str("connect.mode", "win32");
-        if (mode == "adb") return set_fail("ADB 模式未配置（请使用 win32）");
-        std::string cls = cfg_.get_str("game_window_class", "UnityWndClass");
-        std::string title = cfg_.get_str("game_window_title_regex", "Endfield");
+        const std::string mode = cfg_.get_path_str("connect.mode", "win32");
+        const bool adb_mode = (mode == "adb");
+        const std::string cls = cfg_.get_str("game_window_class", "UnityWndClass");
+        const std::string title = cfg_.get_str("game_window_title_regex", "Endfield");
         util::WindowInfo wi;
-        if (!util::find_window(cls, title, wi)) {
+        if (!adb_mode && !locate_game_window(wi)) {
             std::lock_guard<std::mutex> lk(st_mtx_);
             cached_win_running_ = false;
             cached_win_title_.clear();
@@ -1060,13 +1075,16 @@ public:
             st_.last_error = "game window not found (class=" + cls + ", title~/" + title + "/). 请先启动终末地客户端。";
             return false;
         }
+        int fw = 0, fh = 0;
+        int client_w = 0, client_h = 0;
+        if (adb_mode) {
+            // 模拟器：不做窗口校正，分辨率由设备自己给（1280x720 与模板基准一致）
+        } else {
         restore_game_window(wi.hwnd);
         // 客户区必须与 pipeline 基准尺寸一致。游戏被拉成 1280x768 这类非 16:9
         // 尺寸后，UI 图标相对模板整体缩放，模板匹配会静默失败——DailyRewards
         // 就是在这里空转的（WorldMenu 图标在 ROI 内却匹配不上）。
-        int fw = 0, fh = 0;
         const bool do_fit = parse_fit_window(fw, fh);
-        int client_w = 0, client_h = 0;
         if (do_fit) {
             ensure_endfield_registry_resolution(fw, fh);
             const bool fitted = util::fit_client_size(wi.hwnd, fw, fh, &client_w, &client_h);
@@ -1091,6 +1109,7 @@ public:
             RECT cr{};
             if (GetClientRect(wi.hwnd, &cr)) { client_w = (int)(cr.right - cr.left); client_h = (int)(cr.bottom - cr.top); }
         }
+        }
         uint64_t sc = method_value(cfg_, "connect.screencap_method", 32, screencap_names());
         uint64_t mm = method_value(cfg_, "connect.mouse_method", 1, input_names());
         uint64_t km = method_value(cfg_, "connect.keyboard_method", 1, input_names());
@@ -1102,11 +1121,33 @@ public:
         }
         // r24：重复 connect 直接覆盖 ctrl_ 会泄漏上一句柄（UI「连接」按钮可反复点）
         if (ctrl_) { fn_.MaaControllerDestroy(ctrl_); ctrl_ = nullptr; }
-        void* ctrl = fn_.MaaWin32ControllerCreate((void*)wi.hwnd, sc, mm, km);
-        if (!ctrl) return set_fail("MaaWin32ControllerCreate failed");
+        void* ctrl = nullptr;
+        if (adb_mode) {
+            const std::string adb = cfg_.get_path_str("connect.adb_path", "");
+            const std::string addr = cfg_.get_path_str("connect.address", "");
+            if (adb.empty() || addr.empty())
+                return set_fail("ADB 未配置（adb_path / address 为空）");
+            // 5.x 的 adb 控制器由 MaaAdbControlUnit.dll 提供：不预载框架会解引用空指针直接崩
+            preload_adb_unit();
+            if (!fn_.MaaAdbControllerCreate)
+                return set_fail("核心没有 MaaAdbControllerCreate（版本过旧）");
+            const uint64_t asc = cfg_.get_path_int("connect.adb_screencap_methods", 0x3F);
+            const uint64_t ain = cfg_.get_path_int("connect.adb_input_methods", 0xF);
+            const std::string cfgjson = cfg_.get_path_str("connect.adb_config", "{}");
+            util::trace("maaend adb create adb=" + adb + " addr=" + addr
+                        + " sc=" + std::to_string(asc) + " in=" + std::to_string(ain));
+            // agent_path 必须传空串：传 nullptr 框架内部会崩（实测 0xC0000005）
+            ctrl = fn_.MaaAdbControllerCreate(adb.c_str(), addr.c_str(), asc, ain,
+                                              cfgjson.c_str(), "");
+            if (!ctrl) return set_fail("MaaAdbControllerCreate failed");
+        } else {
+            ctrl = fn_.MaaWin32ControllerCreate((void*)wi.hwnd, sc, mm, km);
+            if (!ctrl) return set_fail("MaaWin32ControllerCreate failed");
+        }
         ctrl_ = ctrl;
         util::trace("maaend connect ctrl=" + std::to_string((intptr_t)ctrl)
-                    + " hwnd=" + std::to_string((intptr_t)wi.hwnd));
+                    + (adb_mode ? " mode=adb addr=" + cfg_.get_path_str("connect.address", "")
+                                : " hwnd=" + std::to_string((intptr_t)wi.hwnd)));
         int64_t cid = fn_.MaaControllerPostConnection(ctrl);
         if (cid <= 0) {
             fn_.MaaControllerDestroy(ctrl); ctrl_ = nullptr;   // r24：失败也要回收
@@ -1135,12 +1176,13 @@ public:
         void* hb = fn_.MaaStringBufferCreate();
         std::string rhash;
         if (fn_.MaaResourceGetHash(res_, hb)) rhash = strbuf_get(hb);
-        std::string wtitle = util::window_title(wi.hwnd);
+        std::string wtitle = adb_mode ? cfg_.get_path_str("connect.address", "")
+                                      : util::window_title(wi.hwnd);
         {
             std::lock_guard<std::mutex> lk(st_mtx_);
             if (!rhash.empty()) st_.resource_hash = rhash;
-            st_.ctrl_mode = "win32";
-            st_.ctrl_hwnd = (int64_t)(intptr_t)wi.hwnd;
+            st_.ctrl_mode = adb_mode ? "adb" : "win32";
+            st_.ctrl_hwnd = adb_mode ? 0 : (int64_t)(intptr_t)wi.hwnd;
             st_.res_w = w;
             st_.res_h = hgt;
             st_.uuid = uuid;
@@ -1252,15 +1294,46 @@ public:
 
     // 任务序列的第一段：游戏没起来才按 pretask 拉起。
     // 语义是"确保可执行现场"，游戏已在跑就跳过，不做无谓重启。
+    // 5.x 的 adb 控制器由 MaaAdbControlUnit.dll 提供；框架不会自己去加载，
+    // 不预载就在 MaaAdbControllerCreate 里解引用空指针（实测 0xC0000005）。
+    void preload_adb_unit() {
+        if (adb_unit_loaded_) return;
+        adb_unit_loaded_ = true;
+        const std::wstring dir = util::utf8_to_wide(st_.install_dir + "\\maafw\\");
+        const wchar_t* names[] = { L"MaaUtils.dll", L"MaaToolkit.dll", L"MaaAdbControlUnit.dll" };
+        for (const wchar_t* n : names) {
+            HMODULE h = LoadLibraryW((dir + n).c_str());
+            util::trace(std::string("maaend preload ") + util::wide_to_utf8(n)
+                        + (h ? " ok" : (" fail " + std::to_string(GetLastError()))));
+        }
+    }
+
+    // 托管模拟器场景：hub 把窗口句柄写进 connect.hwnd，直接用它，
+    // 不再按 UnityWndClass/Endfield 标题去找（模拟器窗口不是游戏窗口）。
+    HWND bound_window() const {
+        const int64_t h = cfg_.get_path_int("connect.hwnd", 0);
+        if (h <= 0) return nullptr;
+        HWND hwnd = (HWND)(intptr_t)h;
+        return IsWindow(hwnd) ? hwnd : nullptr;
+    }
+
+    bool locate_game_window(util::WindowInfo& wi) const {
+        if (HWND hwnd = bound_window()) {
+            wi.hwnd = hwnd;
+            return true;
+        }
+        const std::string cls = cfg_.get_str("game_window_class", "UnityWndClass");
+        const std::string title = cfg_.get_str("game_window_title_regex", "Endfield");
+        return util::find_window(cls, title, wi);
+    }
+
     bool prepare(const mj::Value& params, std::string& err) override {
         (void)params;
         std::string want = cfg_.get_path_str("pretask.name", "LaunchGamePC");
         if (want.empty() || want == "off" || want == "none") return true;
         if (!pretasks_.count(want)) { err = "pretask 未定义：" + want; return false; }
-        std::string cls = cfg_.get_str("game_window_class", "UnityWndClass");
-        std::string title = cfg_.get_str("game_window_title_regex", "Endfield");
         util::WindowInfo wi;
-        if (util::find_window(cls, title, wi)) {
+        if (locate_game_window(wi)) {
             util::trace("maaend prepare skip: game window already present");
             return true;
         }
@@ -1381,19 +1454,25 @@ public:
 
         double now = util::now_sec();
         bool need_probe = false;
+        bool adb_bound = false;
         {
             std::lock_guard<std::mutex> lk(st_mtx_);
             need_probe = (now - last_win_probe_) >= 1.0;
+            adb_bound = (st_.ctrl_mode == "adb");
         }
         bool running = false;
         std::string wtitle;
         if (need_probe) {
-            std::string cls = cfg_.get_str("game_window_class", "UnityWndClass");
-            std::string title = cfg_.get_str("game_window_title_regex", "Endfield");
-            util::WindowInfo wi;
-            running = util::find_window(cls, title, wi);
-            wtitle = running ? util::window_title(wi.hwnd) : std::string();
-            if (running) check_and_refit_window();
+            if (adb_bound) {
+                // 模拟器没有窗口可探：控制器连着就算在跑
+                running = ctrl_ != nullptr;
+                wtitle = "模拟器 (adb)";
+            } else {
+                util::WindowInfo wi;
+                running = locate_game_window(wi);
+                wtitle = running ? util::window_title(wi.hwnd) : std::string();
+                if (running) check_and_refit_window();
+            }
         }
 
         std::lock_guard<std::mutex> lk(st_mtx_);
@@ -1458,6 +1537,9 @@ private:
         int (*MaaResourceStatus)(void*, int64_t) = nullptr;
         bool (*MaaResourceGetHash)(void*, void*) = nullptr;
         void* (*MaaWin32ControllerCreate)(void*, uint64_t, uint64_t, uint64_t) = nullptr;
+        // 5.x：adb 控制器（模拟器走 adb，不需要可见窗口）
+        void* (*MaaAdbControllerCreate)(const char*, const char*, uint64_t, uint64_t,
+                                        const char*, const char*) = nullptr;
         void (*MaaControllerDestroy)(void*) = nullptr;
         int64_t (*MaaControllerPostConnection)(void*) = nullptr;
         int (*MaaControllerWait)(void*, int64_t) = nullptr;
@@ -1516,6 +1598,8 @@ private:
         ok &= sym(fn_.MaaResourceStatus, "MaaResourceStatus");
         ok &= sym(fn_.MaaResourceGetHash, "MaaResourceGetHash");
         ok &= sym(fn_.MaaWin32ControllerCreate, "MaaWin32ControllerCreate");
+        // 可选：老核心没有 adb 控制器也能跑 win32，不在必选符号里卡死
+        sym(fn_.MaaAdbControllerCreate, "MaaAdbControllerCreate");
         ok &= sym(fn_.MaaControllerDestroy, "MaaControllerDestroy");
         ok &= sym(fn_.MaaControllerPostConnection, "MaaControllerPostConnection");
         ok &= sym(fn_.MaaControllerWait, "MaaControllerWait");
@@ -1599,6 +1683,7 @@ private:
     mutable AppStatus st_;
     mutable double last_win_probe_ = 0;
     mutable double last_refit_check_ = 0;
+    bool adb_unit_loaded_ = false;
     mutable bool cached_win_running_ = false;
     mutable std::string cached_win_title_;
     mutable std::mutex st_mtx_;

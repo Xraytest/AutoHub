@@ -15,7 +15,7 @@ import sys
 import time
 from pathlib import Path
 
-BUILD = Path(r"D:\WorkSpace\maa-hub-cpp\build")
+BUILD = Path(r"D:\WorkSpace\projects\maa\maa-hub-cpp\build")
 # 运行状态目录跟着 exe 走（exe_dir\state、exe_dir\cores），所以把 exe 复制进沙箱跑，
 # 否则这套测试会把开发机上正在用的 state/cores 连根删掉。
 SANDBOX = BUILD / "_headless"

@@ -3,7 +3,7 @@ import json
 import sys
 from pathlib import Path
 
-VSCODE = Path(r"D:\WorkSpace\maa-hub-cpp\.vscode")
+VSCODE = Path(r"D:\WorkSpace\projects\maa\maa-hub-cpp\.vscode")
 ok = True
 for f in ["tasks.json", "launch.json", "c_cpp_properties.json"]:
     p = VSCODE / f

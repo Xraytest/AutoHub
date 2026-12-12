@@ -4,7 +4,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-BUILD = Path(r"D:\WorkSpace\maa-hub-cpp\build")
+BUILD = Path(r"D:\WorkSpace\projects\maa\maa-hub-cpp\build")
 # 同 headless_tests：在 build\_headless 沙箱里跑，正式 build\state 不受影响
 SANDBOX = BUILD / "_headless"
 STATE = SANDBOX / "state"

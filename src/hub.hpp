@@ -303,6 +303,110 @@ public:
         return true;
     }
 
+    // 模拟器页是单选：替换当前全部绑定，空 executor_id 表示全部解绑。
+    // 其它入口仍可共享一个设备；切换绑定会中断受影响 worker 的任务，
+    // 解绑后执行器恢复原来的连接参数，仍可能连到同一个物理设备。
+    bool set_emulator_binding(const std::string& emu_id, const std::string& executor_id,
+                              std::string& err) {
+        err.clear();
+        std::map<std::string, ExecutorEntry> changes;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            EmulatorInstance inst;
+            if (emu_id.empty() || !emulators_ || !emulators_->get(emu_id, inst)) {
+                err = "模拟器实例不存在: " + emu_id;
+                return false;
+            }
+            if (!executor_id.empty()) {
+                auto it = executors_.find(executor_id);
+                if (it == executors_.end()) {
+                    err = "执行器不存在: " + executor_id;
+                    return false;
+                }
+                if (!validate_emulator_binding_locked(it->second, emu_id, err)) return false;
+            }
+            for (const auto& kv : executors_) {
+                const auto& entry = kv.second;
+                if (!executor_id.empty() && kv.first == executor_id) {
+                    if (entry.emulator_id == emu_id) continue;
+                    changes.emplace(kv.first, entry).first->second.emulator_id = emu_id;
+                } else if (entry.emulator_id == emu_id) {
+                    changes.emplace(kv.first, entry).first->second.emulator_id.clear();
+                }
+            }
+            if (!commit_executor_edits_locked(changes, err)) return false;
+        }
+        finish_executor_edits(changes);
+        return true;
+    }
+
+    // 编辑执行器时一次性保存属性和连接设置；省略 emulator_id 不改变绑定。
+    bool update_executor(const std::string& id, const mj::Value& patch,
+                         const mj::Value& connect_patch, std::string& err) {
+        err.clear();
+        if (!patch.is_object() || !connect_patch.is_object()) {
+            err = "执行器配置格式错误";
+            return false;
+        }
+        std::map<std::string, ExecutorEntry> changes;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            auto it = executors_.find(id);
+            if (it == executors_.end()) {
+                err = "执行器不存在: " + id;
+                return false;
+            }
+            auto next = it->second;
+            if (patch.has("label")) next.label = patch.get_str("label", next.label);
+            if (patch.has("account_id")) next.account_id = patch.get_str("account_id", "");
+            if (patch.has("enabled")) next.enabled = patch.get_bool("enabled", true);
+            if (auto* binding = patch.find("emulator_id")) {
+                if (!binding->is_string()) {
+                    err = "模拟器绑定格式错误";
+                    return false;
+                }
+                const auto& emu_id = binding->as_string();
+                if (emu_id != next.emulator_id) {
+                    if (!emu_id.empty()) {
+                        if (!validate_emulator_binding_locked(it->second, emu_id, err)) return false;
+                        for (const auto& kv : executors_) {
+                            if (kv.first != id && kv.second.emulator_id == emu_id) {
+                                err = "该模拟器已绑定其他执行器，请在模拟器页更换绑定";
+                                return false;
+                            }
+                        }
+                    }
+                    next.emulator_id = emu_id;
+                }
+            }
+            for (const auto& kv : connect_patch.members()) next.connect.set(kv.first, kv.second);
+            if (mj::Value::dump(next.to_json()) == mj::Value::dump(it->second.to_json())) return true;
+            changes.emplace(id, std::move(next));
+            if (!commit_executor_edits_locked(changes, err)) return false;
+        }
+        finish_executor_edits(changes);
+        return true;
+    }
+
+    // 删除模拟器后清掉指向它的执行器绑定，避免留下悬空 id
+    void clear_emulator_bindings(const std::string& emu_id) {
+        if (emu_id.empty()) return;
+        std::vector<std::string> touched;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            for (auto& kv : executors_) {
+                if (kv.second.emulator_id != emu_id) continue;
+                kv.second.emulator_id.clear();
+                kv.second.config = build_worker_config(kv.second);
+                touched.push_back(kv.first);
+            }
+            if (!touched.empty()) save_executors_locked();
+        }
+        for (const auto& id : touched) {
+            if (worker_of(id)) restart_worker(id);
+        }
+    }
+
     void sync_executors_to_latest_core(const std::string& kind) {
         CoreInfo latest = cores_->default_core(kind);
         if (latest.id.empty() || latest.path.empty()) return;
@@ -365,45 +469,58 @@ public:
     // ================================================================ 执行器操作
     bool connect_executor(const std::string& id) {
         ExecutorEntry cur;
-        if (get_executor(id, cur) && cur.kind == "maa") {
-            if (!cur.emulator_id.empty() && emulators_) {
-                emulators_->refresh_status();
+        if (!get_executor(id, cur)) return false;
+        // MAA 与 MaaEnd 都走 adb 控制器；MaaEnd 只是换一套 pipeline（resource_adb）
+        if (cur.kind == "maa" || cur.kind == "maaend") {
+            if (!cur.emulator_id.empty()) {
+                auto log_emu = [&](const std::string& msg) {
+                    AdapterEvent ev;
+                    ev.app = cur.kind;
+                    ev.source = "hub";
+                    ev.category = "emulator";
+                    ev.what = msg;
+                    ev.raw = msg;
+                    on_worker_event(id, ev);
+                };
                 EmulatorInstance inst;
-                if (emulators_->get(cur.emulator_id, inst) && !inst.adb_online) {
-                    auto log_emu = [&](const std::string& msg) {
-                        AdapterEvent ev;
-                        ev.app = "maa";
-                        ev.source = "hub";
-                        ev.category = "emulator";
-                        ev.what = msg;
-                        ev.raw = msg;
-                        on_worker_event(id, ev);
-                    };
+                if (!emulators_ || !emulators_->get(cur.emulator_id, inst)) {
+                    log_emu("托管模拟器不存在: " + cur.emulator_id);
+                    return false;
+                }
+                if (cur.config.get_path_str("connect.managed_emulator_id", "") != cur.emulator_id ||
+                    cur.config.get_path_str("connect.mode", "") != "adb" ||
+                    cur.config.get_path_str("adb.address", "") != inst.adb_serial() ||
+                    cur.config.get_path_str("adb.adb_path", "") != emulators_->adb_path()) {
+                    log_emu("托管模拟器连接配置已失效，请重新绑定: " + cur.emulator_id);
+                    return false;
+                }
+                emulators_->refresh_status();
+                if (!emulators_->get(cur.emulator_id, inst)) {
+                    log_emu("托管模拟器不存在: " + cur.emulator_id);
+                    return false;
+                }
+                if (!inst.adb_online) {
+                    log_emu("正在启动托管模拟器: " + inst.name + " (" + inst.adb_serial() + ")");
                     std::string err;
-                    if (inst.state != "starting") {
-                        if (!emulators_->start(cur.emulator_id, err)) {
-                            log_emu("托管模拟器启动失败: " + err);
-                        } else {
-                            log_emu("正在启动托管模拟器: " + inst.name + " (" + inst.adb_serial() + ")");
-                        }
+                    if ((inst.state != "starting" || inst.pid == 0) &&
+                        !emulators_->start(cur.emulator_id, err)) {
+                        log_emu("托管模拟器启动失败: " + err);
+                        return false;
                     }
-                    if (err.empty()) {
-                        int wait_s = (int)cur.config.get_path_int("connect.emulator_wait_sec", 120);
-                        if (wait_s < 30) wait_s = 30;
-                        if (wait_s > 300) wait_s = 300;
-                        if (emulators_->wait_boot(cur.emulator_id, wait_s, err)) {
-                            log_emu("托管模拟器已就绪: " + inst.adb_serial());
-                        } else {
-                            log_emu("托管模拟器等待超时: " + err);
-                        }
+                    int64_t wait_s = cur.config.get_path_int("connect.emulator_wait_sec", 120);
+                    if (!emulators_->wait_boot(cur.emulator_id, (int)std::clamp<int64_t>(wait_s, 30, 300), err)) {
+                        log_emu("托管模拟器未就绪: " + err);
+                        return false;
                     }
+                    log_emu("托管模拟器已就绪: " + inst.adb_serial());
                 }
             }
             std::string mode = cur.config.get_path_str("connect.mode", "win32");
             std::string addr = cur.config.get_path_str("adb.address", "");
             if (mode == "adb" && !addr.empty()) {
                 for (const auto& other : executors()) {
-                    if (other.id == id || other.kind != "maa") continue;
+                    if (other.id == id) continue;
+                    if (other.kind != "maa" && other.kind != "maaend") continue;
                     if (other.config.get_path_str("connect.mode", "win32") != "adb") continue;
                     if (other.config.get_path_str("adb.address", "") != addr) continue;
                     if (!running_task_of(other.id).empty()) continue;
@@ -411,8 +528,11 @@ public:
                 }
             }
         }
-        ensure_worker(id);
-        auto w = worker_of(id);
+        if (!ensure_worker(id)) return false;
+        ExecutorEntry latest;
+        if (!get_executor(id, latest) || !latest.worker ||
+            latest.emulator_id != cur.emulator_id) return false;
+        auto w = latest.worker;
         if (!w) return false;
         mj::Value r;
         // 连接超时 60s（原 180s 太长：期间 backend 线程被独占，
@@ -2258,21 +2378,7 @@ private:
         if (e.connect.is_object()) {
             for (auto& kv : e.connect.members()) conn.set(kv.first, kv.second);
         }
-        if (e.kind == "maa" && !e.emulator_id.empty() && emulators_) {
-            EmulatorInstance inst;
-            if (emulators_->get(e.emulator_id, inst)) {
-                conn.set("mode", "adb");
-                conn.set("adb_path", emulators_->adb_path());
-                conn.set("address", inst.adb_serial());
-                conn.set("config", "General");
-                if (conn.get_str("touch_mode", "").empty()) conn.set("touch_mode", "maatouch");
-                conn.set("emulator_launch", false);
-                conn.set("managed_emulator_id", e.emulator_id);
-            }
-        }
-        // 游戏包名透传：托管模拟器上要由 hub 预启动的游戏包（如 com.hypergryph.arknights）
-        std::string pkg = conn.get_str("package_name", "");
-        if (e.kind == "maa" && !pkg.empty()) wcfg.set("package_name", pkg);
+        apply_worker_connect(e, conn, wcfg);
         std::string mode = conn.get_str("mode", "win32");
         if (mode == "adb") {
             mj::Value adb = mj::Value::object();
@@ -2283,6 +2389,34 @@ private:
         }
         wcfg.set("connect", std::move(conn));
         return wcfg;
+    }
+
+    // 托管模拟器：两种执行器都走 adb 控制器，MaaEnd 只是多挂 resource_adb。
+    // 模拟器本身就是被控设备，不需要窗口句柄。
+    void apply_worker_connect(const ExecutorEntry& e, mj::Value& conn, mj::Value& wcfg) const {
+        const bool managed = (e.kind == "maa" || e.kind == "maaend") && !e.emulator_id.empty();
+        if (managed && emulators_) {
+            EmulatorInstance inst;
+            if (emulators_->get(e.emulator_id, inst)) {
+                conn.set("mode", "adb");
+                conn.set("adb_path", emulators_->adb_path());
+                conn.set("address", inst.adb_serial());
+                conn.set("config", "General");
+                if (conn.get_str("touch_mode", "").empty()) conn.set("touch_mode", "maatouch");
+                conn.set("emulator_launch", false);
+                conn.set("managed_emulator_id", e.emulator_id);
+                conn.set("hwnd", (int64_t)0);
+            }
+        }
+        // 游戏包名透传：托管模拟器上要由 hub 预启动的游戏包（如 com.hypergryph.arknights）
+        std::string pkg = conn.get_str("package_name", "");
+        if (e.kind == "maa" && pkg.empty() && emulators_ && !e.emulator_id.empty()) {
+            EmulatorInstance inst;
+            if (emulators_->get(e.emulator_id, inst)) {
+                if (const auto* gp = EmulatorManager::find_game_preset(inst.game)) pkg = gp->package;
+            }
+        }
+        if (e.kind == "maa" && !pkg.empty()) wcfg.set("package_name", pkg);
     }
 
     void restart_worker(const std::string& id) {
@@ -2502,6 +2636,72 @@ private:
 
     // 调用方已持有 mtx_ 时用这个：save_executors 内部还会再加一次锁，
     // 持锁再调用 = 同线程递归加锁（未定义行为，实测直接崩进程）
+    // 绑定前置：只有 MAA / MaaEnd 能挂托管模拟器，实例必须真实存在。
+    bool validate_emulator_binding_locked(const ExecutorEntry& e, const std::string& emu_id,
+                                          std::string& err) const {
+        if (e.kind != "maa" && e.kind != "maaend") {
+            err = "只有 MAA / MaaEnd 执行器可绑定托管模拟器";
+            return false;
+        }
+        EmulatorInstance inst;
+        if (!emulators_ || !emulators_->get(emu_id, inst)) {
+            err = "模拟器实例不存在: " + emu_id;
+            return false;
+        }
+        return true;
+    }
+
+    // 一次性提交：新配置整体写临时文件再原子替换，落盘成功后才改进程内状态。
+    // 受影响执行器正在启动中则拒绝，避免半新半旧。
+    bool commit_executor_edits_locked(std::map<std::string, ExecutorEntry>& changes,
+                                      std::string& err) {
+        if (changes.empty()) return true;
+        std::map<std::string, ExecutorEntry> staged = executors_;
+        std::vector<std::string> restart;
+        for (auto& kv : changes) {
+            ExecutorEntry next = kv.second;
+            next.config = build_worker_config(next);
+            auto old = staged.find(kv.first);
+            if (old != staged.end() && old->second.worker &&
+                mj::Value::dump(old->second.config) != mj::Value::dump(next.config)) {
+                restart.push_back(kv.first);
+            }
+            staged[kv.first] = next;
+        }
+        mj::Value v = mj::Value::object();
+        mj::Value arr = mj::Value::array();
+        for (auto& kv : staged) arr.push(kv.second.to_json());
+        v.set("executors", std::move(arr));
+        const std::string path = util::exe_dir() + "\\state\\executors.json";
+        const std::string tmp = path + ".staged";
+        if (!util::write_file(tmp, mj::Value::dump_pretty(v))) {
+            err = "保存执行器配置失败";
+            return false;
+        }
+        if (!MoveFileExW(util::utf8_to_wide(tmp).c_str(), util::utf8_to_wide(path).c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DeleteFileW(util::utf8_to_wide(tmp).c_str());
+            err = "提交执行器配置失败";
+            return false;
+        }
+        for (auto& kv : changes) {
+            auto it = staged.find(kv.first);
+            if (it != staged.end()) executors_[kv.first] = it->second;
+        }
+        pending_restart_ = std::move(restart);
+        return true;
+    }
+
+    // 提交完成后按需重启受影响 worker（必须锁外调用）
+    void finish_executor_edits(const std::map<std::string, ExecutorEntry>&) {
+        std::vector<std::string> ids;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            ids.swap(pending_restart_);
+        }
+        for (const auto& id : ids) restart_worker(id);
+    }
+
     void save_executors_locked() {
         mj::Value v = mj::Value::object();
         mj::Value arr = mj::Value::array();
@@ -2570,6 +2770,7 @@ private:
 
     mutable std::mutex mtx_;
     std::map<std::string, ExecutorEntry> executors_;
+    std::vector<std::string> pending_restart_;   // 提交后待重启的 worker（受 mtx_ 保护）
 
     std::mutex ev_mtx_;
     std::vector<std::shared_ptr<HubEvent>> events_;

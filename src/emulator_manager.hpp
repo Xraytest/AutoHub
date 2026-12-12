@@ -8,9 +8,13 @@
 //   <state_dir>\emulators.json
 #pragma once
 #include <windows.h>
+#include <iphlpapi.h>
+#include <tlhelp32.h>
+#pragma comment(lib, "iphlpapi.lib")
 
 #include <algorithm>
 #include <atomic>
+#include <filesystem>
 #include <cctype>
 #include <cstring>
 #include <mutex>
@@ -31,6 +35,16 @@ struct EmulatorImagePreset {
     std::string tag;
     std::string label;
     std::string repo_url;
+};
+
+// 「这个模拟器是给哪个游戏用的」：创建时一次选定，之后写进实例与自动化连接。
+struct EmulatorGamePreset {
+    std::string key;          // arknights / endfield
+    std::string label;        // 界面上显示的名字
+    std::string package;      // Android 包名；空表示由自动化自己处理
+    int rec_api = 33;         // 推荐镜像
+    std::string rec_tag = "google_apis";
+    std::string note;         // 一句话说明
 };
 
 struct EmulatorRuntimeStatus {
@@ -78,12 +92,21 @@ struct EmulatorInstance {
     int dpi = 240;
     std::string gpu_mode = "auto";
     bool headless = false;
+    // 这个实例服务的游戏（EmulatorGamePreset::key），空 = 未指定
+    std::string game;
+    // 克隆来源实例 id（基础镜像），空 = 直接从系统镜像创建
+    std::string template_id;
+    // 基底镜像：装好游戏的模板实例，新建实例只能从基底克隆
+    bool is_base = false;
+    // 克隆实例首次开机时是否已清掉从基底继承的账号（清过就不再动，避免把用户自己登录的号删掉）
+    bool account_cleared = false;
     double created_at = 0;
     // 国内网络校验端点已写入（写入后跨重启保留，避免每次开机重复 adb 调用）
     bool cn_net_ok = false;
 
     // 运行时状态（不持久化）
     std::string state = "stopped";        // stopped | starting | running | error
+    bool route_ok = false;                // 本次开机已确认 eth0 默认路由
     uint32_t pid = 0;
     bool adb_online = false;
     std::string last_error;
@@ -114,6 +137,10 @@ struct EmulatorInstance {
         v.set("dpi", (int64_t)dpi);
         v.set("gpu_mode", gpu_mode);
         v.set("headless", headless);
+        if (!game.empty()) v.set("game", game);
+        if (!template_id.empty()) v.set("template_id", template_id);
+        if (is_base) v.set("is_base", true);
+        if (account_cleared) v.set("account_cleared", true);
         v.set("created_at", created_at);
         v.set("cn_net_ok", cn_net_ok);
         v.set("state", state);
@@ -139,6 +166,10 @@ struct EmulatorInstance {
         e.dpi = (int)v.get_int("dpi", 240);
         e.gpu_mode = v.get_str("gpu_mode", "auto");
         e.headless = v.get_bool("headless", false);
+        e.game = v.get_str("game", "");
+        e.template_id = v.get_str("template_id", "");
+        e.is_base = v.get_bool("is_base", false);
+        e.account_cleared = v.get_bool("account_cleared", false);
         e.created_at = (double)v.get_int("created_at", 0);
         e.cn_net_ok = v.get_bool("cn_net_ok", false);
         return e;
@@ -147,14 +178,16 @@ struct EmulatorInstance {
 
 class EmulatorManager {
 public:
-    static constexpr int kDefaultApiLevel = 31;
-    static constexpr const char* kDefaultImageTag = "google_apis";
+    static constexpr int kDefaultApiLevel = 35;
+    static constexpr const char* kDefaultImageTag = "google_apis_playstore";
     // 「下载所需资源」默认装的镜像：API 31 google_apis x86_64 实测带 ndk ARM 翻译层
     // （abilist=x86_64,arm64-v8a、native.bridge=libndk_translation.so）且新一代框架实测
     // 能把官服 ARM-only 游戏（明日方舟 v2.8.01）跑过首启协议/资源下载流程；
     // API 30 同样带翻译层、能安装启动，但游戏原生网络线程在其框架下确定性 SIGSEGV（3/3 复现）；
-    // playstore 33/28 镜像实测无翻译层；google_apis 33/34 实测无翻译层。
-    static constexpr const char* kDefaultInstallTag = "google_apis";
+    // API 35 google_apis_playstore（Android 15）实测：ARM 翻译完整，明日方舟（GLES2）
+    // 与终末地（GLES3/Vulkan）都能起，故作为默认镜像；旧 API 31 google_apis 只跑得动方舟，
+    // 终末地在它的翻译层里会因为缺 GLES3.2/Vulkan 入口崩在 libndk_translation_proxy 里。
+    static constexpr const char* kDefaultInstallTag = "google_apis_playstore";
     static constexpr const char* kRepoBaseUrl = "https://dl.google.com/android/repository/";
     static constexpr const char* kRepoXmlUrl = "https://dl.google.com/android/repository/repository2-3.xml";
     static constexpr const char* kGoogleSysImgBaseUrl = "https://dl.google.com/android/repository/sys-img/google_apis/";
@@ -177,16 +210,55 @@ public:
         return util::exe_dir() + "\\emulators";
     }
 
+    // dl.google.com 在部分网络不可达：同等路径回落到腾讯镜像（内容同官方仓库）
+    static constexpr const char* kMirrorRoot = "https://mirrors.cloud.tencent.com/AndroidSDK/";
+    static std::string mirror_of(const std::string& url) {
+        static const std::string kSrc = "https://dl.google.com/android/repository/";
+        if (url.rfind(kSrc, 0) == 0) return std::string(kMirrorRoot) + url.substr(kSrc.size());
+        return {};
+    }
+    static std::string fetch_catalog(const std::string& url, const AppSettings* s) {
+        std::string xml = CoreManager::fetch_url(url, 20000, s);
+        if (xml.empty()) {
+            const std::string m = mirror_of(url);
+            if (!m.empty()) xml = CoreManager::fetch_url(m, 20000, s);
+        }
+        return xml;
+    }
+    static bool download_any(const std::string& url, const std::string& dest,
+                             std::atomic<int>* progress, const AppSettings* s) {
+        if (CoreManager::download_file(url, dest, progress, s)) return true;
+        const std::string m = mirror_of(url);
+        return !m.empty() && CoreManager::download_file(m, dest, progress, s);
+    }
+
     static std::vector<EmulatorImagePreset> image_presets() {
         return {
-            { 31, "google_apis", "Android 12 (Google APIs / 实测带 ARM 翻译层，官服 ARM-only 游戏可跑通首启流程)", kGoogleSysImgXmlUrl },
-            { 30, "google_apis", "Android 11 (Google APIs / 带 ARM 翻译层，可装可启动但游戏原生网络线程实测易崩)", kGoogleSysImgXmlUrl },
-            { 33, "google_apis", "Android 13 (Google APIs / 未带 ARM 翻译层)", kGoogleSysImgXmlUrl },
-            { 34, "google_apis", "Android 14 (Google APIs / 未带 ARM 翻译层)", kGoogleSysImgXmlUrl },
-            { 33, "google_apis_playstore", "Android 13 PlayStore x86_64（实测无 ARM 翻译层）", kPlaystoreSysImgXmlUrl },
-            { 34, "google_apis_playstore", "Android 14 PlayStore x86_64（实测无 ARM 翻译层）", kPlaystoreSysImgXmlUrl },
+            { 31, "google_apis", "Android 12", kGoogleSysImgXmlUrl },
+            { 30, "google_apis", "Android 11", kGoogleSysImgXmlUrl },
+            { 33, "google_apis", "Android 13", kGoogleSysImgXmlUrl },
+            { 34, "google_apis", "Android 14", kGoogleSysImgXmlUrl },
+            { 33, "google_apis_playstore", "Android 13 (Play)", kPlaystoreSysImgXmlUrl },
+            { 34, "google_apis_playstore", "Android 14 (Play)", kPlaystoreSysImgXmlUrl },
+            { 35, "google_apis_playstore", "Android 15 (Play)", kPlaystoreSysImgXmlUrl },
             { 30, "default",     "Android 11 (AOSP 轻量)",                 kAospSysImgXmlUrl },
         };
+    }
+
+    // 目前只接了两种游戏的自动化：MAA（明日方舟）与 MaaEnd（终末地）
+    static std::vector<EmulatorGamePreset> game_presets() {
+        return {
+            { "arknights", "明日方舟", "com.hypergryph.arknights", 31, "google_apis",
+              "用 Android 12" },
+            { "endfield", "终末地", "com.hypergryph.endfield", 33, "google_apis",
+              "MaaEnd 走 adb 控制器；本机实测该模拟器 3D 图形不足，Unity Gfx 初始化会失败" },
+        };
+    }
+
+    static const EmulatorGamePreset* find_game_preset(const std::string& key) {
+        static const auto presets = game_presets();
+        for (const auto& g : presets) if (g.key == key) return &g;
+        return nullptr;
     }
 
     std::string root() const { return root_; }
@@ -245,8 +317,15 @@ public:
                                bool force = false,
                                std::string* err = nullptr) {
         if (!install_runtime(progress, stage, settings, stage_mtx, force, err)) return false;
-        return install_image(kDefaultApiLevel, kDefaultInstallTag,
-                             progress, stage, settings, stage_mtx, force, err);
+        if (!install_image(kDefaultApiLevel, kDefaultInstallTag,
+                           progress, stage, settings, stage_mtx, force, err)) {
+            return false;
+        }
+        // 首次资源拉取时在本地把公用基底建好（不随安装包分发），之后新建实例都从它克隆
+        std::string base_err;
+        ensure_base("基底·全部游戏", base_err);
+        if (progress) *progress = 100;
+        return true;
     }
 
     std::vector<EmulatorInstance> list() const {
@@ -258,6 +337,54 @@ public:
         std::lock_guard<std::mutex> lk(mtx_);
         for (const auto& inst : instances_) {
             if (inst.id == id) { out = inst; return true; }
+        }
+        return false;
+    }
+
+    // 托管模拟器的可见窗口（MaaEnd 靠窗口抓图，不用 adb）
+    bool window_handle(const std::string& id, HWND& out) const {
+        EmulatorInstance inst;
+        if (!get(id, inst)) return false;
+        std::vector<DWORD> pids;
+        if (inst.pid) pids = util::process_tree_pids((DWORD)inst.pid);
+        const DWORD listener = tcp_listener_pid(inst.port);
+        if (listener) {
+            for (DWORD p : util::process_tree_pids(listener)) {
+                if (std::find(pids.begin(), pids.end(), p) == pids.end()) pids.push_back(p);
+            }
+        }
+        if (pids.empty()) return false;
+        return util::find_window_of_pids(pids, out);
+    }
+
+    // 等窗口出现（启动后 UI 要比 adb 早就绪，这里不依赖 boot 完成）
+    bool wait_window(const std::string& id, int seconds, HWND& out, std::string& err) {
+        const double deadline = util::now_sec() + (double)seconds;
+        HWND hwnd = nullptr;
+        while (util::now_sec() < deadline) {
+            if (window_handle(id, hwnd)) {
+                out = hwnd;
+                return true;
+            }
+            EmulatorInstance inst;
+            if (get(id, inst) && inst.state == "error") {
+                err = inst.last_error.empty() ? "模拟器启动失败" : inst.last_error;
+                return false;
+            }
+            Sleep(400);
+        }
+        err = "等待模拟器窗口超时（" + std::to_string(seconds) + " 秒）";
+        return false;
+    }
+
+    bool set_headless(const std::string& id, bool headless) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        for (auto& i : instances_) {
+            if (i.id != id) continue;
+            if (i.headless == headless) return true;
+            i.headless = headless;
+            save_locked();
+            return true;
         }
         return false;
     }
@@ -395,7 +522,7 @@ public:
         }
 
         set_stage("获取 Android SDK 目录");
-        std::string xml = CoreManager::fetch_url(kRepoXmlUrl, 20000, settings);
+        std::string xml = fetch_catalog(kRepoXmlUrl, settings);
         if (xml.empty()) return fail("获取 SDK 目录失败（请检查网络或代理）");
 
         std::string tmp = root_ + "\\.tmp_rt_" + util::random_hex(4);
@@ -413,7 +540,7 @@ public:
             }
             set_stage("下载 platform-tools (" + rev + ")");
             std::string zip = tmp + "\\platform-tools.zip";
-            if (!CoreManager::download_file(url, zip, progress, settings)) {
+            if (!download_any(url, zip, progress, settings)) {
                 return fail("下载 platform-tools 失败");
             }
             set_stage("解压 platform-tools");
@@ -437,7 +564,7 @@ public:
             }
             set_stage("下载 Android Emulator (" + rev + ")");
             std::string zip = tmp + "\\emulator.zip";
-            if (!CoreManager::download_file(url, zip, progress, settings)) {
+            if (!download_any(url, zip, progress, settings)) {
                 return fail("下载 Android Emulator 失败");
             }
             set_stage("解压 Android Emulator");
@@ -507,7 +634,7 @@ public:
         std::string pkg_path = "system-images;android-" + std::to_string(api_level) + ";" + tag + ";x86_64";
 
         set_stage("获取系统镜像目录");
-        std::string xml = CoreManager::fetch_url(xml_url, 20000, settings);
+        std::string xml = fetch_catalog(xml_url, settings);
         if (xml.empty()) return fail("获取系统镜像目录失败");
 
         std::string url, rev;
@@ -525,7 +652,7 @@ public:
 
         set_stage("下载系统镜像 Android " + std::to_string(api_level) + " (" + tag + " r" + rev + ")");
         std::string zip = tmp + "\\sysimg.zip";
-        if (!CoreManager::download_file(url, zip, progress, settings)) {
+        if (!download_any(url, zip, progress, settings)) {
             return fail("下载系统镜像失败");
         }
 
@@ -560,19 +687,37 @@ public:
                             int height = 720,
                             int dpi = 240,
                             bool headless = false,
-                            const std::string& gpu_mode = "auto") {
+                            const std::string& gpu_mode = "auto",
+                            const std::string& game = "", int disk_mb = 32768) {
         EmulatorInstance inst;
         {
             std::lock_guard<std::mutex> lk(mtx_);
             inst.id = "emu-" + util::random_hex(3);
-            inst.name = name.empty() ? ("模拟器-" + inst.id.substr(4)) : name;
+            // 选了游戏就用游戏名当默认名字（重复时补短 ID），比「模拟器-3b8bea」好认
+            inst.game = find_game_preset(game) ? game : std::string();
+            if (!name.empty()) {
+                inst.name = name;
+            } else if (const auto* gp = find_game_preset(inst.game)) {
+                inst.name = gp->label;
+                for (const auto& other : instances_) {
+                    if (other.name == inst.name) { inst.name += "-" + inst.id.substr(4, 4); break; }
+                }
+            } else {
+                inst.name = "模拟器-" + inst.id.substr(4);
+            }
             inst.api_level = api_level > 0 ? api_level : kDefaultApiLevel;
             inst.image_tag = image_tag.empty() ? kDefaultImageTag : image_tag;
             inst.abi = "x86_64";
             inst.port = allocate_port_locked();
+            if (inst.port == 0) {
+                // 5554-5680 全被占用（可能被其他模拟器占着），不抢端口也不复用
+                inst.id.clear();
+                return inst;
+            }
             inst.cpu_cores = std::clamp(cpu_cores, 1, 16);
             inst.ram_mb = std::clamp(ram_mb, 1024, 32768);
-            inst.disk_mb = 32768;
+            // 基座要同时装两个游戏（方舟 17GB + 终末地），留足解压余量，默认 64GB
+            inst.disk_mb = std::clamp(disk_mb > 0 ? disk_mb : 65536, 8192, 262144);
             inst.width = std::clamp(width, 480, 3840);
             inst.height = std::clamp(height, 480, 2160);
             inst.dpi = std::clamp(dpi, 120, 640);
@@ -586,19 +731,185 @@ public:
         return inst;
     }
 
+    // 唯一的默认基底：优先标记为 is_base 且带游戏的实例
+    std::string default_base_id() const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        for (const auto& x : instances_) {
+            if (x.is_base && !x.game.empty()) return x.id;
+        }
+        for (const auto& x : instances_) {
+            if (x.is_base) return x.id;
+        }
+        return {};
+    }
+
+    // 资源下载阶段就把公用基底备好：没有基底时建一个装好 APK 的空载基底并标记。
+    // 返回基底 id（可能是已存在的），失败返回空。
+    std::string ensure_base(const std::string& name, std::string& err) {
+        const std::string have = default_base_id();
+        if (!have.empty()) return have;
+        EmulatorInstance inst = create(name, kDefaultApiLevel, kDefaultImageTag, 4, 3072,
+                                       1280, 720, 240, /*headless=*/true, "host", "");
+        if (inst.id.empty()) { err = "创建基底实例失败（端口耗尽？）"; return {}; }
+        if (!set_base(inst.id, true, err)) { return {}; }
+        return inst.id;
+    }
+
+    // 把一个实例设为/取消「基底镜像」。同一种游戏只允许一个基底，
+    // 这样新建实例时下拉不会出现一堆同名候选。
+    bool set_base(const std::string& id, bool on, std::string& err) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = std::find_if(instances_.begin(), instances_.end(),
+                               [&](const EmulatorInstance& x) { return x.id == id; });
+        if (it == instances_.end()) { err = "模拟器实例不存在: " + id; return false; }
+        if (on && it->is_base) return true;
+        if (on) {
+            for (auto& other : instances_) {
+                if (other.id == it->id) continue;
+                // 同一游戏只保留一个基底；不同游戏的基底互不影响（最多两个）
+                if (other.is_base && other.game == it->game) {
+                    other.is_base = false;
+                }
+            }
+        }
+        it->is_base = on;
+        save_locked();
+        return true;
+    }
+
+    // 从现有实例（通常是装好游戏并完成热更的基础镜像）克隆一个新实例。
+    // 大尺寸 userdata-qemu.img 用硬链接共享，真正占用空间的 qcow2 覆盖层整份复制。
+    // 克隆基底：cpu/ram/分辨率/无头 允许覆盖（0 或 false 表示沿用基底的）
+    EmulatorInstance clone_from(const std::string& src_id, const std::string& name,
+                                std::string& err, int cpu_cores = 0, int ram_mb = 0,
+                                int width = 0, int height = 0, int headless = -1) {
+        EmulatorInstance src, inst;
+        if (!get(src_id, src)) { err = "基础镜像实例不存在: " + src_id; return inst; }
+        if (src.state == "running" || src.state == "starting") {
+            err = "基础镜像正在运行，请先停止再克隆";
+            return inst;
+        }
+        const std::string src_dir = avd_root() + "\\" + src_id + ".avd";
+        std::string src_ov = src_dir + "\\userdata-qemu.img.qcow2";
+        std::string src_raw = src_dir + "\\userdata-qemu.img";
+        if (!util::file_exists(src_ov)) { err = "基础镜像没有数据盘（userdata-qemu.img.qcow2）"; return inst; }
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            inst.id = "emu-" + util::random_hex(3);
+            inst.name = name.empty() ? (src.name + "-副本") : name;
+            for (const auto& other : instances_) {
+                if (other.name == inst.name) { inst.name += "-" + inst.id.substr(4, 4); break; }
+            }
+            inst.api_level = src.api_level;
+            inst.image_tag = src.image_tag;
+            inst.abi = src.abi;
+            inst.game = src.game;
+            inst.port = allocate_port_locked();
+            if (inst.port == 0) { err = "没有可用端口"; inst.id.clear(); return inst; }
+            inst.cpu_cores = cpu_cores > 0 ? std::clamp(cpu_cores, 1, 16) : src.cpu_cores;
+            inst.ram_mb = ram_mb > 0 ? std::clamp(ram_mb, 1024, 32768) : src.ram_mb;
+            inst.disk_mb = src.disk_mb;
+            inst.width = width > 0 ? std::clamp(width, 480, 3840) : src.width;
+            inst.height = height > 0 ? std::clamp(height, 480, 2160) : src.height;
+            inst.dpi = src.dpi;
+            inst.gpu_mode = src.gpu_mode;
+            inst.headless = headless < 0 ? src.headless : (headless != 0);
+            inst.template_id = src_id;
+            inst.created_at = util::now_sec();
+            write_avd_files_locked(inst);
+        }
+        const std::string dst_dir = avd_root() + "\\" + inst.id + ".avd";
+        const std::string dst_raw = dst_dir + "\\userdata-qemu.img";
+        // 整目录复制：qcow2 覆盖层之外还有 encryptionkey.img / cache.img / version_num.cache 等，
+        // 少一个就起不来（实测只拷覆盖层会卡在 init 早期）。
+        std::error_code ec;
+        {
+            const std::wstring wsrc = util::utf8_to_wide(src_dir);
+            const std::wstring wdst = util::utf8_to_wide(dst_dir);
+            for (const auto& entry : std::filesystem::directory_iterator(wsrc, ec)) {
+                const std::wstring name = entry.path().filename().wstring();
+                if (name == L"userdata-qemu.img" || name == L"config.ini" ||
+                    name == L"multiinstance.lock" || name == L"hardware-qemu.ini.lock" ||
+                    name == L"hardware-qemu.ini") {
+                    continue;
+                }
+                if (entry.is_directory(ec)) {
+                    std::filesystem::copy(entry.path(), wdst + L"\\" + name,
+                                          std::filesystem::copy_options::recursive |
+                                              std::filesystem::copy_options::overwrite_existing,
+                                          ec);
+                } else {
+                    std::filesystem::copy_file(entry.path(), wdst + L"\\" + name,
+                                               std::filesystem::copy_options::overwrite_existing,
+                                               ec);
+                }
+                if (ec) break;
+            }
+        }
+        const std::string dst_ov = dst_dir + "\\userdata-qemu.img.qcow2";
+        if (ec || !util::file_exists(dst_ov)) {
+            std::filesystem::remove_all(util::utf8_to_wide(dst_dir), ec);
+            err = "复制基础镜像数据盘失败（磁盘空间不足？）";
+            inst.id.clear();
+            return inst;
+        }
+        // 数据盘必须真的带过来：源覆盖层为空 / 复制成 0 字节时，克隆出来是空系统（没有游戏），
+        // 之前这种现象会"克隆成功但里面什么都没有"，所以这里直接判失败。
+        {
+            std::error_code sz_ec;
+            const auto src_sz = std::filesystem::file_size(util::utf8_to_wide(src_ov), sz_ec);
+            const auto dst_sz = std::filesystem::file_size(util::utf8_to_wide(dst_ov), sz_ec);
+            if (src_sz < 16ull * 1024 * 1024 || dst_sz != src_sz) {
+                std::filesystem::remove_all(util::utf8_to_wide(dst_dir), ec);
+                err = "基础镜像没有可用的数据盘（" + std::to_string(src_sz / (1024ull * 1024ull)) +
+                      "MB）；请先在该实例里装好游戏并正常关机";
+                inst.id.clear();
+                return inst;
+            }
+        }
+        // 原始 32GB raw 只是稀疏初始化盘，硬链接共享即可，不占额外空间
+        if (!CreateHardLinkW(util::utf8_to_wide(dst_raw).c_str(),
+                             util::utf8_to_wide(src_raw).c_str(), nullptr)) {
+            CopyFileW(util::utf8_to_wide(src_raw).c_str(), util::utf8_to_wide(dst_raw).c_str(), FALSE);
+        }
+        std::lock_guard<std::mutex> lk(mtx_);
+        instances_.push_back(inst);
+        save_locked();
+        return inst;
+    }
+
     bool remove(const std::string& id) {
         EmulatorInstance cur;
         if (!get(id, cur)) return false;
         std::string err;
-        stop(id, err);
+        if (!stop(id, err)) return false;
 
         std::lock_guard<std::mutex> lk(mtx_);
         auto it = std::find_if(instances_.begin(), instances_.end(), [&](const EmulatorInstance& x) {
             return x.id == id;
         });
-        if (it == instances_.end()) return false;
-        DeleteFileW(util::utf8_to_wide(avd_root() + "\\" + id + ".ini").c_str());
-        CoreManager::remove_tree(avd_root() + "\\" + id + ".avd");
+        if (it == instances_.end() || it->state != "stopped") return false;
+        auto fail = [&](std::string message) {
+            it->state = "error";
+            it->last_error = std::move(message);
+            return false;
+        };
+        const std::string dir = avd_root() + "\\" + id + ".avd";
+        CoreManager::remove_tree(dir);
+        if (GetFileAttributesW(util::utf8_to_wide(dir).c_str()) != INVALID_FILE_ATTRIBUTES) {
+            return fail("无法删除模拟器目录: " + dir);
+        }
+        const DWORD dir_err = GetLastError();
+        if (dir_err != ERROR_FILE_NOT_FOUND && dir_err != ERROR_PATH_NOT_FOUND) {
+            return fail("无法确认模拟器目录已删除: " + dir);
+        }
+        const std::string ini = avd_root() + "\\" + id + ".ini";
+        if (!DeleteFileW(util::utf8_to_wide(ini).c_str())) {
+            const DWORD ini_err = GetLastError();
+            if (ini_err != ERROR_FILE_NOT_FOUND && ini_err != ERROR_PATH_NOT_FOUND) {
+                return fail("无法删除模拟器配置: " + ini);
+            }
+        }
         instances_.erase(it);
         save_locked();
         return true;
@@ -607,39 +918,57 @@ public:
     // ---------------------------------------------------------------- 生命周期控制
     bool start(const std::string& id, std::string& err) {
         err.clear();
-        if (!util::file_exists(emulator_path())) {
-            err = "Android Emulator 运行时未安装";
-            return false;
-        }
-        EmulatorInstance inst;
-        if (!get(id, inst)) {
+        // 只判断目标实例是否已有进程；ADB 就绪和网络适配由独立路径处理。
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = std::find_if(instances_.begin(), instances_.end(), [&](const EmulatorInstance& x) {
+            return x.id == id;
+        });
+        if (it == instances_.end()) {
             err = "模拟器实例不存在: " + id;
             return false;
         }
-        if (!has_image(inst.api_level, inst.image_tag, inst.abi)) {
-            err = "系统镜像未下载: " + inst.image_key();
-            set_instance_error(id, err);
+        auto& inst = *it;
+        inst.route_ok = false;   // 新进程 = 新开机，路由要重新确认
+        auto fail = [&](std::string message) {
+            err = std::move(message);
+            inst.state = "error";
+            inst.adb_online = false;
+            inst.last_error = err;
             return false;
+        };
+        if (!util::file_exists(emulator_path())) {
+            return fail("Android Emulator 运行时未安装");
+        }
+        if (!has_image(inst.api_level, inst.image_tag, inst.abi)) {
+            return fail("系统镜像未下载: " + inst.image_key());
         }
 
-        refresh_status();
-        if (get(id, inst) && (inst.state == "running" || (inst.pid != 0 && is_pid_alive(inst.pid)))) {
+        const DWORD listener = tcp_listener_pid(inst.port);
+        // 优先检查实际监听者，不能让一个仍存活的 launcher 掩盖外部端口占用。
+        if (listener != 0 && !is_managed_emulator_pid(listener)) {
+            return fail("端口 " + std::to_string(inst.port) + " 已被其他程序占用，无法启动");
+        }
+        // launcher 可能还没绑定端口，也可能和实际监听的 QEMU 是不同进程。
+        const bool tracked = inst.pid != 0 && (inst.pid == listener || is_managed_emulator_pid(inst.pid));
+        const DWORD existing_pid = tracked ? inst.pid : listener;
+        if (existing_pid != 0) {
+            if (listener == 0 || inst.pid != existing_pid || inst.state != "running") {
+                inst.pid = existing_pid;
+                inst.state = "starting";
+                inst.adb_online = false;
+            }
+            inst.last_error.clear();
             return true;
         }
 
         util::ensure_dir(sdk_root() + "\\platforms");
-        {
-            std::lock_guard<std::mutex> lk(mtx_);
-            for (const auto& x : instances_) {
-                if (x.id == id) { write_avd_files_locked(x); break; }
-            }
-        }
+        write_avd_files_locked(inst);
 
         std::wstring cmd = L"\"" + util::utf8_to_wide(emulator_path()) + L"\""
             + L" -avd " + util::utf8_to_wide(inst.id)
             + L" -port " + std::to_wstring(inst.port)
             + L" -no-boot-anim"
-            + L" -gpu " + util::utf8_to_wide(inst.gpu_mode.empty() ? "auto" : inst.gpu_mode)
+            + L" -gpu " + util::utf8_to_wide(resolve_gpu_mode(inst))
             + L" -no-snapshot-save";
         if (inst.headless) cmd += L" -no-window -no-audio";
 
@@ -657,26 +986,14 @@ public:
         DWORD flags = CREATE_UNICODE_ENVIRONMENT | (inst.headless ? CREATE_NO_WINDOW : 0);
         if (!CreateProcessW(nullptr, cmd_buf.data(), nullptr, nullptr, FALSE,
                             flags, env.data(), wdir.c_str(), &si, &pi)) {
-            err = "启动 emulator.exe 失败 err=" + std::to_string(GetLastError());
-            set_instance_error(id, err);
-            return false;
+            return fail("启动 emulator.exe 失败 err=" + std::to_string(GetLastError()));
         }
-        uint32_t pid = (uint32_t)pi.dwProcessId;
+        inst.pid = (uint32_t)pi.dwProcessId;
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
-
-        {
-            std::lock_guard<std::mutex> lk(mtx_);
-            for (auto& x : instances_) {
-                if (x.id == id) {
-                    x.pid = pid;
-                    x.state = "starting";
-                    x.adb_online = false;
-                    x.last_error.clear();
-                    break;
-                }
-            }
-        }
+        inst.state = "starting";
+        inst.adb_online = false;
+        inst.last_error.clear();
         return true;
     }
 
@@ -696,11 +1013,19 @@ public:
 
         const double t0 = util::now_sec();
         while (util::now_sec() - t0 < (double)timeout_sec) {
+            const DWORD listener = tcp_listener_pid(inst.port);
+            if (listener != 0 && !is_managed_emulator_pid(listener)) {
+                err = "端口 " + std::to_string(inst.port) + " 已被其他程序占用，无法等待开机";
+                set_instance_error(id, err);
+                return false;
+            }
             std::string out;
             std::wstring cmd = L"\"" + util::utf8_to_wide(adb_path()) + L"\" -s "
                 + util::utf8_to_wide(inst.adb_serial()) + L" shell getprop sys.boot_completed";
-            if (util::run_capture(cmd, out, 4000)) {
-                if (util::trim_ascii(out) == "1") {
+            if (listener != 0 && util::run_capture(cmd, out, 4000)) {
+                if (util::trim_ascii(out) == "1" && tcp_listener_pid(inst.port) == listener
+                    && is_managed_emulator_pid(listener)) {
+                    ensure_guest_route(inst);   // eth0 默认路由：缺了游戏会报「资源载入异常 1103」
                     const bool net_ok = provision_cn_network_check(inst);
                     std::lock_guard<std::mutex> lk(mtx_);
                     for (auto& x : instances_) {
@@ -726,6 +1051,83 @@ public:
         err = "等待模拟器开机超时 (" + std::to_string(timeout_sec) + "s)";
         set_instance_error(id, err);
         return false;
+    }
+
+    // 克隆实例首启清掉从基底继承的账号（只删 SDK 账号缓存，不动游戏资源）
+    bool clear_clone_account(const EmulatorInstance& inst) {
+        std::string out;
+        auto sh = [&](const char* args) {
+            util::run_capture(adb_shell(inst, args), out, 5000);
+            return out;
+        };
+        if (sh("id").find("uid=0") == std::string::npos) {
+            std::string ignored;
+            const std::wstring adb_root = L"\"" + util::utf8_to_wide(adb_path()) + L"\" -s " +
+                                          util::utf8_to_wide(inst.adb_serial()) + L" root";
+            util::run_capture(adb_root, ignored, 10000);
+            for (int i = 0; i < 10; ++i) {
+                Sleep(700);
+                if (sh("id").find("uid=0") != std::string::npos) break;
+            }
+        }
+        sh("am force-stop com.hypergryph.arknights");
+        static const char* kPrefs =
+            "rm -f /data/data/com.hypergryph.arknights/shared_prefs/HypergryphSdkPreferences.xml"
+            " /data/data/com.hypergryph.arknights/shared_prefs/21d2033cc0f74ca2213fca2d4cc634a9.xml";
+        sh(kPrefs);
+        const std::string left = sh("ls /data/data/com.hypergryph.arknights/shared_prefs");
+        const bool ok = left.find("HypergryphSdkPreferences") == std::string::npos;
+        util::trace(std::string("clone account clean ") + (ok ? "ok" : "fail"));
+        return ok;
+    }
+
+    // 这版镜像（API 31 google_apis）的 Wi-Fi 连不上（无 wlan0），上网只走 eth0；
+    // 但开机后 eth0 只有 10.0.0.0/8 链路路由，没有默认路由，于是 DNS/HTTP 全废，
+    // 游戏表现为「资源载入异常 1103」。这里补一条默认路由，DNS 随之可用。
+    bool ensure_guest_route(const EmulatorInstance& inst, bool force = false) {
+        std::string out;
+        auto sh = [&](const char* args, DWORD ms) -> bool {
+            out.clear();
+            return util::run_capture(adb_shell(inst, args), out, ms);
+        };
+        auto has_default = [&]() {
+            return sh("ip route show default", 4000) &&
+                   util::trim_ascii(out).find("default") != std::string::npos;
+        };
+        if (!force && has_default()) return true;
+
+        // 改路由要 root；adb root 是**主机侧**命令（不是 adb shell root），会重启 adbd
+        if (!sh("id", 4000) || out.find("uid=0") == std::string::npos) {
+            std::string ignored;
+            const std::wstring adb_root = L"\"" + util::utf8_to_wide(adb_path()) + L"\" -s " +
+                                          util::utf8_to_wide(inst.adb_serial()) + L" root";
+            util::run_capture(adb_root, ignored, 10000);
+            bool rooted = false;
+            for (int i = 0; i < 12 && !rooted; ++i) {
+                Sleep(700);
+                rooted = sh("id", 4000) && out.find("uid=0") != std::string::npos;
+            }
+            if (!rooted) {
+                // Play 版镜像是 production builds，adb root 不可用；这类镜像由 netd 管理
+                // 按网络路由，主表里没有 default 也能正常上网，别当成失败反复重试
+                util::trace("guest route ensure skipped: adb root unavailable");
+                return true;
+            }
+        }
+        // 私密 DNS 在模拟器里常解析失败，关掉，走 DHCP DNS
+        sh("settings put global private_dns_mode off", 4000);
+        // 接口名随镜像版本变：API 31 用 eth0，API 35 用 wlan0（10.0.2.x），都试一遍
+        bool ok = false;
+        for (int i = 0; i < 3 && !ok; ++i) {
+            for (const char* dev : { "wlan0", "eth0" }) {
+                sh((std::string("ip route add default via 10.0.2.2 dev ") + dev).c_str(), 5000);
+                if (has_default()) { ok = true; break; }
+            }
+            if (!ok) Sleep(500);
+        }
+        util::trace(std::string("guest route ensure ") + (ok ? "ok" : "fail") + " [" +
+                    util::trim_ascii(out) + "]");
+        return ok;
     }
 
     // CN 网络下 Android 默认校验端点 (connectivitycheck.gstatic.com) 不可达，
@@ -787,10 +1189,9 @@ public:
         if (!inst.adb_online) { err = "adb 未连接，请先启动实例"; return false; }
 
         provision_cn_network_check(inst, true);
+        // 不再盲切 Wi-Fi：这版镜像没有 wlan0，关掉 Wi-Fi 会让设备彻底失去默认网络
+        ensure_guest_route(inst, true);
         std::string out;
-        util::run_capture(adb_shell(inst, "svc wifi disable"), out, 8000);
-        Sleep(4000);
-        util::run_capture(adb_shell(inst, "svc wifi enable"), out, 8000);
         for (int i = 0; i < 6 && !dns_ok; ++i) {
             Sleep(4000);
             dns_ok = guest_dns_ok(inst, "www.baidu.com");
@@ -830,23 +1231,48 @@ public:
             return false;
         }
 
-        if (util::file_exists(adb_path())) {
-            std::string out;
+        auto fail = [&](std::string message) {
+            err = std::move(message);
+            set_instance_error(id, err);
+            return false;
+        };
+        const DWORD listener = tcp_listener_pid(inst.port);
+        if (listener != 0 && !is_managed_emulator_pid(listener)) {
+            return fail("端口 " + std::to_string(inst.port) + " 已被其他程序占用，无法安全停止");
+        }
+        if (listener != 0 && util::file_exists(adb_path())) {
+            std::string out, eout;
             std::wstring cmd = L"\"" + util::utf8_to_wide(adb_path()) + L"\" -s "
                 + util::utf8_to_wide(inst.adb_serial()) + L" emu kill";
-            util::run_capture(cmd, out, 5000);
+            util::run_capture(cmd, out, 5000, &eout);
         }
 
-        if (inst.pid != 0) {
-            HANDLE hp = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, inst.pid);
-            if (hp) {
-                DWORD wr = WaitForSingleObject(hp, 8000);
-                if (wr == WAIT_TIMEOUT) {
-                    TerminateProcess(hp, 0);
-                    WaitForSingleObject(hp, 2000);
-                }
-                CloseHandle(hp);
+        // 只等待/终止已经核实为托管模拟器的进程；核实和终止使用同一个句柄。
+        const DWORD pids[] = { listener, inst.pid == listener ? 0 : inst.pid };
+        for (DWORD pid : pids) {
+            if (pid == 0) continue;
+            HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
+                                    FALSE, pid);
+            if (!hp) {
+                if (GetLastError() == ERROR_INVALID_PARAMETER) continue; // 已退出
+                return fail("无法打开模拟器进程以停止 (pid=" + std::to_string(pid) + ")");
             }
+            if (!is_managed_emulator_process(hp)) {
+                CloseHandle(hp);
+                continue; // 不能终止被其他进程复用的 PID
+            }
+            DWORD wr = WaitForSingleObject(hp, 8000);
+            if (wr == WAIT_TIMEOUT) {
+                TerminateProcess(hp, 0);
+                wr = WaitForSingleObject(hp, 2000);
+            }
+            CloseHandle(hp);
+            if (wr != WAIT_OBJECT_0) {
+                return fail("模拟器进程未能停止 (pid=" + std::to_string(pid) + ")");
+            }
+        }
+        if (tcp_listener_pid(inst.port) != 0) {
+            return fail("停止后端口 " + std::to_string(inst.port) + " 仍有监听");
         }
 
         std::lock_guard<std::mutex> lk(mtx_);
@@ -921,23 +1347,50 @@ public:
         }
 
         std::vector<EmulatorInstance> need_net;
+        std::vector<EmulatorInstance> need_route;
+        std::vector<EmulatorInstance> need_acct_clean;
         {
             std::lock_guard<std::mutex> lk(mtx_);
             for (auto& x : instances_) {
                 bool alive = x.pid != 0 && is_pid_alive(x.pid);
                 if (!alive) x.pid = 0;
+                // 被动刷新不抹掉显式启动/等待失败；成功重试或停止才更新状态。
+                if (x.state == "error") continue;
                 auto it = adb_states.find(x.adb_serial());
                 std::string adb_st = (it != adb_states.end()) ? it->second : "";
-                x.adb_online = (adb_st == "device");
+                // device/offline 都须核实本地监听进程；序列号相同不代表归属相同。
+                const bool owned = (adb_st == "device" || adb_st == "offline") && port_owned_by_us(x.port);
+                x.adb_online = owned && adb_st == "device";
                 if (x.adb_online) {
                     x.state = "running";
+                    // eth0 默认路由：每次开机都要确认一次，缺了游戏会报「资源载入异常 1103」
+                    if (!x.route_ok) need_route.push_back(x);
+                    // 克隆实例（有 template_id）首启要把继承来的账号清掉
+                    if (!x.template_id.empty() && !x.account_cleared) need_acct_clean.push_back(x);
                     // 任何启动路径（GUI/CLI/守护）只要设备上线，就补一次国内校验端点适配
                     if (!x.cn_net_ok) need_net.push_back(x);
-                } else if (alive || adb_st == "offline") {
+                } else if (alive || owned) {
                     x.state = "starting";
-                } else if (x.state != "error") {
+                } else {
                     x.state = "stopped";
                 }
+            }
+        }
+
+        for (auto& inst : need_acct_clean) {
+            const bool ok = clear_clone_account(inst);
+            std::lock_guard<std::mutex> lk(mtx_);
+            for (auto& x : instances_) {
+                if (x.id == inst.id) { x.account_cleared = ok; break; }
+            }
+            save_locked();
+        }
+
+        for (auto& inst : need_route) {
+            const bool ok = ensure_guest_route(inst);
+            std::lock_guard<std::mutex> lk(mtx_);
+            for (auto& x : instances_) {
+                if (x.id == inst.id) { x.route_ok = ok; break; }
             }
         }
 
@@ -994,13 +1447,74 @@ private:
         return CoreManager::copy_tree(src, dst);
     }
 
+    // ---------------------------------------------------------------- 端口归属
+    // 找出监听某端口的进程（没有则 0）。用来判断端口是不是我们自己的模拟器在占。
+    static DWORD tcp_listener_pid(int port) {
+        DWORD size = 0;
+        if (GetExtendedTcpTable(nullptr, &size, FALSE, AF_INET,
+                                TCP_TABLE_OWNER_PID_LISTENER, 0) != ERROR_INSUFFICIENT_BUFFER) {
+            return 0;
+        }
+        std::vector<unsigned char> buf(size);
+        auto* tbl = reinterpret_cast<PMIB_TCPTABLE_OWNER_PID>(buf.data());
+        if (GetExtendedTcpTable(tbl, &size, FALSE, AF_INET,
+                                TCP_TABLE_OWNER_PID_LISTENER, 0) != NO_ERROR) {
+            return 0;
+        }
+        for (DWORD i = 0; i < tbl->dwNumEntries; ++i) {
+            const auto& row = tbl->table[i];
+            const int local = (int)(((row.dwLocalPort & 0xFF) << 8) | ((row.dwLocalPort >> 8) & 0xFF));
+            if (local == port) return row.dwOwningPid;
+        }
+        return 0;
+    }
+
+    // 端口上的监听进程是不是本托管目录下的模拟器（防止把外部模拟器当成自己的）
+    bool port_owned_by_us(int port) const {
+        return is_managed_emulator_pid(tcp_listener_pid(port));
+    }
+
+    bool is_managed_emulator_pid(DWORD pid) const {
+        if (pid == 0) return false;
+        HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!h) return false;
+        const bool owned = is_managed_emulator_process(h);
+        CloseHandle(h);
+        return owned;
+    }
+
+    bool is_managed_emulator_process(HANDLE h) const {
+        wchar_t buf[1024] = {};
+        DWORD n = (DWORD)(sizeof(buf) / sizeof(buf[0]));
+        DWORD exit_code = 0;
+        const bool ok = QueryFullProcessImageNameW(h, 0, buf, &n) != 0
+            && GetExitCodeProcess(h, &exit_code) && exit_code == STILL_ACTIVE;
+        if (!ok) return false;
+        std::wstring img(buf, n);
+        std::wstring dir = util::utf8_to_wide(sdk_root() + "\\emulator\\");
+        std::transform(img.begin(), img.end(), img.begin(), ::towlower);
+        std::transform(dir.begin(), dir.end(), dir.begin(), ::towlower);
+        if (img.rfind(dir, 0) != 0) return false;
+        const auto name = img.substr(img.find_last_of(L'\\') + 1);
+        return img == dir + L"emulator.exe" || name.rfind(L"qemu-system-", 0) == 0;
+    }
+
     int allocate_port_locked() const {
         std::set<int> used;
         for (const auto& x : instances_) used.insert(x.port);
         for (int p = 5554; p <= 5680; p += 2) {
-            if (used.find(p) == used.end()) return p;
+            if (used.find(p) != used.end()) continue;
+            if (tcp_listener_pid(p) != 0) continue;   // 端口被别的进程占着（可能是别人的模拟器）
+            return p;
         }
-        return 5554;
+        return 0;   // 0 = 没有可用端口，交给调用方报错
+    }
+
+    // 无头 + auto 会落到 SwiftShader（纯 CPU 软件渲染）：游戏帧率极低，操作像在"隔空点"。
+    // 无头也能用宿主 GPU（离屏 pbuffer），所以 auto 时优先 host，失败再由上层报错。
+    static std::string resolve_gpu_mode(const EmulatorInstance& inst) {
+        if (!inst.gpu_mode.empty() && inst.gpu_mode != "auto") return inst.gpu_mode;
+        return inst.headless ? "host" : "auto";
     }
 
     void write_avd_files_locked(const EmulatorInstance& inst) const {
@@ -1033,7 +1547,7 @@ private:
         cfg += "hw.lcd.height=" + std::to_string(inst.height) + "\n";
         cfg += "hw.lcd.density=" + std::to_string(inst.dpi) + "\n";
         cfg += "hw.gpu.enabled=yes\n";
-        cfg += "hw.gpu.mode=" + (inst.gpu_mode.empty() ? std::string("auto") : inst.gpu_mode) + "\n";
+        cfg += "hw.gpu.mode=" + resolve_gpu_mode(inst) + "\n";
         cfg += "hw.keyboard=yes\n";
         cfg += "hw.mainKeys=no\n";
         cfg += "hw.sdCard=no\n";
@@ -1078,6 +1592,7 @@ private:
         for (auto& x : instances_) {
             if (x.id == id) {
                 x.state = "error";
+                x.adb_online = false;
                 x.last_error = err;
                 break;
             }
