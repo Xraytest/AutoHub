@@ -22,6 +22,7 @@
 #include "config_import.hpp"
 #include "core_manager.hpp"
 #include "hub.hpp"
+#include "mumu_manager.hpp"
 #include "settings.hpp"
 #include "json.hpp"
 #include "util.hpp"
@@ -168,7 +169,7 @@ static std::string cli_read_blob(const std::string& s) {
     if (!s.empty() && s[0] == '@') {
         std::string c;
         if (util::read_file(s.substr(1), c)) return c;
-        return "{}";
+        return {};  // Do not substitute default options when a requested file is missing.
     }
     return s;
 }
@@ -176,10 +177,11 @@ static std::string cli_read_blob(const std::string& s) {
 static int run_cli(const std::vector<std::string>& args, const mj::Value& config) {
     std::string cmd = args.empty() ? "" : args[0];
     if (cmd.empty() || cmd == "help" || cmd == "--help" || cmd == "-h") {
-        printf("usage: MaaHub --cli ping|devices|tasks|import|sched-list|sched-run|sched-tick|serve|connect|run|seq|stop|events|get-connect|set-connect|override|accounts|add-account|use-account|link|core-check|core-update|emulators\n");
+        printf("usage: MaaHub --cli ping|devices|tasks|import|sched-list|sched-run|sched-tick|serve|connect|run|seq|stop|events|get-connect|set-connect|override|accounts|add-account|use-account|link|core-check|core-update|emulators|mumu\n");
         // help 显式请求返回 0；空命令保持 rc=2 兼容旧脚本
         return cmd.empty() ? 2 : 0;
     }
+    if (cmd == "mumu") return MumuCore::cli(args);
     Hub hub(config);
     hub.ensure_default_executors();
 
@@ -238,7 +240,7 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
     // 核心更新：自动更新链路的命令行入口（便于脚本化实测）
     if (cmd == "core-check" || cmd == "core-update") {
         std::string kind = args.size() > 1 ? args[1] : "maaend";
-        std::string state = util::exe_dir() + "\\state";
+        std::string state = util::data_sub("state");
         util::ensure_dir(state);
         CoreManager cm(state, CoreManager::default_cores_root());
         CoreInfo cur = cm.default_core(kind);
@@ -389,7 +391,7 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
             // 首次资源拉取（无 GUI 入口，便于脚本化验收）：运行时 + 系统镜像 + 公用基底
             std::atomic<int> prog{ 0 };
             std::string stage, err;
-            SettingsStore ss(util::exe_dir() + "\\state");
+            SettingsStore ss(util::data_sub("state"));
             AppSettings st = ss.get();
             const bool ok = em.install_all_resources(&prog, &stage, &st, nullptr, false, &err);
             printf("%s stage=%s err=%s\n", ok ? "RESOURCES_READY" : "RESOURCES_FAILED",
@@ -649,7 +651,7 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
 
         // CLI 口径：task_lists 直接写 state/task-lists.json（与 GUI 保存格式一致）
         if (auto* tl = rep.find("task_lists"); tl && tl->is_object() && !tl->members().empty()) {
-            std::string state_dir = util::exe_dir() + "\\state";
+            std::string state_dir = util::data_sub("state");
             util::ensure_dir(state_dir);
             std::string tl_path = state_dir + "\\task-lists.json";
             mj::Value disk;
@@ -795,7 +797,10 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
         if (task.empty()) { printf("task name required\n"); return 1; }
         std::string raw = cli_read_blob(cli_arg(args, 3, "{}"));
         mj::Value params;
-        if (!mj::try_parse(raw, params)) params = mj::Value::object();
+        if (!mj::try_parse(raw, params) || !params.is_object()) {
+            printf("invalid task parameters\n");
+            return 1;
+        }
         if (task != "*") {
             mj::Value plan = hub.probe_override(id, task, params);
             if (!plan.is_object() || !plan.has("entry")) {
@@ -822,7 +827,10 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
         if (task.empty()) { printf("task name required\n"); return 1; }
         std::string raw = cli_read_blob(cli_arg(args, 3, "{}"));
         mj::Value params;
-        if (!mj::try_parse(raw, params)) params = mj::Value::object();
+        if (!mj::try_parse(raw, params) || !params.is_object()) {
+            printf("invalid task parameters\n");
+            return 1;
+        }
         int timeout = cli_flag_int(args, "--timeout", 3600);
         if (!hub.connect_executor(id)) {
             printf("connect-failed\n");
@@ -842,7 +850,8 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
         while (util::now_sec() - t0 < timeout) {
             Sleep(1000);
             mj::Value st = hub.executor_status(id, 0.0);
-            run_state = st.get_str("run", "idle");
+            run_state = st.get_str("run", "unknown");
+            if (run_state == "unknown") { printf("worker status missing\n"); return 1; }
             if (run_state != "running") { if (++idle_rounds >= 2) break; }
             else idle_rounds = 0;
         }
@@ -851,7 +860,12 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
         std::string err = st.get_str("last_error", "");
         printf("finished task=%s state=%s elapsed=%.0fs%s\n", task.c_str(), run_state.c_str(), el,
                err.empty() ? "" : (" error=" + err).c_str());
-        return run_state == "failed" ? 1 : 0;
+        if (run_state == "running" || run_state == "stopping" || idle_rounds < 2) {
+            hub.stop_executor(id);
+            printf("task-timeout task=%s\n", task.c_str());
+            return 1;
+        }
+        return run_state == "idle" && st.get_str("run", "unknown") == "idle" ? 0 : 1;
     }
     if (cmd == "seq") {
         // 外层 :475 已把 args[1] 解析进 id 并做了非空检查；args 至此未被写，
@@ -937,6 +951,13 @@ static void attach_parent_console_if_needed() {
 }
 
 int main(int argc, char** argv) {
+    if (argc >= 2 && std::string(argv[1]) == "--mumu-display") {
+        if (argc != 6) return 2;
+        const std::string idx = argv[3], parent = argv[4];
+        if (idx.empty() || idx.size() > 3 || parent.empty() || parent.size() > 10 ||
+            (idx + parent).find_first_not_of("0123456789") != std::string::npos) return 2;
+        return serve_mumu_display(argv[2], atoi(argv[3]), strtoul(argv[4], nullptr, 10), argv[5]);
+    }
     // GDI+ 是 GUI/离屏渲染才需要的依赖：以前在入口无条件 Startup 且从不 Shutdown，
     // --worker/--cli/--core-version 纯控制台进程也跟着加载 gdiplus（r24 修）。
     bool gdiplus_ready = false;
@@ -1011,7 +1032,7 @@ std::string open_preview_id; // --emu-preview <id>：启动后直接打开该实
             // 一次性迁移：把系统已有安装复制进 MaaHub 内部 cores 目录
             std::string kind = argv[++i];
             std::string path = argv[++i];
-            std::string state = util::exe_dir() + "\\state";
+            std::string state = util::data_sub("state");
             util::ensure_dir(state);
             CoreManager cm(state, CoreManager::default_cores_root());
             std::string id = cm.import_core(kind, path);
@@ -1148,7 +1169,7 @@ std::string open_preview_id; // --emu-preview <id>：启动后直接打开该实
     // ---------------- 干跑自检（控制台） ----------------
     if (settings_dump) {
         // 加载 settings.json -> 规范化输出（验证 from_json/to_json 往返）
-        std::string sdir = util::exe_dir() + "\\state";
+        std::string sdir = util::data_sub("state");
         hub::SettingsStore store(sdir);
         hub::AppSettings st = store.get();
         printf("%s\n", mj::Value::dump_pretty(st.to_json()).c_str());
@@ -1192,7 +1213,7 @@ std::string open_preview_id; // --emu-preview <id>：启动后直接打开该实
         printf("== MaaHub 自检（无窗口） ==\n");
 
         // 1. 设置读写
-        SettingsStore ss(util::exe_dir() + "\\state");
+        SettingsStore ss(util::data_sub("state"));
         ss.update([](AppSettings& s) {
             s.proxy_mode = "socks5";
             s.proxy_host = "127.0.0.1";

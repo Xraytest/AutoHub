@@ -597,7 +597,7 @@ public:
     }
 
     void apply_option(mj::Value& out, const std::string& task, const std::string& key,
-                      const mj::Value* user, int depth) const {
+                      const mj::Value* user, int depth, const mj::Value& params) const {
         if (depth > 8 || !user_null_ok(user)) return;
         const mj::Value* spec = all_opts_.find(key);
         if (!spec || !spec->is_object()) return;
@@ -675,7 +675,9 @@ public:
             for (auto& sk : sub->items()) {
                 if (!sk.is_string()) continue;
                 const mj::Value* nu = (user && user->is_object()) ? user->find(sk.as_string()) : nullptr;
-                apply_option(out, task, sk.as_string(), nu, depth + 1);
+                // DailyFull and the task panels store child choices next to their parent.
+                if (!nu && params.is_object()) nu = params.find(sk.as_string());
+                apply_option(out, task, sk.as_string(), nu, depth + 1, params);
             }
         }
     }
@@ -761,8 +763,8 @@ public:
         }
         // 模拟器走 adb：MaaEnd 用 resource_adb 覆盖窗口相关 pipeline（interface.json: controller ADB）
         if (cfg_.get_path_str("connect.mode", "win32") == "adb") {
-            const std::string adb_res = st_.install_dir + "\resource_adb";
-            if (util::file_exists(adb_res)) {
+            const std::string adb_res = st_.install_dir + "\\resource_adb";
+            if (util::dir_exists(adb_res)) {
                 int64_t rid2 = fn_.MaaResourcePostBundle(res_, adb_res.c_str());
                 int st2 = rid2 > 0 ? fn_.MaaResourceWait(res_, rid2) : -1;
                 util::trace("maaend resource_adb status=" + std::to_string(st2));
@@ -771,7 +773,9 @@ public:
                     return false;
                 }
             } else {
-                util::trace("maaend WARN resource_adb missing: " + adb_res);
+                st_.error = "resource_adb missing: " + adb_res;
+                util::trace("maaend " + st_.error);
+                return false;
             }
         }
         if (!fn_.MaaTaskerBindResource(tasker_, res_)) {
@@ -787,11 +791,14 @@ public:
             st_.error = "agent children failed to start: " + agent_error_;
             return false;
         }
+        loaded_ = true;
         util::trace("maaend load done tasker=" + std::to_string((intptr_t)tasker_));
         return true;
     }
 
     void unload() override {
+        loaded_ = false;
+        pending_task_ = 0;
         if (fn_.MaaGlobalLoggingFlush) fn_.MaaGlobalLoggingFlush();
         util::trace("maaend unload begin agents=" + std::to_string(agent_clients_.size()));
         for (auto& c : agent_clients_) {
@@ -1050,11 +1057,7 @@ public:
             st_.last_error = err;
             return false;
         };
-        if (!tasker_) {
-            std::lock_guard<std::mutex> lk(st_mtx_);
-            st_.last_error = "not loaded";
-            return false;
-        }
+        if (!loaded_ || !tasker_) return set_fail("MaaEnd not fully loaded");
         {
             std::lock_guard<std::mutex> lk(st_mtx_);
             st_.conn = "connecting";
@@ -1136,9 +1139,10 @@ public:
             const std::string cfgjson = cfg_.get_path_str("connect.adb_config", "{}");
             util::trace("maaend adb create adb=" + adb + " addr=" + addr
                         + " sc=" + std::to_string(asc) + " in=" + std::to_string(ain));
-            // agent_path 必须传空串：传 nullptr 框架内部会崩（实测 0xC0000005）
+            // 优先使用核心随附的触控代理；缺失时传空串而不是 nullptr。
+            const std::string agents = st_.install_dir + "\\maafw\\MaaAgentBinary";
             ctrl = fn_.MaaAdbControllerCreate(adb.c_str(), addr.c_str(), asc, ain,
-                                              cfgjson.c_str(), "");
+                                              cfgjson.c_str(), util::dir_exists(agents) ? agents.c_str() : "");
             if (!ctrl) return set_fail("MaaAdbControllerCreate failed");
         } else {
             ctrl = fn_.MaaWin32ControllerCreate((void*)wi.hwnd, sc, mm, km);
@@ -1158,6 +1162,14 @@ public:
         if (st != MAA_STATUS_SUCCEEDED) {
             fn_.MaaControllerDestroy(ctrl); ctrl_ = nullptr;   // r24：失败也要回收
             return set_fail("controller connect status=" + std::to_string(st));
+        }
+        // ADB only knows the frame dimensions after its first actual capture.
+        if (adb_mode) {
+            const int64_t frame = fn_.MaaControllerPostScreencap ? fn_.MaaControllerPostScreencap(ctrl) : 0;
+            if (frame <= 0 || fn_.MaaControllerWait(ctrl, frame) != MAA_STATUS_SUCCEEDED) {
+                fn_.MaaControllerDestroy(ctrl); ctrl_ = nullptr;
+                return set_fail("ADB first screencap failed");
+            }
         }
         if (!fn_.MaaTaskerBindController(tasker_, ctrl)) {
             fn_.MaaControllerDestroy(ctrl); ctrl_ = nullptr;   // r24：失败也要回收
@@ -1229,7 +1241,7 @@ public:
             merge_override(ov, rt->second.base);
             for (auto& k : rt->second.opts) {
                 const mj::Value* u = params.is_object() ? params.find(k) : nullptr;
-                apply_option(ov, task, k, u, 0);
+                apply_option(ov, task, k, u, 0, params);
             }
         } else if (params.is_object()) {
             ov = params;
@@ -1249,6 +1261,10 @@ public:
     // pretask 走 CreateProcess：agent 子进程自己去拉启动器/进游戏，退出码 0 才算成功。
     // 它不接受 pipeline override，所以不能混进 tasker 的任务队列。
     bool run_pretask(const std::string& name, std::string& err) {
+        if (cfg_.get_path_str("connect.mode", "win32") == "adb") {
+            err = "PC pretask disabled for ADB: " + name;
+            return false;
+        }
         auto it = pretasks_.find(name);
         if (it == pretasks_.end()) { err = "unknown pretask " + name; return false; }
         const PreTask& p = it->second;
@@ -1329,6 +1345,7 @@ public:
 
     bool prepare(const mj::Value& params, std::string& err) override {
         (void)params;
+        if (cfg_.get_path_str("connect.mode", "win32") == "adb") return true;
         std::string want = cfg_.get_path_str("pretask.name", "LaunchGamePC");
         if (want.empty() || want == "off" || want == "none") return true;
         if (!pretasks_.count(want)) { err = "pretask 未定义：" + want; return false; }
@@ -1392,6 +1409,7 @@ public:
         }
         {
             std::lock_guard<std::mutex> lk(st_mtx_);
+            pending_task_ = tid;
             st_.run = "running";
             st_.last_error.clear();
         }
@@ -1411,6 +1429,7 @@ public:
         }
         {
             std::lock_guard<std::mutex> lk(st_mtx_);
+            pending_task_ = 0;
             st_.run = fn_.MaaTaskerRunning(tasker_) != 0 ? "stopping" : "idle";
         }
         return true;
@@ -1481,6 +1500,16 @@ public:
             cached_win_title_ = wtitle;
             last_win_probe_ = now;
         }
+        if (tasker_ && pending_task_ > 0 && st_.run == "running") {
+            const int code = fn_.MaaTaskerStatus(tasker_, pending_task_);
+            if (code != 1000 && code != 2000) { // pending / running
+                const std::string result = "task_id=" + std::to_string(pending_task_) + " status=" + std::to_string(code);
+                util::trace("maaend terminal " + result);
+                st_.run = code == MAA_STATUS_SUCCEEDED ? "idle" : "failed";
+                if (code != MAA_STATUS_SUCCEEDED) st_.last_error = result;
+                pending_task_ = 0;
+            }
+        }
         st_.game_running = cached_win_running_;
         st_.game_title = cached_win_title_;
         st_.agents_alive = alive_agents;
@@ -1542,6 +1571,7 @@ private:
                                         const char*, const char*) = nullptr;
         void (*MaaControllerDestroy)(void*) = nullptr;
         int64_t (*MaaControllerPostConnection)(void*) = nullptr;
+        int64_t (*MaaControllerPostScreencap)(void*) = nullptr;
         int (*MaaControllerWait)(void*, int64_t) = nullptr;
         bool (*MaaControllerConnected)(void*) = nullptr;
         bool (*MaaControllerGetResolution)(void*, int*, int*) = nullptr;
@@ -1602,6 +1632,7 @@ private:
         sym(fn_.MaaAdbControllerCreate, "MaaAdbControllerCreate");
         ok &= sym(fn_.MaaControllerDestroy, "MaaControllerDestroy");
         ok &= sym(fn_.MaaControllerPostConnection, "MaaControllerPostConnection");
+        sym(fn_.MaaControllerPostScreencap, "MaaControllerPostScreencap");
         ok &= sym(fn_.MaaControllerWait, "MaaControllerWait");
         ok &= sym(fn_.MaaControllerConnected, "MaaControllerConnected");
         ok &= sym(fn_.MaaControllerGetResolution, "MaaControllerGetResolution");
@@ -1661,19 +1692,7 @@ private:
                 ev.details.set("_raw", mj::Value(raw));
             }
         }
-        {
-            std::lock_guard<std::mutex> lk(st_mtx_);
-            if (message.find("Task.Succeeded") != std::string::npos
-                || message.find("Tasker.Task.Completed") != std::string::npos) {
-                st_.run = "idle";
-            } else if (message.find("Task.Failed") != std::string::npos) {
-                st_.run = "failed";
-                st_.last_error = raw.substr(0, 400);
-                // 节点级原因只能去核心日志找：在 Task.Failed 之后调
-                // MaaTaskerGetTaskDetail 会在 MaaFramework.dll 里 0xc0000005，
-                // 直接把 worker 进程打挂（maaend-v5.15.0-beta.1 实测两次）
-            }
-        }
+        // Terminal state comes from MaaTaskerStatus for the posted id, not an unscoped callback.
         if (message == "Node.PipelineNode.Starting") check_and_refit_window();
         emit(std::move(ev));
     }
@@ -1691,6 +1710,8 @@ private:
     HMODULE agent_lib_ = nullptr;
     DLL_DIRECTORY_COOKIE cookie_ = nullptr;
     void* tasker_ = nullptr;
+    bool loaded_ = false;
+    mutable int64_t pending_task_ = 0;
     void* res_ = nullptr;
     void* ctrl_ = nullptr;
     SinkT sink_ = nullptr;

@@ -21,7 +21,7 @@ BS = chr(92)
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD = os.path.join(ROOT, "build")
 EXE = os.path.join(BUILD, "MaaHub.exe")
-CORE = os.path.join(BUILD, "cores", "maaend-v5.16.0-beta.2")
+CORE = os.path.join(BUILD, "MaaHubData", "cores", "maaend-v5.16.0-beta.2")
 
 results = []
 known = []
@@ -281,6 +281,20 @@ def main():
           "; ".join(sorted(sell_want - sell_true)[:3]))
     check("旧 bool=false 保持全不选", not (sell_want & sell_false),
           "; ".join(sorted(sell_want & sell_false)[:3]))
+
+    # DailyFull 的选项是扁平表，父选项的子项和孙项都要生效。
+    bounded = {"ProtocolSpaceMode": "TargetInventory",
+               "ProtocolSpaceObtainModeClaim": "ObtainScaling1",
+               "ProtocolSpaceUseSpMedication": "EndTask"}
+    preview = subprocess.check_output(
+        [EXE, "--cli", "override", exec_id, "ProtocolSpace", json.dumps(bounded)],
+        timeout=120)
+    ov = json.loads(preview)["override"]
+    for node, enabled in (("ProtocolSpaceRewardUsePermit", False),
+                          ("ProtocolSpacePopupSanityLowExit", True),
+                          ("ProtocolSpaceRewardClaimRestoreSanityUseMedication", False),
+                          ("ProtocolSpaceRewardClaimSuccessSanityLowUseSpMedicationPrepare", False)):
+        check("协议空间子选项 " + node, ov.get(node, {}).get("enabled") is enabled)
 
     # ---- 预设归属（DailyFull 铺默认勾选依赖它） ----
     with_presets = [t for t in catalog if t.get("presets")]

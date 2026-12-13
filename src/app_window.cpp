@@ -1896,13 +1896,13 @@ void MaaHubWindow::save_post_action(const std::string& id) {
         std::lock_guard<std::mutex> lk(pa_mtx_);
         for (auto& kv : post_action_) v.set(kv.first, kv.second);
     }
-    util::write_file(util::exe_dir() + "\\state\\post-actions.json",
+    util::write_file(util::data_sub("state") + "\\post-actions.json",
                      mj::Value::dump_pretty(v));
 }
 
 void MaaHubWindow::load_post_action() {
     std::string content;
-    if (!util::read_file(util::exe_dir() + "\\state\\post-actions.json", content)) return;
+    if (!util::read_file(util::data_sub("state") + "\\post-actions.json", content)) return;
     mj::Value v;
     if (!mj::try_parse(content, v)) return;
     std::lock_guard<std::mutex> lk(pa_mtx_);
@@ -1940,12 +1940,12 @@ void MaaHubWindow::save_task_list() {
             if (emitted.insert(key).second) arr.push(key);
         v.set(kv.first, std::move(arr));
     }
-    write_json_atomic(util::exe_dir() + "\\state\\task-lists.json", v);
+    write_json_atomic(util::data_sub("state") + "\\task-lists.json", v);
 }
 
 void MaaHubWindow::load_task_list() {
     std::string content;
-    if (!util::read_file(util::exe_dir() + "\\state\\task-lists.json", content)) return;
+    if (!util::read_file(util::data_sub("state") + "\\task-lists.json", content)) return;
     mj::Value v;
     if (!mj::try_parse(content, v)) return;
     for (auto& kv : v.members()) {
@@ -1973,7 +1973,7 @@ void MaaHubWindow::save_task_checks() {
         for (auto& nm : kv.second) arr.push(nm);
         v.set(kv.first, std::move(arr));
     }
-    write_json_atomic(util::exe_dir() + "\\state\\task-checks.json", v);
+    write_json_atomic(util::data_sub("state") + "\\task-checks.json", v);
 }
 
 // 依据当前可见任务重建勾选记录并落盘
@@ -1993,7 +1993,7 @@ void MaaHubWindow::sync_task_checks(const std::string& id,
 
 void MaaHubWindow::load_task_checks() {
     std::string content;
-    if (!util::read_file(util::exe_dir() + "\\state\\task-checks.json", content)) return;
+    if (!util::read_file(util::data_sub("state") + "\\task-checks.json", content)) return;
     mj::Value v;
     if (!mj::try_parse(content, v)) return;
     for (auto& kv : v.members()) {
@@ -2129,13 +2129,13 @@ void MaaHubWindow::draw_rename_box(RECT area, const std::string& id) {
 void MaaHubWindow::save_task_alias() {
     mj::Value v = mj::Value::object();
     for (auto& kv : task_alias_) v.set(kv.first, mj::Value(kv.second));
-    util::write_file(util::exe_dir() + "\\state\\task-alias.json",
+    util::write_file(util::data_sub("state") + "\\task-alias.json",
                      mj::Value::dump_pretty(v));
 }
 
 void MaaHubWindow::load_task_alias() {
     std::string content;
-    if (!util::read_file(util::exe_dir() + "\\state\\task-alias.json", content)) return;
+    if (!util::read_file(util::data_sub("state") + "\\task-alias.json", content)) return;
     mj::Value v;
     if (!mj::try_parse(content, v)) return;
     for (auto& kv : v.members()) {
@@ -2150,13 +2150,13 @@ void MaaHubWindow::save_task_order() {
         for (auto& nm : kv.second) arr.push(nm);
         v.set(kv.first, std::move(arr));
     }
-    util::write_file(util::exe_dir() + "\\state\\task-order.json",
+    util::write_file(util::data_sub("state") + "\\task-order.json",
                      mj::Value::dump_pretty(v));
 }
 
 void MaaHubWindow::load_task_order() {
     std::string content;
-    if (!util::read_file(util::exe_dir() + "\\state\\task-order.json", content)) return;
+    if (!util::read_file(util::data_sub("state") + "\\task-order.json", content)) return;
     mj::Value v;
     if (!mj::try_parse(content, v)) return;
     for (auto& kv : v.members()) {
@@ -3583,7 +3583,7 @@ void MaaHubWindow::refresh_copilot_list(const std::string& maa_install_dir, bool
         };
 
         if (!maa_install_dir.empty()) scan_dir(maa_install_dir + "\\resource\\copilot", "main");
-        scan_dir(util::exe_dir() + "\\state\\copilot", "local");
+        scan_dir(util::data_sub("state") + "\\copilot", "local");
 
         std::sort(out.begin(), out.end(),
                   [](const CopilotFileEntry& a, const CopilotFileEntry& b) {
@@ -3707,7 +3707,7 @@ void MaaHubWindow::action_fetch_copilot_code(const std::string& code_or_url) {
         set_notice("\u4f5c\u4e1a\u5185\u5bb9\u4e0d\u662f\u6709\u6548\u7684 JSON \u5bf9\u8c61");
         return;
     }
-    std::string dir = util::exe_dir() + "\\state\\copilot";
+    std::string dir = util::data_sub("state") + "\\copilot";
     util::ensure_dir(dir);
     std::string out_path = dir + "\\prts_" + save_id + ".json";
     if (!util::write_file(out_path, mj::Value::dump_pretty(parsed))) {
@@ -4187,7 +4187,7 @@ void MaaHubWindow::page_toolbox(RECT content) {
         }
         if (gui_.button("tb-userdata-exp", { body.left + 300, ay, body.left + 404, ay + 28 },
                         L"\u5bfc\u51fa JSON", 0, !id.empty())) {
-            std::string p = util::exe_dir() + "\\state\\export_" + id + "_userdata.json";
+            std::string p = util::data_sub("state") + "\\export_" + id + "_userdata.json";
             if (util::write_file(p, mj::Value::dump_pretty(exec_data))) {
                 set_notice("\u5df2\u5bfc\u51fa\u81f3 " + p);
             } else {
@@ -5635,6 +5635,12 @@ static bool emu_capture_bgra(const std::string& adb, const std::string& serial,
 // ---------------------------------------------------------------- scrcpy 预览通道
 // 二进制放在 <exe目录>\tools\scrcpy\scrcpy.exe；找不到就回退到 adb 抓帧。
 std::string MaaHubWindow::find_scrcpy_exe() {
+    for (const char* cand : { "\\tools\\scrcpy\\scrcpy.exe", "\\tools\\scrcpy\\scrcpy.exe" }) {
+        (void)cand;
+    }
+    // 数据集中在 MaaHubData；为兼容旧布局，两处都找
+    const std::string in_data = util::data_sub("tools") + "\\scrcpy\\scrcpy.exe";
+    if (util::file_exists(in_data)) return in_data;
     const std::string bundled = util::exe_dir() + "\\tools\\scrcpy\\scrcpy.exe";
     if (util::file_exists(bundled)) return bundled;
     // winget 安装位置：%LOCALAPPDATA%\Microsoft\WinGet\Packages\Genymobile.scrcpy_*\scrcpy-win*\scrcpy.exe
@@ -5729,7 +5735,7 @@ bool MaaHubWindow::start_emu_scrcpy(const std::string& id, const std::string& se
     const std::wstring wd = util::utf8_to_wide(util::exe_dir());
     auto* env_block = env.empty() ? nullptr : const_cast<wchar_t*>(env.c_str());
     const std::wstring log_path =
-        util::utf8_to_wide(util::exe_dir() + "\\state\\scrcpy-" + id + ".log");
+        util::utf8_to_wide(util::data_sub("state") + "\\scrcpy-" + id + ".log");
     HANDLE log = CreateFileW(log_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
@@ -6549,7 +6555,7 @@ std::string MaaHubWindow::stage_server(const std::string& id) const {
 }
 
 void MaaHubWindow::refresh_stage_activity() {
-    const std::string cache = util::exe_dir() + "\\state\\StageActivityV2.json";
+    const std::string cache = util::data_sub("state") + "\\StageActivityV2.json";
     AppSettings settings = hub_->app_settings();
     std::string body = CoreManager::fetch_url(
         "https://api.maa.plus/MaaAssistantArknights/api/gui/StageActivityV2.json",
@@ -6617,7 +6623,7 @@ void MaaHubWindow::ensure_stage_catalog(const std::string& id) {
             activity_text = stage_activity_text_;
         }
         if (activity_text.empty()) {
-            activity_text = stage_catalog::read_text_file(util::exe_dir() + "\\state\\StageActivityV2.json");
+            activity_text = stage_catalog::read_text_file(util::data_sub("state") + "\\StageActivityV2.json");
         }
         if (activity_text.empty()) {
             activity_text = stage_catalog::read_text_file(core_path + "\\cache\\gui\\StageActivityV2.json");
@@ -7869,7 +7875,7 @@ void MaaHubWindow::action_save_settings() {
             set_notice("设置已保存");
         } else {
             // 写盘失败通常因为 state 目录被占用/只读（杀软、同步盘）
-            set_notice("设置保存失败：无法写入 " + util::exe_dir() + "\\state\\settings.json");
+            set_notice("设置保存失败：无法写入 " + util::data_sub("state") + "\\settings.json");
         }
     }, "保存设置");
 }

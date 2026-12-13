@@ -27,7 +27,9 @@ cd /d "%ROOT%"
 
 if not exist build mkdir build
 
-set SRCS=%ROOT%\src\main.cpp %ROOT%\src\worker_main.cpp %ROOT%\src\app_window.cpp
+set SRCS=%ROOT%\src\main.cpp %ROOT%\src\worker_main.cpp %ROOT%\src\app_window.cpp %ROOT%\src\mumu_display.cpp %ROOT%\build\mumu_display_s.c
+midl /nologo /env x64 /robust /Oicf /client none /out "%ROOT%\build" "%ROOT%\src\mumu_display.idl"
+if errorlevel 1 exit /b 1
 
 REM Native Win32 GUI, zero third-party deps
 REM /GL + /LTCG: whole-program optimization. Verified 2026-11-12 (docs\review-20261112-lighten.md):

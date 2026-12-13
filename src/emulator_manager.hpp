@@ -207,7 +207,7 @@ public:
     }
 
     static std::string default_emulators_root() {
-        return util::exe_dir() + "\\emulators";
+        return util::data_sub("emulators");
     }
 
     // dl.google.com 在部分网络不可达：同等路径回落到腾讯镜像（内容同官方仓库）

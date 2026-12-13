@@ -2,6 +2,7 @@
 // 签名依据：MAA 官方 include/AsstCaller.h 与本机 Python 封装 asst.py（v6.13.0）
 #include "../adapters/adapter.hpp"
 #include "../util.hpp"
+#include "../mumu_manager.hpp"
 
 #include <windows.h>
 
@@ -172,39 +173,33 @@ public:
                     if (!util::run_capture(cmd, out, 5000)) return false;
                     return out.find(addr + "\tdevice") != std::string::npos;
                 };
-                if (!addr_ready() && util::now_sec() - last_emu_launch_ >= 180.0) {
-                    std::string path = cfg_.get_path_str("connect.emulator_path", "");
-                    if (path.empty()) path = util::find_mumu_manager_path();
-                    std::string eargs = cfg_.get_path_str("connect.emulator_args", "");
-                    std::string why;
-                    if (path.empty()) {
-                        why = "emulator path not found";
-                    } else {
-                        if (eargs.empty()) {
-                            std::wstring low = util::utf8_to_wide(path);
-                            for (auto& ch : low) ch = (wchar_t)towlower(ch);
-                            if (low.find(L"mumumanager") != std::wstring::npos) {
-                                int idx = util::mumu_index_from_address(addr);
-                                if (idx >= 0)
-                                    eargs = "control --vmindex " + std::to_string(idx) + " launch";
-                                else
-                                    why = "cannot derive MuMu index from " + addr;
-                            } else {
-                                why = "emulator_args empty（非 MuMu 需手填启动命令）";
-                            }
-                        }
-                        if (why.empty() && util::spawn_emulator(path, eargs, why)) {
-                            last_emu_launch_ = util::now_sec();
-                            util::trace("[connect] emulator launch: " + path + " " + eargs);
-                            int wait_sec = (int)cfg_.get_path_int("connect.emulator_wait_sec", 90);
-                            if (wait_sec < 10) wait_sec = 10;
-                            if (wait_sec > 300) wait_sec = 300;
-                            const double t0 = util::now_sec();
-                            while (util::now_sec() - t0 < wait_sec && !addr_ready()) Sleep(2000);
-                            util::trace("[connect] emulator wait done after "
-                                        + std::to_string((int)(util::now_sec() - t0)) + "s addr=" + addr);
-                            why.clear();
-                        }
+                std::string path = cfg_.get_path_str("connect.emulator_path", "");
+                std::string eargs = cfg_.get_path_str("connect.emulator_args", "");
+                std::string why;
+                bool allow_start = util::now_sec() - last_emu_launch_ >= 180.0;
+                if (path.empty() || util::is_mumu_command(conf) || util::is_mumu_command(path + " " + eargs)) {
+                    int wait = (int)cfg_.get_path_int("connect.emulator_wait_sec", 90);
+                    if (!MumuCore::start_address(addr, why, allow_start, std::clamp(wait, 10, 300))) {
+                        if (allow_start) last_emu_launch_ = util::now_sec();
+                        st_.conn = "failed";
+                        st_.last_error = "MuMu Core: " + why;
+                        util::trace("[connect] " + st_.last_error);
+                        return false;
+                    }
+                    adb = util::data_sub("emulators") + "\\sdk\\platform-tools\\adb.exe";
+                } else if (!addr_ready() && allow_start) {
+                    if (eargs.empty()) why = "emulator_args empty";
+                    if (why.empty() && util::spawn_emulator(path, eargs, why)) {
+                        last_emu_launch_ = util::now_sec();
+                        util::trace("[connect] emulator launch: " + path + " " + eargs);
+                        int wait_sec = (int)cfg_.get_path_int("connect.emulator_wait_sec", 90);
+                        if (wait_sec < 10) wait_sec = 10;
+                        if (wait_sec > 300) wait_sec = 300;
+                        const double t0 = util::now_sec();
+                        while (util::now_sec() - t0 < wait_sec && !addr_ready()) Sleep(2000);
+                        util::trace("[connect] emulator wait done after "
+                                    + std::to_string((int)(util::now_sec() - t0)) + "s addr=" + addr);
+                        why.clear();
                     }
                     if (!why.empty()) util::trace("[connect] emulator launch failed: " + why);
                 }

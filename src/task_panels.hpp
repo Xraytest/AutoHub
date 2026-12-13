@@ -275,9 +275,9 @@ inline bool panel_startup(PanelCtx& c) {
              L"\uff08\u5bf9\u9f50 MAA\u300c\u542f\u52a8\u8bbe\u7f6e\u300d\uff09");
     if (c.get_bool("auto_launch_emulator")) {
         pc_text(c, "emulator_path", L"\u6a21\u62df\u5668\u8def\u5f84",
-                L"\u7559\u7a7a\u81ea\u52a8\u68c0\u6d4b\uff08MuMuManager\uff09");
+                L"MuMu Core 留空，其他模拟器填路径");
         pc_text(c, "emulator_args", L"\u542f\u52a8\u547d\u4ee4",
-                L"\u7559\u7a7a\u6309\u5730\u5740\u63a8\u5bfc\uff08MuMu\uff09");
+                L"其他模拟器的启动参数");
         pc_number(c, "emulator_wait_sec", L"\u542f\u52a8\u7b49\u5f85\u79d2", 90, 10, 10, 300);
     }
     c.y += 4;

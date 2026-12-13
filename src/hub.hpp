@@ -141,7 +141,7 @@ class Hub {
 public:
     explicit Hub(mj::Value config)
         : config_(std::move(config)) {
-        std::string state_dir = util::exe_dir() + "\\state";
+        std::string state_dir = util::data_sub("state");
         util::ensure_dir(state_dir);
         accounts_ = std::make_unique<AccountStore>(state_dir);
         cores_ = std::make_unique<CoreManager>(state_dir,
@@ -1445,7 +1445,7 @@ public:
         if (stopping_) return;
         mj::Value lists = mj::Value::object();
         std::string content;
-        if (!util::read_file(util::exe_dir() + "\\state\\task-lists.json", content)
+        if (!util::read_file(util::data_sub("state") + "\\task-lists.json", content)
             || !mj::try_parse(content, lists) || !lists.is_object()) {
             return;
         }
@@ -1469,7 +1469,7 @@ public:
         const mj::Value* src = lists_cache;
         if (!src) {
             std::string content;
-            if (util::read_file(util::exe_dir() + "\\state\\task-lists.json", content)
+            if (util::read_file(util::data_sub("state") + "\\task-lists.json", content)
                 && mj::try_parse(content, local) && local.is_object()) {
                 src = &local;
             }
@@ -1721,7 +1721,7 @@ public:
         mj::Value lists = mj::Value::object();
         {
             std::string content;
-            if (util::read_file(util::exe_dir() + "\\state\\task-lists.json", content)
+            if (util::read_file(util::data_sub("state") + "\\task-lists.json", content)
                 && mj::try_parse(content, lists) && !lists.is_object()) {
                 lists = mj::Value::object();
             }
@@ -2205,11 +2205,6 @@ private:
                     if (step.task == "StartUp") fatal = true;
                     break;
                 }
-                ExecutorEntry e;
-                if (get_executor(step.exec_id, e) && !e.account_id.empty()
-                    && (step.task == "Award" || step.task == "DailyRewards")) {
-                    accounts_->mark_daily_done(e.account_id);
-                }
                 // 轮询任务完成；stopping_ 时立即退出，避免 Hub 析构后仍访问成员
                 int idle_rounds = 0;
                 int agent_dead_rounds = 0;
@@ -2230,7 +2225,7 @@ private:
                         }
                         continue;
                     }
-                    run_state = s2.get_str("run", "idle");
+                    run_state = s2.get_str("run", "unknown");
                     run_error = s2.get_str("last_error", "");
                     const int agents_alive = (int)s2.get_int("agents_alive", 0);
                     const int agents_total = (int)s2.get_int("agents_total", 0);
@@ -2272,12 +2267,17 @@ private:
                     break;
                 }
                 // 适配器把失败写在 run 里；不读它就会把"这一步根本没跑成"报成 done
-                if (run_state == "failed") {
-                    step_err = step.task + ": " + run_error;
+                if (run_state != "idle") {
+                    step_err = step.task + ": " + (run_error.empty() ? run_state : run_error);
                     if (step.task == "StartUp" && attempt + 1 < max_attempts) continue;
                     if (!fight_chain.empty() && attempt + 1 < max_attempts) continue;
                     if (step.task == "StartUp") fatal = true;
                     break;
+                }
+                ExecutorEntry e;
+                if (get_executor(step.exec_id, e) && !e.account_id.empty()
+                    && (step.task == "Award" || step.task == "DailyRewards")) {
+                    accounts_->mark_daily_done(e.account_id);
                 }
                 step_ok = true;
                 break;
@@ -2497,7 +2497,7 @@ private:
 
     void load_schedules() {
         std::string content;
-        if (!util::read_file(util::exe_dir() + "\\state\\schedules.json", content)) return;
+        if (!util::read_file(util::data_sub("state") + "\\schedules.json", content)) return;
         mj::Value v;
         if (!mj::try_parse(content, v)) return;
         auto exec_list = executors();
@@ -2518,7 +2518,7 @@ private:
     // 持锁调用 = 同线程递归加锁 UB，同 save_executors_locked 的教训）。
     // 磁盘 IO 在锁内做：schedules_ 体量小（几十条），换不来多少并发收益。
     void save_schedules_locked() {
-        util::write_file(util::exe_dir() + "\\state\\schedules.json",
+        util::write_file(util::data_sub("state") + "\\schedules.json",
                          mj::Value::dump_pretty(schedules_));
     }
 
@@ -2550,7 +2550,7 @@ private:
 
     void load_task_params() {
         std::string content;
-        if (!util::read_file(util::exe_dir() + "\\state\\task-params.json", content)) return;
+        if (!util::read_file(util::data_sub("state") + "\\task-params.json", content)) return;
         mj::Value v;
         if (!mj::try_parse(content, v)) return;
         std::lock_guard<std::mutex> lk(tp_mtx_);
@@ -2604,13 +2604,13 @@ private:
             }
             v.set(e.first, std::move(tasks));
         }
-        util::write_file(util::exe_dir() + "\\state\\task-params.json",
+        util::write_file(util::data_sub("state") + "\\task-params.json",
                          mj::Value::dump_pretty(v));
     }
 
     void load_executors() {
         std::string content;
-        if (!util::read_file(util::exe_dir() + "\\state\\executors.json", content)) return;
+        if (!util::read_file(util::data_sub("state") + "\\executors.json", content)) return;
         mj::Value v;
         if (!mj::try_parse(content, v)) return;
         bool healed = false;
@@ -2672,7 +2672,7 @@ private:
         mj::Value arr = mj::Value::array();
         for (auto& kv : staged) arr.push(kv.second.to_json());
         v.set("executors", std::move(arr));
-        const std::string path = util::exe_dir() + "\\state\\executors.json";
+        const std::string path = util::data_sub("state") + "\\executors.json";
         const std::string tmp = path + ".staged";
         if (!util::write_file(tmp, mj::Value::dump_pretty(v))) {
             err = "保存执行器配置失败";
@@ -2707,7 +2707,7 @@ private:
         mj::Value arr = mj::Value::array();
         for (auto& kv : executors_) arr.push(kv.second.to_json());
         v.set("executors", std::move(arr));
-        util::write_file(util::exe_dir() + "\\state\\executors.json",
+        util::write_file(util::data_sub("state") + "\\executors.json",
                          mj::Value::dump_pretty(v));
     }
 
@@ -2756,7 +2756,7 @@ private:
             for (auto& kv : data_) data.set(kv.first, kv.second);
         }
         v.set("data", std::move(data));
-        util::write_file(util::exe_dir() + "\\state\\state.json",
+        util::write_file(util::data_sub("state") + "\\state.json",
                          mj::Value::dump_pretty(v));
     }
 

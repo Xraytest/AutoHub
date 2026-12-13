@@ -1,0 +1,6 @@
+// Local NEMUX 12 renderer 0.0.318: op 1 queries size, then reads the same JSON.
+[uuid(db65d5c3-1cc5-467d-846c-05e298ce1bbe), version(1.0), pointer_default(unique)]
+interface MaaDisplayConfig {
+ void MaaDisplayReserved([in] handle_t binding);
+ void MaaQueryDisplay([in] handle_t binding,[in,range(0,32768)] long capacity,[out] long *bytes,[out, size_is(capacity),length_is(capacity)] byte payload[]);
+}

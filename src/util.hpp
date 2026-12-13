@@ -506,6 +506,7 @@ inline std::string exe_dir() {
     return util::wide_to_utf8(p);
 }
 
+
 // Per-install-directory 64-bit FNV-1a hex key for single-instance desktop mutex/IPC
 // so isolated test sandboxes never collide with a running desktop instance.
 inline std::wstring instance_key() {
@@ -550,6 +551,48 @@ inline void ensure_dir(const std::string& path) {
     }
 }
 
+// 所有持久化数据集中放在 exe 同级的 MaaHubData 目录：state / cores / emulators。
+// 旧版本把这三个目录直接放在 exe 同级，首次运行时搬到 MaaHubData 下（同分区是改名，瞬间完成）。
+inline std::string data_dir() {
+    static const std::string dir = [] {
+        const std::string root = exe_dir() + "\\MaaHubData";
+        const std::string old_root = exe_dir();
+        ensure_dir(root);   // 必须先建好目标父目录，否则下面的改名会失败
+        for (const char* sub : { "state", "cores", "emulators" }) {
+            const std::string legacy = old_root + "\\" + sub;
+            const std::string target = root + "\\" + sub;
+            if (!dir_exists(legacy) || dir_exists(target)) continue;
+            if (!MoveFileExW(utf8_to_wide(legacy).c_str(), utf8_to_wide(target).c_str(),
+                             MOVEFILE_COPY_ALLOWED)) {
+                // 整个目录搬不动（有文件被占用）：逐个搬剩余文件，能搬多少算多少
+                WIN32_FIND_DATAW fd{};
+                HANDLE h = FindFirstFileW(utf8_to_wide(legacy + "\\*").c_str(), &fd);
+                if (h != INVALID_HANDLE_VALUE) {
+                    do {
+                        const std::wstring name = fd.cFileName;
+                        if (name == L"." || name == L"..") continue;
+                        const std::string src = legacy + "\\" + util::wide_to_utf8(name);
+                        const std::string dst = target + "\\" + util::wide_to_utf8(name);
+                        if (!dir_exists(dst)) {
+                            MoveFileExW(utf8_to_wide(src).c_str(), utf8_to_wide(dst).c_str(),
+                                        MOVEFILE_COPY_ALLOWED);
+                        }
+                    } while (FindNextFileW(h, &fd));
+                    FindClose(h);
+                }
+            }
+        }
+        ensure_dir(root);
+        for (const char* sub : { "state", "cores", "emulators" }) {
+            ensure_dir(root + "\\" + sub);
+        }
+        return root;
+    }();
+    return dir;
+}
+
+inline std::string data_sub(const char* name) { return data_dir() + "\\" + name; }
+
 // ---------------- agent 子进程 stdout 排空 ----------------
 // CreatePipe 默认缓冲只有 ~4KB：子进程把 stdout 管道写满后，任何写入都会永久阻塞。
 // MaaEnd 的 dynamic_html_log 会持续写 stdout；只建管道不读会让 agent 写满后阻塞。
@@ -591,9 +634,9 @@ inline void trace(const std::string& what) {
         InitializeCriticalSection(&c);
         return c;
     }();
-    ensure_dir(exe_dir() + "\\state");
+    ensure_dir(data_sub("state"));
     EnterCriticalSection(&cs);
-    if (FILE* f = fopen((exe_dir() + "\\state\\trace.log").c_str(), "a")) {
+    if (FILE* f = fopen((data_sub("state") + "\\trace.log").c_str(), "a")) {
         fprintf(f, "%.1f pid=%lu tid=%lu %s\n", now_sec(), GetCurrentProcessId(),
                 GetCurrentThreadId(), what.c_str());
         fclose(f);
@@ -602,81 +645,12 @@ inline void trace(const std::string& what) {
 }
 
 // ---------------- 模拟器启动（对齐 MAA GUI「启动设置」） ----------------
-// 运行中进程的映像路径；找不到返回空
-inline std::string proc_image_path(const wchar_t* exe_name) {
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return {};
-    std::string out;
-    PROCESSENTRY32W pe{};
-    pe.dwSize = sizeof(pe);
-    if (Process32FirstW(snap, &pe)) {
-        do {
-            if (_wcsicmp(pe.szExeFile, exe_name) != 0) continue;
-            HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
-            if (!p) continue;
-            wchar_t buf[4096];
-            DWORD n = (DWORD)(sizeof(buf) / sizeof(buf[0]));
-            if (QueryFullProcessImageNameW(p, 0, buf, &n)) out = wide_to_utf8(std::wstring(buf, n));
-            CloseHandle(p);
-            if (!out.empty()) break;
-        } while (Process32NextW(snap, &pe));
-    }
-    CloseHandle(snap);
-    return out;
+// 历史启动配置不得绕回 MuMu 外壳。其余模拟器仍允许自定义启动。
+inline bool is_mumu_command(std::string text) {
+    for (char& c : text) c = (char)tolower((unsigned char)c);
+    return text.find("mumu") != std::string::npos || text.find("nemu") != std::string::npos
+        || text.find("nx_main") != std::string::npos || text.find("nx_device") != std::string::npos;
 }
-
-// MuMu 端口 → 实例索引（MAA PR #17112 同款公式）：
-// port = 16384 + (index%32)*32 + (index/32)*4，反解 index = ((k&7)<<5)|(k>>3)
-// 另支持 5555+2N（emulator-XXXX 备用端口）与 7555。
-// 地址形态兼容：127.0.0.1:16384 与 adb 序列号 emulator-5554（端口 = NNNN+1）。
-inline int mumu_index_from_address(const std::string& address) {
-    int port = 0;
-    if (address.rfind("emulator-", 0) == 0) {
-        port = atoi(address.c_str() + 9) + 1;
-    } else {
-        size_t c = address.rfind(':');
-        if (c == std::string::npos) return -1;
-        port = atoi(address.c_str() + c + 1);
-    }
-    if (port <= 0) return -1;
-    if (port >= 16384) {
-        int k = (port - 16384) / 4;
-        return ((k & 7) << 5) | (k >> 3);
-    }
-    if (port == 7555) return 0;
-    if (port >= 5555 && (port - 5555) % 2 == 0) return (port - 5555) / 2;
-    return -1;
-}
-
-// MuMuManager.exe 自动发现（对齐 MAA FindMuMuManagerPath）：
-// 1) 从运行中的 MuMuNxDevice / MuMuPlayer 进程映像推导安装目录；
-// 2) 回退常见安装目录。
-inline std::string find_mumu_manager_path() {
-    for (const wchar_t* name : { L"MuMuNxDevice.exe", L"MuMuPlayer.exe" }) {
-        std::string img = proc_image_path(name);
-        if (img.empty()) continue;
-        std::string dir = parent_dir(img);
-        // 新版 nx_device\12.0\shell\MuMuNxDevice.exe → 上三级 = 安装目录
-        if (_wcsicmp(name, L"MuMuNxDevice.exe") == 0)
-            dir = parent_dir(parent_dir(parent_dir(dir)));
-        for (const char* rel : { "\\nx_main\\MuMuManager.exe", "\\shell\\MuMuManager.exe" }) {
-            if (file_exists(dir + rel)) return dir + rel;
-        }
-    }
-    static const char* kDirs[] = {
-        "C:\\Program Files\\Netease\\MuMuPlayer",
-        "C:\\Program Files\\Netease\\MuMuPlayer-12.0",
-        "D:\\Program Files\\Netease\\MuMuPlayer",
-        "D:\\Program Files\\Netease\\MuMuPlayer-12.0",
-    };
-    for (const char* d : kDirs) {
-        for (const char* rel : { "\\nx_main\\MuMuManager.exe", "\\shell\\MuMuManager.exe" }) {
-            if (file_exists(std::string(d) + rel)) return std::string(d) + rel;
-        }
-    }
-    return {};
-}
-
 // 脱离 hub 进程树启动模拟器：不挂 job（模拟器要活过 hub 重启）、不开管道（无背压死锁）
 inline bool spawn_emulator(const std::string& exe, const std::string& args, std::string& err) {
     std::wstring cmd = L"\"" + utf8_to_wide(exe) + L"\"";
@@ -806,11 +780,7 @@ struct AdbDevice {
 // 探测本机 adb 与在线设备（模拟器优先），供 MAA 的 ADB 连接做默认值
 inline bool detect_adb(AdbDevice& out) {
     static const char* kAdbPaths[] = {
-        "C:\\Program Files\\Netease\\MuMuPlayer\\nx_main\\adb.exe",
-        "C:\\Program Files\\Netease\\MuMu Player 12\\nx_main\\adb.exe",
-        "D:\\Program Files\\Netease\\MuMuPlayer\\nx_main\\adb.exe",
-        "D:\\Program Files\\Netease\\MuMu Player 12\\nx_main\\adb.exe",
-        "D:\\MuMuPlayer\\nx_main\\adb.exe",
+
         "C:\\leidian\\LDPlayer9\\adb.exe",
         "D:\\leidian\\LDPlayer9\\adb.exe",
         "C:\\LDPlayer\\LDPlayer9\\adb.exe",
@@ -819,8 +789,9 @@ inline bool detect_adb(AdbDevice& out) {
         "C:\\Program Files (x86)\\Nox\\bin\\nox_adb.exe",
         "D:\\Nox\\bin\\nox_adb.exe",
     };
-    std::string path;
-    for (auto* c : kAdbPaths) {
+    std::string path = data_sub("emulators") + "\\sdk\\platform-tools\\adb.exe";
+    if (!file_exists(path)) path.clear();
+    if (path.empty()) for (auto* c : kAdbPaths) {
         if (file_exists(c)) { path = c; break; }
     }
     if (path.empty()) {

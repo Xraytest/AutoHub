@@ -1,0 +1,351 @@
+// Local Core only. Never discover a desktop installation or run a vendor installer.
+#pragma once
+#include <windows.h>
+#include <string>
+#include <iphlpapi.h>
+#pragma comment(lib, "iphlpapi.lib")
+#include <vector>
+#include <algorithm>
+#include "json.hpp"
+#include "util.hpp"
+#include "mumu_display.hpp"
+
+namespace hub {
+namespace mumu_detail {
+struct ProcResult {
+    bool launched = false;
+    DWORD exit_code = (DWORD)-1;
+    bool timed_out = false;
+    std::string out;
+};
+
+inline ProcResult run_ex(const std::wstring& cmdline, DWORD timeout_ms) {
+    ProcResult r;
+    SECURITY_ATTRIBUTES sa{ sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE };
+    HANDLE out_r = nullptr, out_w = nullptr;
+    if (!CreatePipe(&out_r, &out_w, &sa, 1 << 16)) return r;
+    SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOEXW si{};
+    si.StartupInfo.cb = sizeof(si);
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.StartupInfo.wShowWindow = SW_HIDE;
+    si.StartupInfo.hStdOutput = out_w;
+    si.StartupInfo.hStdError = out_w;
+    si.StartupInfo.hStdInput = nullptr;
+    HANDLE inherit[1] = { out_w };
+    bool used_list = false;
+    SIZE_T attr_size = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+    std::vector<unsigned char> attr_buf(attr_size);
+    auto* attrs = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
+    if (InitializeProcThreadAttributeList(attrs, 1, 0, &attr_size)) {
+        if (UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                      inherit, sizeof(inherit), nullptr, nullptr)) {
+            si.lpAttributeList = attrs;
+            used_list = true;
+        }
+    }
+    PROCESS_INFORMATION pi{};
+    std::wstring cmd = cmdline;   // CreateProcessW 可能改写缓冲区
+    const BOOL ok = CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, TRUE,
+                                   CREATE_NO_WINDOW | (used_list ? EXTENDED_STARTUPINFO_PRESENT : 0),
+                                   nullptr, nullptr, &si.StartupInfo, &pi);
+    if (used_list) DeleteProcThreadAttributeList(attrs);
+    CloseHandle(out_w);
+    if (!ok) {
+        CloseHandle(out_r);
+        return r;
+    }
+    r.launched = true;
+    CloseHandle(pi.hThread);
+    const ULONGLONG deadline = GetTickCount64() + timeout_ms;
+    char buf[4096];
+    // Bound both the streaming and final drain paths, even if a child inherits the writer.
+    bool exited = false;
+    for (;;) {
+        if (GetTickCount64() >= deadline || r.out.size() >= 1024 * 1024) {
+            r.timed_out = true;
+            if (!exited) {
+                TerminateProcess(pi.hProcess, 1);
+                WaitForSingleObject(pi.hProcess, 3000);
+            }
+            r.exit_code = (DWORD)-2;
+            break;
+        }
+        DWORD avail = 0;
+        if (PeekNamedPipe(out_r, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+            DWORD chunk = avail < sizeof(buf) ? avail : (DWORD)sizeof(buf);
+            DWORD n = 0;
+            if (ReadFile(out_r, buf, chunk, &n, nullptr) && n > 0) {
+                r.out.append(buf, n);
+                continue;
+            }
+        }
+        if (exited) {
+            GetExitCodeProcess(pi.hProcess, &r.exit_code);
+            break;
+        }
+        exited = WaitForSingleObject(pi.hProcess, 30) == WAIT_OBJECT_0;
+    }
+    CloseHandle(pi.hProcess);
+    CloseHandle(out_r);
+    return r;
+}
+} // namespace mumu_detail
+
+class MumuCore {
+    const std::string root = util::data_sub("emulators") + "\\mumu-core";
+    const std::string adb = util::data_sub("emulators") + "\\sdk\\platform-tools\\adb.exe";
+    const std::string vmm = R"(C:\Program Files\MuMuVMMVbox\Hypervisor\)";
+    const std::string manage = vmm + "MuMuVMMManage.exe";
+    std::string config, name, addr, instance;
+    int vm_index = -1;
+
+    static bool run(const std::string& exe, const std::string& args, std::string& out, DWORD ms = 15000) {
+        auto r = mumu_detail::run_ex(util::utf8_to_wide("\"" + exe + "\" " + args), ms);
+        out = util::trim_ascii(r.out);
+        if (r.timed_out) out = "timeout: " + exe;
+        if (!r.launched) out = "cannot launch: " + exe;
+        return r.launched && !r.timed_out && r.exit_code == 0;
+    }
+    static int number(const std::string& s, int maximum) {
+        if (s.empty() || s.size() > 5 || s.find_first_not_of("0123456789") != std::string::npos) return -1;
+        const int n = atoi(s.c_str());
+        return n <= maximum ? n : -1;
+    }
+    bool installed() const {
+        for (const auto& p : {manage, vmm + "MuMuVMMHeadless.exe", vmm + "MuMuVMMSVC.exe", adb,
+                              root + "\\device\\VaddressDevice.dll", root + "\\device\\libRenderer.dll",
+                              root + "\\system.vdi"})
+            if (!util::file_exists(p)) return false;
+        for (auto dir : {"nx_main", "shell", "qml", "CefView", "rcc", "device\\shell"})
+            if (util::dir_exists(root + "\\" + dir)) return false;
+        return util::dir_exists(root + "\\vms");
+    }
+    std::string uuid;
+    bool select(int index, bool stopping = false) {
+        if (index < 0 || index > 255) return false;
+        name = "MaaHub-MuMu-" + std::to_string(index);
+        const auto dir = root + "\\vms\\" + name + "\\";
+        config = dir + name + ".nemu";
+        std::string xml;
+        if (!util::read_file(config, xml)) return false;
+        const auto machine = xml.find("<Machine ");
+        if (machine == std::string::npos) return false;
+        const auto end_tag = xml.find('>', machine);
+        const auto u = xml.find(" uuid=\"{", machine);
+        if (u == std::string::npos || end_tag == std::string::npos || u + 46 > end_tag ||
+            xml.compare(u + 44, 2, "}\"") != 0) return false;
+        uuid = xml.substr(u + 8, 36);
+        if (!valid_mumu_vm_id(uuid)) return false;
+        if (stopping) return true;
+        vm_index = index;
+        const std::string key = "/Config/instance_name\" value=\"";
+        const auto pos = xml.find(key);
+        if (pos == std::string::npos) return false;
+        const auto value = pos + key.size();
+        instance = xml.substr(value, xml.find('"', value) - value);
+        if (!util::file_exists(dir + "data.vdi") || !util::file_exists(dir + "ota.vdi")) return false;
+        auto a = xml.find("<Forwarding ");
+        if (a == std::string::npos) return false;
+        const auto rule = xml.substr(a, xml.find('>', a) - a);
+        auto b = rule.find("hostport=\"");
+        if (b == std::string::npos || rule.find("hostip=\"127.0.0.1\"") == std::string::npos ||
+            rule.find("name=\"ADB_PORT\"") == std::string::npos || rule.find("guestport=\"5555\"") == std::string::npos ||
+            xml.find("<Forwarding ", a + 1) != std::string::npos) return false;
+        b += 10;
+        int port = number(rule.substr(b, rule.find('"', b) - b), 65535);
+        if (port < 1024) return false;
+        addr = "127.0.0.1:" + std::to_string(port);
+        return true;
+    }
+    // A same-name VM in another workspace is never ours. Check the registered path before any action.
+    bool state(std::string& status, std::string& err) const {
+        std::string out;
+        if (!run(manage, "list vms", out)) { err = out; return false; }
+        if (out.find("\"" + name + "\" {") == std::string::npos) { status = "unregistered"; return true; }
+        if (out.find("\"" + name + "\" {" + uuid + "}") == std::string::npos) {
+            err = "VM UUID mismatch"; return false;
+        }
+        if (!run(manage, "showvminfo " + uuid + " --machinereadable", out)) { err = out; return false; }
+        std::string path;
+        for (char ch : config) { if (ch == '\\') path += ch; path += ch; }
+        if (out.find("CfgFile=\"" + path + "\"") == std::string::npos &&
+            out.find("CfgFile=\"" + config + "\"") == std::string::npos) {
+            err = "VM belongs to another directory"; return false;
+        }
+        auto a = out.find("VMState=\"");
+        if (a == std::string::npos) { err = "unknown VM state"; return false; }
+        a += 9;
+        status = out.substr(a, out.find('"', a) - a);
+        return true;
+    }
+    DWORD listener() const {
+        DWORD size = 0;
+        if (GetExtendedTcpTable(nullptr, &size, FALSE, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0)
+                != ERROR_INSUFFICIENT_BUFFER) return MAXDWORD;
+        std::vector<unsigned char> buf(size);
+        auto* t = reinterpret_cast<PMIB_TCPTABLE_OWNER_PID>(buf.data());
+        if (GetExtendedTcpTable(t, &size, FALSE, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0)) return MAXDWORD;
+        const int port = atoi(addr.c_str() + 10);
+        for (DWORD i = 0; i < t->dwNumEntries; ++i) {
+            const auto& row = t->table[i];
+            if ((row.dwLocalAddr == 0 || row.dwLocalAddr == 0x0100007f) &&
+                (int)_byteswap_ushort((USHORT)row.dwLocalPort) == port) return row.dwOwningPid;
+        }
+        return 0;
+    }
+    bool owns(DWORD pid) const {
+        HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!h) return false;
+        wchar_t path[32768];
+        DWORD n = _countof(path);
+        bool ok = QueryFullProcessImageNameW(h, 0, path, &n) &&
+            _wcsicmp(path, util::utf8_to_wide(vmm + "MuMuVMMHeadless.exe").c_str()) == 0;
+        CloseHandle(h);
+        if (!ok) return false;
+        // The current VMM log belongs to this instance; never infer identity from an ADB port alone.
+        std::string log;
+        if (!util::read_file(util::parent_dir(config) + "\\Logs\\VBox.log", log)) return false;
+        const auto a = log.find("Process ID: ");
+        return a != std::string::npos && strtoul(log.c_str() + a + 12, nullptr, 10) == pid;
+    }
+    // Cross-process guard: a CLI and a scheduled connection must not start/rollback the same VM concurrently.
+    struct VmLock {
+        HANDLE handle;
+        bool acquired;
+        explicit VmLock(const std::string& id) : handle(CreateMutexW(nullptr, FALSE,
+            util::utf8_to_wide("Local\\MaaHub.Core." + id).c_str())), acquired(false) {
+            DWORD wait = handle ? WaitForSingleObject(handle, 0) : WAIT_FAILED;
+            acquired = wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED;
+        }
+        ~VmLock() { if (acquired) ReleaseMutex(handle); if (handle) CloseHandle(handle); }
+    };
+    bool stop(std::string& err, bool remove_registration = true) const {
+        VmLock lock(uuid);
+        if (!lock.acquired) { err = "VM operation in progress"; return false; }
+        std::string s;
+        if (!state(s, err)) return false;
+        if (s == "unregistered") return true;
+        if (s == "running") {
+            if (!run(manage, "controlvm " + uuid + " poweroff", err)) return false;
+        } else if (s != "poweroff" && s != "aborted") { err = "refusing to stop VM in state " + s; return false; }
+        return !remove_registration || run(manage, "unregistervm " + uuid, err);
+    }
+    bool start(int seconds, std::string& err, bool allow_start = true) const {
+        VmLock lock(uuid);
+        if (!lock.acquired) { err = "VM operation in progress"; return false; }
+        std::string s, out;
+        if (!state(s, err)) return false;
+        if (s != "running" && !allow_start) { err = "Core restart cooldown"; return false; }
+        if (s != "running" && listener()) { err = "ADB port occupied or unavailable: " + addr; return false; }
+        const bool added = s == "unregistered";
+        bool started = false;
+        BootDisplay display;
+        auto rollback = [&]() {
+            if (!added && !started) return false;
+            std::string current;
+            const auto until = GetTickCount64() + 8000;
+            for (;;) {
+                if (!state(current, out)) { err += "; cannot verify cleanup target: " + out; return false; }
+                if (current == "unregistered") return false;
+                if (current != "starting" && current != "stopping" && current != "restoring") break;
+                if (GetTickCount64() >= until) break;
+                Sleep(250);
+            }
+            if (!started && current != "poweroff" && current != "aborted") {
+                err += "; refusing to stop externally started VM";
+                return false;
+            }
+            if (!stop(out, added)) err += "; cleanup failed: " + out;
+            else if (!state(current, out) || (added ? current != "unregistered" :
+                    (current != "poweroff" && current != "aborted"))) err += "; cleanup not verified";
+            return false;
+        };
+        if (added) {
+            if (!run(manage, "registervm \"" + config + "\"", err))
+                return err.rfind("timeout: ", 0) == 0 ? rollback() : false;
+            if (!state(s, err)) return rollback();
+        }
+        if (s == "poweroff" || s == "aborted") {
+            if (!display.begin(root, instance, vm_index, uuid, err)) return rollback();
+            started = true;
+            if (!run(manage, "startvm " + uuid + " --type headless", err, 45000)) return rollback();
+        } else if (s != "running") { err = "cannot start VM: " + s; return rollback(); }
+        const auto end = GetTickCount64() + seconds * 1000ULL;
+        const std::string device = "-s " + addr + " shell ";
+        while (GetTickCount64() < end) {
+            DWORD pid = listener();
+            if (!pid) { Sleep(500); continue; }
+            if (!owns(pid)) { err = "ADB listener belongs to a different process"; return rollback(); }
+            run(adb, "connect " + addr, out, 2500);
+            if (run(adb, device + "getprop sys.boot_completed", out, 2500) && out == "1" &&
+                run(adb, device + "service check SurfaceFlinger", out, 2500) && out == "Service SurfaceFlinger: found" &&
+                run(adb, device + "service check activity", out, 2500) && out == "Service activity: found" &&
+                (!started || display.delivered()) && listener() == pid && state(s, err) && s == "running")
+                return true;
+            Sleep(800);
+        }
+        err = started && !display.delivered() ? "Renderer did not obtain local display configuration" :
+              "Android not ready (ADB/boot_completed/SurfaceFlinger/activity); check network and graphics_log";
+        return rollback();
+    }
+public:
+    static bool start_address(const std::string& address, std::string& err, bool allow_start, int wait) {
+        MumuCore c;
+        if (c.installed()) for (int i = 0; i < 256; ++i)
+            if (c.select(i) && c.addr == address) return c.start(wait, err, allow_start);
+        err = "no local Core VM for " + address;
+        return false;
+    }
+    static int cli(const std::vector<std::string>& args) {
+        MumuCore c;
+        const auto sub = args.size() > 1 ? args[1] : "status";
+        const bool ready = c.installed();
+        mj::Value result = mj::Value::object();
+        result.set("installed", ready);
+        result.set("root", c.root);
+        result.set("mode", "core-only");
+        std::string err, state;
+        if (sub == "status" || sub == "detect") {
+            result.set("adb", c.adb);
+            result.set("vmm", c.manage);
+        } else if (sub == "list") {
+            auto items = mj::Value::array();
+            for (int i = 0; ready && i < 256; ++i) if (c.select(i)) {
+                auto item = mj::Value::object();
+                item.set("index", (int64_t)i);
+                item.set("name", c.name);
+                item.set("address", c.addr);
+                if (!c.state(state, err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
+                item.set("state", state);
+                items.push(std::move(item));
+            }
+            result.set("instances", std::move(items));
+        } else if (sub == "start" || sub == "stop" || sub == "adb") {
+            int i = args.size() > 2 ? number(args[2], 255) : 0;
+            int wait = 60;
+            for (size_t k = 3; k < args.size(); ++k) {
+                if (args[k] == "--json") continue;
+                if (sub != "start" || args[k] != "--wait" || ++k == args.size()) return 2;
+                wait = number(args[k], 300);
+            }
+            if (i < 0 || wait < 1) return 2;
+            if ((sub != "stop" && !ready) || !c.select(i, sub == "stop")) {
+                fprintf(stderr, "local MuMu Core instance not found\n"); return 1;
+            }
+            if ((sub == "start" && !c.start(wait, err)) || (sub == "stop" && !c.stop(err))) {
+                fprintf(stderr, "%s: %s\n", sub.c_str(), err.c_str()); return 1;
+            }
+            result.set("index", (int64_t)i);
+            if (!c.addr.empty()) result.set("address", c.addr);
+            if (sub == "start") result.set("android_started", true);
+        } else {
+            fprintf(stderr, "Core only: mumu status|list|adb|start|stop [index] [--wait seconds]. Import with tools/import-mumu-core.ps1.\n");
+            return 2;
+        }
+        printf("%s\n", mj::Value::dump_pretty(result).c_str());
+        return (ready || sub == "stop") ? 0 : 1;
+    }
+};
+} // namespace hub

@@ -105,7 +105,7 @@ public:
 
     // 内部核心根目录：<exe_dir>\cores
     static std::string default_cores_root() {
-        return util::exe_dir() + "\\cores";
+        return util::data_sub("cores");
     }
 
     // 递归复制目录（用于一次性导入）
@@ -949,7 +949,7 @@ public:
 
 private:
     static std::string dir_of_state() {
-        return util::exe_dir() + "\\state";
+        return util::data_sub("state");
     }
 
     static std::string find_core_dir(const std::string& kind, const std::string& root) {
