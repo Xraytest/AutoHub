@@ -217,6 +217,8 @@ private:
     bool edit_sched_close_ = false;
     std::string edit_sched_config_ = "Default";
     std::string edit_sched_source_;
+    bool edit_sched_exec_orphan_ = false;    // 打开编辑时原执行器已不存在
+    bool edit_sched_exec_touched_ = false;   // 本次编辑中用户重新选过执行器
     void page_executors(RECT content);
     void page_cores(RECT content);
     void page_emulators(RECT content);

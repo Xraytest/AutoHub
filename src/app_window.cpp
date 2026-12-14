@@ -4375,12 +4375,20 @@ void MaaHubWindow::open_edit_schedule(const mj::Value* entry, const std::string&
     for (const auto& e : execs) edit_sched_exec_ids_.push_back(e.id);
     edit_sched_exec_idx_ = 0;
 
+    edit_sched_exec_orphan_ = false;
+    edit_sched_exec_touched_ = false;
     if (entry && entry->is_object()) {
         edit_sched_id_ = entry->get_str("id", "");
         std::string eid = entry->get_str("exec_id", "");
+        bool exec_found = false;
         for (size_t i = 0; i < edit_sched_exec_ids_.size(); ++i) {
-            if (edit_sched_exec_ids_[i] == eid) { edit_sched_exec_idx_ = (int)i; break; }
+            if (edit_sched_exec_ids_[i] == eid) {
+                edit_sched_exec_idx_ = (int)i;
+                exec_found = true;
+                break;
+            }
         }
+        edit_sched_exec_orphan_ = !eid.empty() && !exec_found;
         edit_sched_enabled_ = entry->get_bool("enabled", true);
         edit_sched_force_ = entry->get_bool("force_start", false);
         edit_sched_close_ = entry->get_bool("close_game_after", false);
@@ -4451,7 +4459,10 @@ void MaaHubWindow::draw_edit_schedule_overlay() {
 
     gui_.text(lx, y + 4, L"\u6267\u884c\u5668", gui_.theme.dim, gui_.font_small);
     int ep = gui_.combo("edsch-exec", { rx, y, rw, y + 24 }, exec_labels, edit_sched_exec_idx_);
-    if (ep >= 0) edit_sched_exec_idx_ = ep;
+    if (ep >= 0 && ep != edit_sched_exec_idx_) {
+        edit_sched_exec_idx_ = ep;
+        edit_sched_exec_touched_ = true;
+    }
     y += 32;
 
     CheckState es = edit_sched_enabled_ ? CheckState::On : CheckState::Off;
@@ -4526,6 +4537,8 @@ void MaaHubWindow::draw_edit_schedule_overlay() {
         }
         if (times_arr.items().empty()) {
             set_notice("\u65f6\u95f4\u683c\u5f0f\u65e0\u6548\uff0c\u8bf7\u8f93\u5165\u5982 04:00");
+        } else if (edit_sched_exec_orphan_ && !edit_sched_exec_touched_) {
+            set_notice("\u539f\u6267\u884c\u5668\u5df2\u5931\u6548\uff0c\u8bf7\u91cd\u65b0\u9009\u62e9\u6267\u884c\u5668\u540e\u518d\u4fdd\u5b58");
         } else {
             mj::Value entry = mj::Value::object();
             if (!edit_sched_id_.empty()) entry.set("id", edit_sched_id_);
@@ -4735,6 +4748,7 @@ void MaaHubWindow::page_schedules(RECT content) {
         std::string label;
         std::vector<mj::Value> rows;
         bool has_next = false;
+        bool orphan = false;   // 执行器已不存在
         SYSTEMTIME next{};
     };
     std::vector<SchedGroup> groups;
@@ -4771,6 +4785,7 @@ void MaaHubWindow::page_schedules(RECT content) {
                     hit->id = eid;
                     hit->kind = e.get_str("kind", "");
                     hit->label = e.get_str("label", eid);
+                    hit->orphan = true;
                 }
                 hit->rows.push_back(e);
             }
@@ -4867,8 +4882,9 @@ void MaaHubWindow::page_schedules(RECT content) {
             const int cpad = card_w < 430 ? 10 : 12;
             const int cx = card.left + cpad;
             const int cr = card.right - cpad;
-            gui_.text_clipped({ cx, card.top + 8, cr - 22, card.top + 27 },
-                              gui::widen((g.kind == "maa" ? "[MAA] " : "[End] ") + g.label),
+            std::wstring sched_title = gui::widen((g.kind == "maa" ? "[MAA] " : "[End] ") + g.label);
+            if (g.orphan) sched_title += L" \u00b7 \u6267\u884c\u5668\u5df2\u5931\u6548";
+            gui_.text_clipped({ cx, card.top + 8, cr - 22, card.top + 27 }, sched_title,
                               gui_.theme.text, gui_.font_bold);
             int en_count = 0;
             for (const auto& r : g.rows)

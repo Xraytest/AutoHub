@@ -264,6 +264,7 @@ public:
             if (!persist_executors_locked(staged, err)) return "";
             executors_.emplace(e.id, e);
         }
+        rebind_schedules();
         // 不在这里 spawn：由 start_all() 统一并行启动。
         return e.id;
     }
@@ -284,6 +285,7 @@ public:
         // Worker 回调需要 mtx_，在锁外关停。
         if (old) old->shutdown();
         CoreManager::remove_tree(cores_->cores_root() + "\\executors\\" + id);
+        rebind_schedules();
         return true;
     }
 
@@ -373,6 +375,7 @@ public:
             changes.emplace(id, std::move(next));
             if (!commit_executor_edits_locked(changes, restart, err)) return false;
         }
+        rebind_schedules();
         for (const auto& worker_id : restart) restart_worker(worker_id);
         return true;
     }
@@ -1567,6 +1570,7 @@ public:
     }
 
     bool run_schedule_now(const std::string& id) {
+        rebind_schedules();
         mj::Value entry;
         {
             std::lock_guard<std::mutex> lk(sched_mtx_);
@@ -1580,7 +1584,7 @@ public:
         std::string exec_id = entry.get_str("exec_id", "");
         ExecutorEntry e;
         if (exec_id.empty() || !get_executor(exec_id, e)) return false;
-        std::vector<std::string> tasks = load_exec_task_list(exec_id);
+        std::vector<std::string> tasks = schedule_task_list_for(exec_id);
         if (tasks.empty()) return false;
         if (entry.get_bool("close_game_after", false)) {
             std::string close_t = (e.kind == "maa") ? "CloseDown" : "CloseGamePC";
@@ -1682,6 +1686,7 @@ public:
     // 扩展：多时段 times[]、星期 weekdays[]（空=每天）、完后关游 close_game_after。
     int scheduler_tick(bool async_exec = false, const SYSTEMTIME* now = nullptr) {
         if (stopping_) return 0;
+        rebind_schedules();
         mj::Value sched;
         {
             std::lock_guard<std::mutex> lk(sched_mtx_);
@@ -1738,10 +1743,18 @@ public:
                 continue;
             }
 
-            std::vector<std::string> tasks = load_exec_task_list(exec_id, &lists);
-            if (tasks.empty()) continue;
+            std::vector<std::string> tasks = schedule_task_list_for(exec_id, &lists);
+            if (tasks.empty()) {
+                util::trace("[sched] skip " + entry.get_str("id", "") + " exec=" + exec_id
+                            + " (no task list)");
+                continue;
+            }
             ExecutorEntry e;
-            if (!get_executor(exec_id, e) || !e.enabled) continue;
+            if (!get_executor(exec_id, e) || !e.enabled) {
+                util::trace("[sched] skip " + entry.get_str("id", "") + " exec=" + exec_id
+                            + " (executor missing or disabled)");
+                continue;
+            }
             if (entry.get_bool("close_game_after", false)) {
                 std::string close_t = (e.kind == "maa") ? "CloseDown" : "CloseGamePC";
                 if (std::none_of(tasks.begin(), tasks.end(), [&](const std::string& t) {
@@ -1999,6 +2012,16 @@ public:
         last_tp_save_ = GetTickCount64();
         tp_pending_ = false;
         save_task_params_locked();
+    }
+
+    // 自检/回归用：定时条目与执行器的绑定规则（纯函数，不写盘）
+    static bool bind_schedule_entry_for_test(mj::Value& e, const std::vector<ExecutorEntry>& execs,
+                                             std::string* rule = nullptr) {
+        return bind_schedule_executor(e, execs, rule);
+    }
+    // 调度口径的任务序列（task-lists 优先，缺则回退 task-checks）；CLI sched-tasks 与测试用
+    std::vector<std::string> schedule_tasks_for(const std::string& exec_id) const {
+        return schedule_task_list_for(exec_id);
     }
 
 private:
@@ -2473,6 +2496,93 @@ private:
         return changed;
     }
 
+
+    // 定时 → 执行器绑定：exec_id 仍指向现役执行器就不动；失效时按稳定线索重绑：
+    // ① 同 kind 且 label 相同 ② source 的安装标签（':' 前）等于执行器 label 的 '@' 后缀
+    // ③ 同 kind 只剩唯一执行器（重建默认执行器后最常见） ④ 多个同类候选不猜，保持未绑定。
+    // 成功时改写 exec_id/kind/label 并返回 true。
+    static bool bind_schedule_executor(mj::Value& e, const std::vector<ExecutorEntry>& execs,
+                                       std::string* rule = nullptr) {
+        if (!e.is_object()) return false;
+        const std::string eid = e.get_str("exec_id", "");
+        for (const auto& ex : execs)
+            if (ex.id == eid) return false;
+        const std::string kind = e.get_str("kind", "");
+        const std::string label = e.get_str("label", "");
+        const std::string source = e.get_str("source", "");
+        std::vector<const ExecutorEntry*> cands;
+        for (const auto& ex : execs)
+            if (kind.empty() || ex.kind == kind) cands.push_back(&ex);
+        if (cands.empty()) return false;
+        const ExecutorEntry* pick = nullptr;
+        const char* why = "";
+        if (!label.empty()) {
+            for (auto* c : cands)
+                if (c->label == label) { pick = c; why = "label"; break; }
+        }
+        const size_t colon = source.find(':');
+        if (!pick && colon != std::string::npos && colon > 0) {
+            const std::string tag = source.substr(0, colon);
+            for (auto* c : cands) {
+                const size_t at = c->label.rfind('@');
+                if (at != std::string::npos && c->label.substr(at + 1) == tag) {
+                    pick = c;
+                    why = "source";
+                    break;
+                }
+            }
+        }
+        if (!pick && cands.size() == 1) { pick = cands[0]; why = "single"; }
+        if (!pick) return false;
+        e.set("exec_id", pick->id);
+        e.set("kind", pick->kind);
+        e.set("label", pick->label);
+        if (rule) *rule = why;
+        return true;
+    }
+
+    // 重绑所有指向失效执行器的定时；返回改绑条数。执行器增删改与调度 tick 前都会调用。
+    int rebind_schedules() {
+        const auto exec_list = executors();
+        int changed = 0;
+        {
+            std::lock_guard<std::mutex> lk(sched_mtx_);
+            if (!schedules_.has("entries") || !schedules_["entries"].is_array()) return 0;
+            for (auto& e : schedules_["entries"].items()) {
+                const std::string old_id = e.get_str("exec_id", "");
+                std::string rule;
+                if (!bind_schedule_executor(e, exec_list, &rule)) continue;
+                util::trace("[sched] rebind " + e.get_str("id", "") + " " + old_id + " -> "
+                            + e.get_str("exec_id", "") + " (" + rule + ")");
+                ++changed;
+            }
+            if (changed) save_schedules_locked();
+        }
+        return changed;
+    }
+
+    // 调度派发用的任务序列：优先 task-lists.json[exec_id]（GUI 队列顺序）；
+    // 该执行器没有队列条目时回退到 task-checks.json 的勾选项，并按规范任务序排列。
+    std::vector<std::string> schedule_task_list_for(const std::string& exec_id,
+                                                    const mj::Value* lists_cache = nullptr) const {
+        std::vector<std::string> tasks = load_exec_task_list(exec_id, lists_cache);
+        if (!tasks.empty()) return tasks;
+        std::string content;
+        mj::Value checks;
+        if (!util::read_file(util::data_sub("state") + "\\task-checks.json", content)
+            || !mj::try_parse(content, checks) || !checks.is_object()) {
+            return tasks;
+        }
+        auto* arr = checks.find(exec_id);
+        if (!arr || !arr->is_array()) return tasks;
+        for (auto& t : arr->items())
+            if (t.is_string() && !t.as_string().empty()) tasks.push_back(t.as_string());
+        if (tasks.empty()) return tasks;
+        ExecutorEntry e;
+        const std::string kind = get_executor(exec_id, e) ? e.kind : "";
+        return canonical_task_order(kind, std::move(tasks));
+    }
+
     void load_schedules() {
         std::string content;
         if (!util::read_file(util::data_sub("state") + "\\schedules.json", content)) return;
@@ -2483,6 +2593,13 @@ private:
         if (v.is_object() && v.has("entries") && v["entries"].is_array()) {
             for (auto& e : v["entries"].items()) {
                 if (normalize_schedule_entry(e, exec_list)) dirty = true;
+                const std::string old_id = e.is_object() ? e.get_str("exec_id", "") : "";
+                std::string rule;
+                if (bind_schedule_executor(e, exec_list, &rule)) {
+                    util::trace("[sched] rebind " + e.get_str("id", "") + " " + old_id + " -> "
+                                + e.get_str("exec_id", "") + " (" + rule + ")");
+                    dirty = true;
+                }
             }
         }
         {

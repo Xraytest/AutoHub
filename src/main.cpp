@@ -219,7 +219,7 @@ static std::string cli_read_blob(const std::string& s) {
 static int run_cli(const std::vector<std::string>& args, const mj::Value& config) {
     std::string cmd = args.empty() ? "" : args[0];
     if (cmd.empty() || cmd == "help" || cmd == "--help" || cmd == "-h") {
-        printf("usage: MaaHub --cli ping|devices|tasks|import|sched-list|sched-run|sched-tick|serve|connect|run|seq|stop|events|get-connect|set-connect|override|accounts|add-account|use-account|link|core-check|core-update|emulators|mumu\n");
+        printf("usage: MaaHub --cli ping|devices|tasks|import|sched-list|sched-tasks|sched-run|sched-tick|serve|connect|run|seq|stop|events|get-connect|set-connect|override|accounts|add-account|use-account|link|core-check|core-update|emulators|mumu\n");
         // help 显式请求返回 0；空命令保持 rc=2 兼容旧脚本
         return cmd.empty() ? 2 : 0;
     }
@@ -651,6 +651,16 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
                    e.get_bool("enabled", false) ? "1" : "0", when.c_str(),
                    e.get_str("last_run_date", "").c_str());
         }
+        return 0;
+    }
+    if (cmd == "sched-tasks") {
+        std::string target = cli_arg(args, 1);
+        if (target.empty()) { printf("executor required\n"); return 1; }
+        auto resolved = resolve(target);
+        if (resolved.empty()) { printf("executor not found: %s\n", target.c_str()); return 1; }
+        auto tasks = hub.schedule_tasks_for(resolved);
+        printf("exec=%s tasks=%zu\n", resolved.c_str(), tasks.size());
+        for (const auto& t : tasks) printf("  %s\n", t.c_str());
         return 0;
     }
     if (cmd == "sched-run") {
@@ -1238,6 +1248,36 @@ std::string open_preview_id; // --emu-preview <id>：启动后直接打开该实
                                 && hub.get_executor(tmp_id, tmp) && tmp.account_id == made.id);
         check("执行器删除", !tmp_id.empty() && hub.remove_executor(tmp_id)
                                 && !hub.get_executor(tmp_id, tmp));
+
+        // 4c. 定时与执行器绑定：失效 exec_id 按 label / source 安装标签 / 同类唯一 重绑
+        {
+            ExecutorEntry a; a.id = "exec-aaa"; a.kind = "maa"; a.label = "MAA 默认实例"; a.enabled = true;
+            ExecutorEntry b; b.id = "exec-bbb"; b.kind = "maa"; b.label = "MAA Default @MaaAssistantArknights_1"; b.enabled = true;
+            ExecutorEntry c; c.id = "exec-ccc"; c.kind = "maaend"; c.label = "MaaEnd 默认实例"; c.enabled = true;
+            std::vector<ExecutorEntry> ex{ a, b, c };
+            auto mk = [](const std::string& id, const std::string& kind, const std::string& label, const std::string& src) {
+                mj::Value v = mj::Value::object();
+                v.set("id", id); v.set("exec_id", "exec-gone"); v.set("kind", kind);
+                v.set("label", label); v.set("source", src);
+                return v;
+            };
+            mj::Value e1 = mk("sched-1", "maa", "MAA 默认实例", "x:Timer.Timer1");
+            bool ok1 = Hub::bind_schedule_entry_for_test(e1, ex) && e1.get_str("exec_id", "") == "exec-aaa";
+            mj::Value e2 = mk("sched-2", "maa", "旧名字", "MaaAssistantArknights_1:Timer.Timer1");
+            bool ok2 = Hub::bind_schedule_entry_for_test(e2, ex) && e2.get_str("exec_id", "") == "exec-bbb";
+            mj::Value e3 = mk("sched-3", "maaend", "旧末地", "unknown:Timer.Timer1");
+            bool ok3 = Hub::bind_schedule_entry_for_test(e3, ex) && e3.get_str("exec_id", "") == "exec-ccc";
+            mj::Value e4 = mk("sched-4", "maa", "未知", "unknown:Timer.Timer2");
+            bool ok4 = !Hub::bind_schedule_entry_for_test(e4, ex) && e4.get_str("exec_id", "") == "exec-gone";
+            mj::Value e5 = mk("sched-5", "maa", "MAA 默认实例", "x:Timer.Timer3");
+            e5.set("exec_id", "exec-bbb");
+            bool ok5 = !Hub::bind_schedule_entry_for_test(e5, ex) && e5.get_str("exec_id", "") == "exec-bbb";
+            check("定时绑定：同 kind+label", ok1, e1.get_str("exec_id", ""));
+            check("定时绑定：source 安装标签", ok2, e2.get_str("exec_id", ""));
+            check("定时绑定：同 kind 唯一执行器", ok3, e3.get_str("exec_id", ""));
+            check("定时绑定：同类多候选保持未绑定", ok4, e4.get_str("exec_id", ""));
+            check("定时绑定：已绑定不迁移", ok5, e5.get_str("exec_id", ""));
+        }
 
         // 5. 快照性能（连续 20 次）
         double ts = util::now_sec();
