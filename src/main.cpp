@@ -310,138 +310,15 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
                 printf("%s\n", mj::Value::dump_pretty(out).c_str());
                 return 0;
             }
-            printf("RUNTIME root=%s adb_ready=%d emulator_ready=%d images=%zu\n",
-                   rt.root.c_str(), (int)rt.adb_ready, (int)rt.emulator_ready,
-                   rt.installed_images.size());
-            for (const auto& img : rt.installed_images) printf("  image=%s\n", img.c_str());
+            printf("RUNTIME root=%s adb_ready=%d core_ready=%d mode=mumu-core\n",
+                   rt.root.c_str(), (int)rt.adb_ready, (int)rt.core_ready);
             for (const auto& inst : list) {
-                printf("%s\t%s\tstate=%s\tadb=%s\tonline=%d\tapi=%d\ttag=%s\t%dx%d\tcpu=%d\tram=%d\tdisk=%dM\theadless=%d\tcn_net=%s\n",
+                printf("%s\t%s\tstate=%s\tadb=%s\tonline=%d\tindex=%d\tgame=%s\t%dx%d\n",
                        inst.id.c_str(), inst.name.c_str(), inst.state.c_str(),
-                       inst.adb_serial().c_str(), (int)inst.adb_online,
-                       inst.api_level, inst.image_tag.c_str(),
-                       inst.width, inst.height, inst.cpu_cores, inst.ram_mb, inst.disk_mb,
-                       (int)inst.headless, inst.cn_net_ok ? "ok" : "pending");
+                       inst.adb_serial().c_str(), (int)inst.adb_online, inst.index,
+                       inst.game.empty() ? "-" : inst.game.c_str(), inst.width, inst.height);
             }
             printf("instances=%zu\n", list.size());
-            return 0;
-        }
-        if (sub == "install") {
-            std::atomic<int> prog{ 0 };
-            std::string stage, err;
-            bool ok = em.install_all_resources(&prog, &stage, &st, nullptr, has_flag("--force"), &err);
-            printf("%s %s\n", ok ? "INSTALL_OK" : "INSTALL_FAILED",
-                   (ok ? stage : err).c_str());
-            return ok ? 0 : 1;
-        }
-        if (sub == "install-runtime") {
-            std::atomic<int> prog{ 0 };
-            std::string stage, err;
-            bool ok = em.install_runtime(&prog, &stage, &st, nullptr, has_flag("--force"), &err);
-            printf("%s %s\n", ok ? "RUNTIME_OK" : "RUNTIME_FAILED",
-                   (ok ? stage : err).c_str());
-            return ok ? 0 : 1;
-        }
-        if (sub == "install-image") {
-            int api = 33;
-            std::string tag = "google_apis";
-            for (size_t i = 2; i < args.size(); ++i) {
-                if (args[i].rfind("--", 0) == 0) continue;
-                bool all_digits = !args[i].empty()
-                    && std::all_of(args[i].begin(), args[i].end(), ::isdigit);
-                if (all_digits) api = atoi(args[i].c_str());
-                else tag = args[i];
-            }
-            std::string f_api = flag_str("--api", "");
-            if (!f_api.empty()) api = atoi(f_api.c_str());
-            tag = flag_str("--tag", tag);
-            std::atomic<int> prog{ 0 };
-            std::string stage, err;
-            bool ok = em.install_image(api, tag, &prog, &stage, &st, nullptr,
-                                       has_flag("--force"), &err);
-            printf("%s api=%d tag=%s %s\n", ok ? "IMAGE_OK" : "IMAGE_FAILED",
-                   api, tag.c_str(), (ok ? stage : err).c_str());
-            return ok ? 0 : 1;
-        }
-        if (sub == "create") {
-            std::string name = (args.size() > 2 && args[2].rfind("--", 0) != 0) ? args[2] : "";
-            // 默认镜像跟随产品默认（API 31 google_apis，实测带 ARM 翻译层）；
-            // 之前这里写死 33，CLI 建实例会拿到不能跑 ARM-only 游戏的镜像。
-            int api = atoi(flag_str("--api", std::to_string(EmulatorManager::kDefaultApiLevel)).c_str());
-            std::string tag = flag_str("--tag", EmulatorManager::kDefaultImageTag);
-            int cpu = atoi(flag_str("--cpu", "4").c_str());
-            int ram = atoi(flag_str("--ram", "4096").c_str());
-            std::string sz = flag_str("--size", "1280x720");
-            int w = 1280, h = 720;
-            size_t xp = sz.find('x');
-            if (xp != std::string::npos) {
-                w = atoi(sz.substr(0, xp).c_str());
-                h = atoi(sz.substr(xp + 1).c_str());
-            }
-            std::string gpu = flag_str("--gpu", "auto");
-            bool headless = has_flag("--headless");
-            const int disk = atoi(flag_str("--disk", "65536").c_str());
-            EmulatorInstance inst = em.create(name, api, tag, cpu, ram, w, h, 240, headless, gpu,
-                                              "", disk);
-            printf("CREATED id=%s name=%s port=%d adb=%s api=%d tag=%s\n",
-                   inst.id.c_str(), inst.name.c_str(), inst.port,
-                   inst.adb_serial().c_str(), inst.api_level, inst.image_tag.c_str());
-            return 0;
-        }
-        if (sub == "install-all") {
-            // 首次资源拉取（无 GUI 入口，便于脚本化验收）：运行时 + 系统镜像 + 公用基底
-            std::atomic<int> prog{ 0 };
-            std::string stage, err;
-            SettingsStore ss(util::data_sub("state"));
-            AppSettings st = ss.get();
-            const bool ok = em.install_all_resources(&prog, &stage, &st, nullptr, false, &err);
-            printf("%s stage=%s err=%s\n", ok ? "RESOURCES_READY" : "RESOURCES_FAILED",
-                   stage.c_str(), err.c_str());
-            return ok ? 0 : 1;
-        }
-        if (sub == "base") {
-            // 标记/取消基底镜像：emulators base <实例> [on|off]
-            std::string key = cli_arg(args, 2);
-            std::string mode = cli_arg(args, 3);
-            EmulatorInstance inst;
-            if (!em.find_by_key(key, inst)) {
-                printf("emulator not found: %s\n", key.c_str());
-                return 1;
-            }
-            std::string err;
-            const bool on = (mode != "off");
-            if (!em.set_base(inst.id, on, err)) {
-                printf("BASE_FAILED %s\n", err.c_str());
-                return 1;
-            }
-            printf("BASE id=%s name=%s is_base=%d game=%s\n", inst.id.c_str(), inst.name.c_str(),
-                   (int)on, inst.game.c_str());
-            return 0;
-        }
-        if (sub == "clone") {
-            // 从基础镜像克隆：emulators clone <基础镜像> [新名字]
-            std::string src = cli_arg(args, 2);
-            std::string nm = cli_arg(args, 3);
-            // 可选：<CPU 核> <内存 MB> <宽x高> <headless|window>
-            int cpu = atoi(cli_arg(args, 4).c_str());
-            int ram = atoi(cli_arg(args, 5).c_str());
-            int cw = 0, ch = 0;
-            const std::string sz = cli_arg(args, 6);
-            const size_t xp = sz.find('x');
-            if (xp != std::string::npos) {
-                cw = atoi(sz.substr(0, xp).c_str());
-                ch = atoi(sz.substr(xp + 1).c_str());
-            }
-            const std::string hl = cli_arg(args, 7);
-            const int headless = hl == "window" ? 0 : (hl == "headless" ? 1 : -1);
-            std::string err;
-            EmulatorInstance inst = em.clone_from(src, nm, err, cpu, ram, cw, ch, headless);
-            if (inst.id.empty()) {
-                printf("CLONE_FAILED %s\n", err.empty() ? "unknown" : err.c_str());
-                return 1;
-            }
-            printf("CLONED id=%s name=%s port=%d adb=%s from=%s\n",
-                   inst.id.c_str(), inst.name.c_str(), inst.port,
-                   inst.adb_serial().c_str(), inst.template_id.c_str());
             return 0;
         }
         if (sub == "start" || sub == "restart") {
@@ -462,9 +339,9 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
                 }
             }
             em.get(inst.id, inst);
-            printf("STARTED id=%s state=%s adb=%s online=%d pid=%u\n",
+            printf("STARTED id=%s state=%s adb=%s online=%d index=%d\n",
                    inst.id.c_str(), inst.state.c_str(), inst.adb_serial().c_str(),
-                   (int)inst.adb_online, inst.pid);
+                   (int)inst.adb_online, inst.index);
             return 0;
         }
         if (sub == "stop") {
@@ -491,21 +368,6 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
             hub.clear_emulator_bindings(inst.id);
             printf("DELETED id=%s\n", inst.id.c_str());
             return 0;
-        }
-        if (sub == "netfix") {
-            std::string key = cli_arg(args, 2);
-            EmulatorInstance inst;
-            if (!em.find_by_key(key, inst)) {
-                printf("emulator not found: %s\n", key.c_str());
-                return 1;
-            }
-            bool dns_ok = false, restarted = false;
-            std::string err;
-            bool ok = em.net_repair(inst.id, cli_has_flag(args, "--restart"), dns_ok, restarted, err);
-            if (!err.empty()) printf("NETFIX_FAILED %s\n", err.c_str());
-            printf("NETFIX id=%s dns_ok=%d restarted=%d ok=%d\n",
-                   inst.id.c_str(), (int)dns_ok, (int)restarted, (int)ok);
-            return ok ? 0 : 1;
         }
         if (sub == "install-apk") {
             std::string key = cli_arg(args, 2);

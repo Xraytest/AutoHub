@@ -5,6 +5,7 @@
 #include <iphlpapi.h>
 #pragma comment(lib, "iphlpapi.lib")
 #include <vector>
+#include <filesystem>
 #include <algorithm>
 #include "json.hpp"
 #include "util.hpp"
@@ -94,7 +95,14 @@ inline ProcResult run_ex(const std::wstring& cmdline, DWORD timeout_ms) {
 } // namespace mumu_detail
 
 class MumuCore {
-    const std::string root = util::data_sub("emulators") + "\\mumu-core";
+public:
+    static std::string core_root() {
+        const auto local = util::data_sub("emulators") + "\\mumu-core";
+        std::error_code ec;
+        auto real = std::filesystem::canonical(std::filesystem::u8path(local), ec);
+        return ec ? local : real.u8string();
+    }
+    const std::string root = core_root();
     const std::string adb = util::data_sub("emulators") + "\\sdk\\platform-tools\\adb.exe";
     const std::string vmm = R"(C:\Program Files\MuMuVMMVbox\Hypervisor\)";
     const std::string manage = vmm + "MuMuVMMManage.exe";
@@ -296,6 +304,18 @@ public:
         if (c.installed()) for (int i = 0; i < 256; ++i)
             if (c.select(i) && c.addr == address) return c.start(wait, err, allow_start);
         err = "no local Core VM for " + address;
+        return false;
+    }
+    static bool managed(const std::string& address, bool stop_vm, std::string& err) {
+        MumuCore c;
+        if (c.installed()) for (int i=0; i<256; ++i) {
+            if (!c.select(i) || c.addr != address) continue;
+            if (stop_vm) return c.stop(err);
+            DWORD pid = c.listener();
+            std::string s;
+            return pid && pid != MAXDWORD && c.owns(pid) && c.state(s,err) && s == "running";
+        }
+        err = "No configured MuMu Core for " + address;
         return false;
     }
     static int cli(const std::vector<std::string>& args) {

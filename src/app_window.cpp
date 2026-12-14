@@ -920,7 +920,7 @@ void MaaHubWindow::on_paint(HDC dc, RECT client) {
     }
     // 画面预览不再算模态：画面在独立 scrcpy 窗口里，MaaHub 其余界面必须照常可点
     bool global_modal = show_new_exec_ || show_edit_exec_ || exec_ctx_open_ || show_edit_sched_
-                     || show_new_emu_ || power_active;
+                     || power_active;
     // r32：帧初快照，供浮层「点外部关闭」区分本帧刚打开它的那次按键
     modal_open_prev_ = show_add_task_ || show_post_action_ || ctx_menu_open_
                     || !renaming_task_.empty() || task_split_open_;
@@ -971,7 +971,6 @@ void MaaHubWindow::on_paint(HDC dc, RECT client) {
     draw_gif_widget(client);
     if (global_modal) gui_.begin(input_);
     draw_new_exec_overlay();   // 左栏「+ 新建」的弹窗，盖在所有页面之上
-    draw_new_emu_overlay();
     draw_emu_preview_overlay();   // 模拟器画面：关闭只收起画面，实例继续后台运行
     draw_edit_exec_overlay();
     draw_exec_ctx_menu();
@@ -5209,55 +5208,7 @@ void MaaHubWindow::page_emulators(RECT content) {
     RECT bar{ content.left, content.top, content.right, content.top + 88 };
     gui_.panel(bar);
 
-    bool all_ready = false;
-    if (auto* rt = snap.find("emulator_runtime"); rt && rt->is_object()) {
-        all_ready = rt->get_bool("all_ready", false);
-    }
-
-    const bool busy = emu_dl_progress_.load() >= 0;
     int bx = bar.left + 14;
-    if (gui_.button("emu-install-all", { bx, bar.top + 8, bx + 132, bar.top + 32 },
-                    all_ready ? L"✓ 资源已就绪" : L"⬇ 下载所需资源",
-                    all_ready ? 0 : 1, !busy)) {
-        post_action([this] {
-            {
-                std::lock_guard<std::mutex> lk(msg_mtx_);
-                emu_dl_stage_ = "准备下载模拟器资源";
-                emu_msg_ = "正在下载模拟器运行时与系统镜像 …";
-            }
-            emu_dl_progress_ = 0;
-            AppSettings st = hub_->app_settings();
-            std::string err;
-            bool ok = hub_->emulators().install_all_resources(
-                &emu_dl_progress_, &emu_dl_stage_, &st, &msg_mtx_, false, &err);
-            emu_dl_progress_ = -1;
-            std::string base_err;
-            std::string base_id;
-            if (ok) base_id = hub_->emulators().ensure_base("基底·全部游戏", base_err);
-            {
-                std::lock_guard<std::mutex> lk(msg_mtx_);
-                if (!ok) emu_msg_ = "下载资源失败：" + err;
-                else if (base_id.empty()) emu_msg_ = "资源已就绪，但基底创建失败：" + base_err;
-                else emu_msg_ = "资源已就绪，游戏环境已准备好";
-            }
-            hub_->emulators().refresh_status();
-            refresh_snapshot();
-        }, "下载模拟器所需资源");
-    }
-    bx += 140;
-
-    if (gui_.button("emu-new", { bx, bar.top + 8, bx + 98, bar.top + 32 },
-                    L"＋ 新建实例", 1)) {
-        show_new_emu_ = true;
-        new_emu_name_.clear();
-        new_emu_preset_ = 0;
-        // 默认选已下载的镜像，避免一创建就指向没下过的系统镜像
-        auto ps = EmulatorManager::image_presets();
-        for (int i = 0; i < (int)ps.size(); ++i) {
-            if (hub_->emulators().has_image(ps[i].api_level, ps[i].tag)) { new_emu_preset_ = i; break; }
-        }
-    }
-    bx += 106;
 
     if (gui_.button("emu-refresh", { bx, bar.top + 8, bx + 68, bar.top + 32 },
                     L"🔄 刷新", 0)) {
@@ -5268,12 +5219,7 @@ void MaaHubWindow::page_emulators(RECT content) {
     }
     bx += 76;
 
-    // 基底模板默认隐藏（它是克隆源）；需要维护时用这个开关临时显示
-    if (gui_.button("emu-show-base", { bx, bar.top + 8, bx + 76, bar.top + 32 },
-                    emu_show_base_ ? L"▣ 基底" : L"▢ 基底",
-                    emu_show_base_ ? 1 : 0)) {
-        emu_show_base_ = !emu_show_base_;
-    }
+
 
     std::string notice, running_now;
     {
@@ -5295,47 +5241,22 @@ void MaaHubWindow::page_emulators(RECT content) {
                           gui_.font_small);
     }
 
-    bool adb_ready = false, emu_ready = false;
+    bool adb_ready = false, core_ready = false;
     std::string rt_root = hub_->emulators().root();
-    std::string img_summary;
     if (auto* rt = snap.find("emulator_runtime"); rt && rt->is_object()) {
         adb_ready = rt->get_bool("adb_ready", false);
-        emu_ready = rt->get_bool("emulator_ready", false);
+        core_ready = rt->get_bool("core_ready", false);
         if (!rt->get_str("root", "").empty()) rt_root = rt->get_str("root", "");
-        if (auto* imgs = rt->find("installed_images"); imgs && imgs->is_array()) {
-            for (size_t i = 0; i < imgs->items().size(); ++i) {
-                const std::string key = imgs->items()[i].as_string();   // android-31/google_apis/x86_64
-                int api = 0;
-                const size_t apos = key.find("android-");
-                if (apos != std::string::npos) api = atoi(key.c_str() + apos + 8);
-                // 映射到用户看得懂的安卓版本号
-                const int ver = api >= 34 ? 14 : api == 33 ? 13 : api == 32 ? 12 : api == 31 ? 12
-                              : api == 30 ? 11 : api == 29 ? 10 : api == 28 ? 9 : 0;
-                if (i > 0) img_summary += ", ";
-                img_summary += ver > 0 ? ("Android " + std::to_string(ver))
-                                       : (api > 0 ? ("Android API " + std::to_string(api)) : key);
-            }
-        }
     }
-    // 用户只需要知道"能不能用"：缺组件才提示，一切正常就只说装了哪个系统
+    // MuMu 纯内核：只说能不能用
     std::wstring rt_line;
-    if (!adb_ready) rt_line += L"模拟器组件缺失，请点「下载所需资源」  ";
-    if (!emu_ready) rt_line += L"模拟器运行时缺失，请点「下载所需资源」  ";
-    rt_line += img_summary.empty() ? L"尚未下载系统镜像" : gui::widen(img_summary);
+    if (!adb_ready) rt_line += L"adb 缺失，请检查 SDK 目录  ";
+    if (!core_ready) rt_line += L"MuMu 内核缺失，请先导入内核  ";
+    rt_line += L"内核目录：" + gui::widen(rt_root);
     gui_.text_clipped({ bar.left + 14, bar.top + 62, bar.right - 14, bar.top + 80 },
                       rt_line, gui_.theme.dim, gui_.font_small);
 
     int y = bar.bottom + 12;
-    int dp = emu_dl_progress_.load();
-    if (dp >= 0) {
-        RECT prog{ content.left, y, content.right, y + 32 };
-        gui_.round_rect(prog, gui_.theme.card_bg, gui_.theme.border, 4);
-        std::string stage;
-        { std::lock_guard<std::mutex> lk(msg_mtx_); stage = emu_dl_stage_; }
-        std::wstring line = L"正在处理：" + gui::widen(stage) + L"  " + std::to_wstring(dp) + L"%";
-        gui_.text(prog.left + 14, prog.top + 7, line.c_str(), gui_.theme.primary, gui_.font);
-        y = prog.bottom + 10;
-    }
 
     RECT panel{ content.left, y, content.right, content.bottom };
     gui_.panel(panel, L"📱 自托管模拟器实例");
@@ -5352,13 +5273,11 @@ void MaaHubWindow::page_emulators(RECT content) {
     int ry = list_top + 4 - (int)scroll_["emus"];
     if (emus.empty()) {
         gui_.text(panel.left + 18, ry + 10,
-                  L"尚未创建模拟器实例。请先点击「⬇ 下载所需资源」，再点击「＋ 新建实例」。",
+                  L"未发现 MuMu 内核实例。请把内核放到 emulators\\mumu-core 后点「刷新」。",
                   gui_.theme.dim, gui_.font_small);
     }
     const int list_bottom = panel.bottom - 10;   // 与 begin_scroll 的裁剪区一致
     for (const auto& em : emus) {
-        // 基底模板默认不显示：它是克隆源，不参与日常启动/绑定
-        if (em.get_bool("is_base", false) && !emu_show_base_) continue;   // 不占行高
         // 只跳过完全在上方、完全在下方才停；部分可见的卡片照常画，由裁剪区裁切。
         // 原来用「必须完整可见」做 break，滚动一格后首行顶部越界，整张列表就消失了。
         if (ry >= list_bottom) break;
@@ -5368,8 +5287,7 @@ void MaaHubWindow::page_emulators(RECT content) {
         std::string name = em.get_str("name", id);
         std::string state = em.get_str("state", "stopped");
         std::string serial = em.get_str("adb_serial", "");
-        std::string tag = em.get_str("image_tag", "google_apis");
-        int api = (int)em.get_int("api_level", 33);
+        const int emu_index = (int)em.get_int("index", 0);
         int cpu = (int)em.get_int("cpu_cores", 4);
         int ram = (int)em.get_int("ram_mb", 4096);
         int w = (int)em.get_int("width", 1280);
@@ -5991,184 +5909,6 @@ void MaaHubWindow::emu_touch_end(int x, int y) {
     }
 }
 
-void MaaHubWindow::draw_new_emu_overlay() {
-    if (!show_new_emu_) return;
-    RECT cl = logical_client_rect();
-    gui_.scrim(cl);
-
-    const int W = 410, H = 300;
-    RECT card{ (cl.right - W) / 2, (cl.bottom - H) / 2, (cl.right + W) / 2, (cl.bottom + H) / 2 };
-    gui_.round_rect(card, gui_.theme.panel, gui_.theme.border, 6);
-    gui_.text(card.left + 16, card.top + 14, L"新建自托管模拟器", gui_.theme.text, gui_.font_title);
-
-    int y = card.top + 48;
-    const int lx = card.left + 16, rx = card.left + 100, rw = card.right - 16;
-
-    gui_.text(lx, y + 4, L"实例名称", gui_.theme.dim, gui_.font_small);
-    gui_.text_input("newemu-name", { rx, y, rw, y + 24 }, new_emu_name_, L"留空自动命名");
-    y += 34;
-
-    // 有公用基底时，新实例一律继承基底（游戏/镜像都一样），不再显示这两个选择
-    const bool from_base = !hub_->emulators().default_base_id().empty();
-    // 这个模拟器服务哪个游戏：选定后自动挑推荐镜像，并把包名带到自动化连接里
-    const auto games = EmulatorManager::game_presets();
-    std::vector<std::wstring> glabels{ L"不指定（干净模拟器）" };
-    for (const auto& g : games) glabels.push_back(gui::widen(g.label));
-    if (new_emu_game_ < 0 || new_emu_game_ > (int)games.size()) new_emu_game_ = 0;
-    if (!from_base) gui_.text(lx, y + 4, L"游戏", gui_.theme.dim, gui_.font_small);
-    int gsel = from_base ? -1 : gui_.combo("newemu-game", { rx, y, rw, y + 24 }, glabels, new_emu_game_);
-    if (gsel >= 0 && gsel != new_emu_game_) {
-        new_emu_game_ = gsel;
-        if (gsel > 0) {
-            const auto& gp = games[(size_t)gsel - 1];
-            const auto ips = EmulatorManager::image_presets();
-            for (int i = 0; i < (int)ips.size(); ++i) {
-                if (ips[i].api_level == gp.rec_api && ips[i].tag == gp.rec_tag) { new_emu_preset_ = i; break; }
-            }
-            // MaaEnd 走窗口模式，选终末地就把无头默认关掉（仍可手动改回）
-            if (gp.key == "endfield") new_emu_headless_ = false;
-        }
-    }
-    if (!from_base) y += 34;
-
-    const auto presets = EmulatorManager::image_presets();
-    std::vector<std::wstring> plabels;
-    plabels.reserve(presets.size());
-    for (const auto& p : presets) {
-        const bool have = hub_->emulators().has_image(p.api_level, p.tag);
-        // 标记放在最前面：下拉收起时后面的字会被省略号截掉，放尾巴会看不见
-        plabels.push_back((have ? L"✓ " : L"✗ ") + gui::widen(p.label));
-    }
-    if (new_emu_preset_ >= (int)plabels.size()) new_emu_preset_ = 0;
-    if (!from_base) gui_.text(lx, y + 4, L"系统镜像", gui_.theme.dim, gui_.font_small);
-    int pp = from_base ? -1 : gui_.combo("newemu-preset", { rx, y, rw, y + 24 }, plabels, new_emu_preset_);
-    if (pp >= 0) new_emu_preset_ = pp;
-    if (!from_base) y += 34;
-
-    gui_.text(lx, y + 4, L"CPU 核心", gui_.theme.dim, gui_.font_small);
-    gui_.text_input("newemu-cpu", { rx, y, rx + 70, y + 24 }, new_emu_cpu_, L"4");
-    gui_.text(rx + 84, y + 4, L"内存(MB)", gui_.theme.dim, gui_.font_small);
-    gui_.text_input("newemu-ram", { rx + 148, y, rw, y + 24 }, new_emu_ram_, L"4096");
-    y += 34;
-
-    gui_.text(lx, y + 4, L"分辨率", gui_.theme.dim, gui_.font_small);
-    gui_.text_input("newemu-size", { rx, y, rw, y + 24 }, new_emu_size_, L"1280x720");
-    y += 34;
-
-    CheckState hcs = new_emu_headless_ ? CheckState::On : CheckState::Off;
-    gui_.checkbox3("newemu-headless", { rx, y, rw, y + 24 },
-                   L"无头模式（无窗口后台运行）", hcs);
-    new_emu_headless_ = (hcs == CheckState::On);
-    y += 34;
-
-    // 不再让用户选基底：新实例一律从公用基底克隆（基底在「下载所需资源」阶段构建）
-    const std::string base_id_now = hub_->emulators().default_base_id();
-    {
-        std::wstring hint = base_id_now.empty()
-            ? L"请先点上方「下载所需资源」准备游戏环境"
-            : L"新实例会带着全部已装游戏，账号需自己登录";
-        gui_.text_clipped({ lx, y, rw, y + 18 }, hint,
-                          base_id_now.empty() ? gui_.theme.err : gui_.theme.dim, gui_.font_small);
-        y += 24;
-    }
-
-    {
-        const EmulatorGamePreset* gp = new_emu_game_ > 0 ? &games[(size_t)new_emu_game_ - 1] : nullptr;
-        const auto& cur = presets[new_emu_preset_];
-        const bool have = hub_->emulators().has_image(cur.api_level, cur.tag);
-        const bool dl_busy = emu_dl_progress_.load() >= 0;
-        // 选中的镜像没下载时，直接在弹窗里下这一个（不去赌「下载所需资源」会下哪份）
-        const int text_right = have ? card.right - 16 : card.right - 122;
-        if (!from_base) {
-            gui_.text_clipped({ lx, y, text_right, y + 18 },
-                              gp ? gui::widen(gp->note)
-                                 : std::wstring(L"不指定游戏：先建一个干净模拟器，之后再说"),
-                              gui_.theme.dim, gui_.font_small);
-        }
-        if (!have) {
-            const std::wstring btn = dl_busy ? L"下载中…" : (L"下载 Android " + std::to_wstring(cur.api_level));
-            if (gui_.button("newemu-dl-image", { card.right - 116, y - 3, card.right - 16, y + 19 },
-                            btn, 0, !dl_busy)) {
-                const int api = cur.api_level;
-                const std::string tag = cur.tag;
-                post_action([this, api, tag] {
-                    {
-                        std::lock_guard<std::mutex> lk(msg_mtx_);
-                        emu_dl_stage_ = "下载 Android " + std::to_string(api) + " 系统镜像";
-                        emu_msg_ = "正在下载 Android " + std::to_string(api) + " 系统镜像 …";
-                    }
-                    emu_dl_progress_ = 0;
-                    AppSettings st = hub_->app_settings();
-                    std::string err;
-                    bool ok = hub_->emulators().install_image(api, tag, &emu_dl_progress_, &emu_dl_stage_,
-                                                              &st, &msg_mtx_, false, &err);
-                    emu_dl_progress_ = -1;
-                    {
-                        std::lock_guard<std::mutex> lk(msg_mtx_);
-                        emu_msg_ = ok ? ("Android " + std::to_string(api) + " 系统镜像已下载")
-                                      : ("下载镜像失败：" + err);
-                    }
-                    hub_->emulators().refresh_status();
-                    refresh_snapshot();
-                }, "下载系统镜像");
-            }
-        }
-    }
-
-    RECT ok_b{ card.right - 96, card.bottom - 40, card.right - 16, card.bottom - 14 };
-    RECT cancel_b{ card.right - 184, card.bottom - 40, card.right - 104, card.bottom - 14 };
-    gui_.flush_combo_popup();
-    if (gui_.button("newemu-cancel", cancel_b, L"取消", 0)) show_new_emu_ = false;
-    if (gui_.button("newemu-ok", ok_b, L"创建", 1)) {
-        const auto chosen = presets[new_emu_preset_];
-        std::string nm = new_emu_name_;
-        int cpu = atoi(new_emu_cpu_.c_str());
-        int ram = atoi(new_emu_ram_.c_str());
-        int w = 1280, h = 720;
-        size_t xp = new_emu_size_.find('x');
-        if (xp != std::string::npos) {
-            w = atoi(new_emu_size_.substr(0, xp).c_str());
-            h = atoi(new_emu_size_.substr(xp + 1).c_str());
-        }
-        bool headless = new_emu_headless_;
-        const std::string game_key = new_emu_game_ > 0 ? games[(size_t)new_emu_game_ - 1].key : std::string();
-        const std::string base_id = hub_->emulators().default_base_id();
-        show_new_emu_ = false;
-        post_action([this, nm, chosen, cpu, ram, w, h, headless, game_key, base_id] {
-            std::string clone_err;
-            EmulatorInstance inst;
-            if (!base_id.empty()) {
-                EmulatorInstance src;
-                if (hub_->emulators().get(base_id, src) &&
-                    (src.state == "running" || src.state == "starting")) {
-                    clone_err = "基础镜像「" + src.name + "」正在运行，请先停止它再克隆";
-                } else {
-                    inst = hub_->emulators().clone_from(base_id, nm, clone_err, cpu, ram, w, h,
-                                                       headless ? 1 : 0);
-                }
-            } else {
-                inst = hub_->emulators().create(
-                    nm, chosen.api_level, chosen.tag, cpu, ram, w, h, 240, headless, "auto",
-                    game_key, 65536);
-            }
-            {
-                std::lock_guard<std::mutex> lk(msg_mtx_);
-                if (inst.id.empty() && !base_id.empty()) {
-                    emu_msg_ = "创建失败：" + (clone_err.empty() ? std::string("未知原因") : clone_err);
-                } else if (inst.id.empty()) {
-                    emu_msg_ = "创建失败：可用资源不足，请先关闭其他模拟器";
-                } else if (!hub_->emulators().has_image(inst.api_level, inst.image_tag, inst.abi)) {
-                    emu_msg_ = "已创建实例 " + inst.name + " (" + inst.adb_serial() +
-                               ")，但系统镜像 " + inst.image_key() + " 未下载，启动前请先点「下载所需资源」";
-                } else {
-                    emu_msg_ = "已创建 " + inst.name;
-                }
-            }
-            refresh_snapshot();
-        }, "创建模拟器实例");
-    }
-}
-
 // ================================================================ 规划页
 void MaaHubWindow::page_planner(RECT content) {
     mj::Value snap;
@@ -6435,11 +6175,10 @@ void MaaHubWindow::debug_open_new_exec() {
     fprintf(stderr, "[render] new-exec overlay opened\n");
 }
 
-// 测试用：强制打开「新建自托管模拟器」浮层
+// 保留参数以兼容既有离屏渲染脚本：AVD 新建流程已移除，这里只切到模拟器页
 void MaaHubWindow::debug_open_new_emu() {
-    show_new_emu_ = true;
     page_ = "emulators";
-    fprintf(stderr, "[render] new-emu overlay opened\n");
+    fprintf(stderr, "[render] emulator page (AVD creation removed)\n");
 }
 
 void MaaHubWindow::merge_log_history(const mj::Value& events) {

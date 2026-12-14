@@ -148,6 +148,7 @@ public:
                                                CoreManager::default_cores_root());
         emulators_ = std::make_unique<EmulatorManager>(state_dir,
                                                        EmulatorManager::default_emulators_root());
+        emulators_->load();
         settings_ = std::make_unique<SettingsStore>(state_dir);
         load_executors();
         load_task_params();
@@ -502,8 +503,7 @@ public:
                 if (!inst.adb_online) {
                     log_emu("正在启动托管模拟器: " + inst.name + " (" + inst.adb_serial() + ")");
                     std::string err;
-                    if ((inst.state != "starting" || inst.pid == 0) &&
-                        !emulators_->start(cur.emulator_id, err)) {
+                    if (!emulators_->start(cur.emulator_id, err)) {
                         log_emu("托管模拟器启动失败: " + err);
                         return false;
                     }

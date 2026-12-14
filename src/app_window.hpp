@@ -220,7 +220,6 @@ private:
     void page_executors(RECT content);
     void page_cores(RECT content);
     void page_emulators(RECT content);
-    void draw_new_emu_overlay();
     void draw_emu_preview_overlay();
     void start_emu_preview(const std::string& id);
     void stop_emu_preview();
@@ -483,19 +482,8 @@ private:
     std::string action_now_;
     int edit_save_state_ = 0;   // 0=无 1=成功 2=失败
     std::string edit_save_err_;
-    std::string emu_dl_stage_;
-    std::atomic<int> emu_dl_progress_{ -1 };
     std::string emu_confirm_del_;
     double last_emu_refresh_ = 0.0;
-    bool show_new_emu_ = false;
-    std::string new_emu_name_;
-    int new_emu_game_ = 0;        // 0 = 不指定；1.. = EmulatorManager::game_presets()
-    bool emu_show_base_ = false;  // 是否在列表里显示基底模板（默认隐藏，模板不参与日常操作）
-    int new_emu_preset_ = 0;
-    std::string new_emu_cpu_ = "4";
-    std::string new_emu_ram_ = "4096";
-    std::string new_emu_size_ = "1280x720";
-    bool new_emu_headless_ = false;
 
     // 模拟器画面预览：关闭只收起预览，模拟器继续在后台运行
     std::string emu_preview_id_;
