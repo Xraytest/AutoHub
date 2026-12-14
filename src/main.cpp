@@ -219,7 +219,7 @@ static std::string cli_read_blob(const std::string& s) {
 static int run_cli(const std::vector<std::string>& args, const mj::Value& config) {
     std::string cmd = args.empty() ? "" : args[0];
     if (cmd.empty() || cmd == "help" || cmd == "--help" || cmd == "-h") {
-        printf("usage: MaaHub --cli ping|devices|tasks|import|sched-list|sched-tasks|sched-run|sched-tick|serve|connect|run|seq|stop|events|get-connect|set-connect|override|accounts|add-account|use-account|link|core-check|core-update|emulators|mumu\n");
+        printf("usage: MaaHub --cli ping|devices|tasks|import|sched-list|sched-tasks|sched-eval|sched-run|sched-tick|serve|connect|run|seq|stop|events|get-connect|set-connect|override|accounts|add-account|use-account|link|core-check|core-update|emulators|mumu\n");
         // help 显式请求返回 0；空命令保持 rc=2 兼容旧脚本
         return cmd.empty() ? 2 : 0;
     }
@@ -619,11 +619,24 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
 
     // 调度命令（放在公共 id 解析之前——不针对单个执行器）
     if (cmd == "sched-list") {
-        mj::Value snap = hub.schedules_snapshot();
+        mj::Value snap = hub.schedules_display_snapshot();
         auto* entries = snap.find("entries");
         if (!entries || !entries->is_array()) { printf("schedules=0\n"); return 0; }
         printf("schedules=%zu\n", entries->items().size());
         for (auto& e : entries->items()) {
+            if (e.get_bool("smart_agent", false)) {
+                double na = 0;
+                if (auto* p = e.find("smart_next_at"); p && p->is_number()) na = p->as_double(0);
+                printf("%s\t%s\t%s\tenabled=%s\tsmart_agent\tdue=%d\treason=%s\tnext_at=%.0f\tnext_reason=%s\tlast=%s\n",
+                       e.get_str("exec_id", "?").c_str(), e.get_str("kind", "?").c_str(),
+                       e.get_str("label", "").c_str(),
+                       e.get_bool("enabled", false) ? "1" : "0",
+                       e.get_bool("smart_due", false) ? 1 : 0,
+                       e.get_str("smart_reason", "").c_str(), na,
+                       e.get_str("smart_next_reason", "").c_str(),
+                       e.get_str("last_run_date", "").c_str());
+                continue;
+            }
             // 统一模型：两种 kind 都有 weekdays + times（normalize 保证）
             std::string days;
             if (auto* w = e.find("weekdays"); w && w->is_array())
@@ -661,6 +674,28 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
         auto tasks = hub.schedule_tasks_for(resolved);
         printf("exec=%s tasks=%zu\n", resolved.c_str(), tasks.size());
         for (const auto& t : tasks) printf("  %s\n", t.c_str());
+        return 0;
+    }
+    if (cmd == "sched-eval") {
+        // 只读评估智能代理条目（隔离测试/排障用；不触发执行）
+        mj::Value snap = hub.schedules_display_snapshot();
+        auto* entries = snap.find("entries");
+        if (!entries || !entries->is_array()) { printf("smart_entries=0\n"); return 0; }
+        int n = 0;
+        for (auto& e : entries->items()) {
+            if (!e.get_bool("smart_agent", false)) continue;
+            mj::Value out = mj::Value::object();
+            for (auto* k : { "id", "exec_id", "kind", "label", "enabled",
+                             "smart_due", "smart_reason", "smart_trigger",
+                             "smart_next_at", "smart_next_reason", "smart_summary",
+                             "smart_sanity_current", "smart_sanity_projected",
+                             "smart_sanity_max", "smart_full_at", "smart_tasks_empty" }) {
+                if (auto* p = e.find(k)) out.set(k, *p);
+            }
+            printf("%s\n", mj::Value::dump(out).c_str());
+            ++n;
+        }
+        printf("smart_entries=%d\n", n);
         return 0;
     }
     if (cmd == "sched-run") {
@@ -938,6 +973,8 @@ int main() {
     bool show_ctx_menu = false;
     bool show_new_exec = false;
 bool show_new_emu = false;   // --show-new-emu：离屏渲染「新建自托管模拟器」浮层
+bool show_edit_sched = false; // --show-edit-sched：离屏渲染定时编辑浮层
+bool edit_sched_smart = false; // --smart-sched：配合 --show-edit-sched 选中智能代理
 std::string open_preview_id; // --emu-preview <id>：启动后直接打开该实例的画面预览（联调 scrcpy 用）
     std::string ctx_menu_task;
     bool dump_render = false;
@@ -960,6 +997,8 @@ std::string open_preview_id; // --emu-preview <id>：启动后直接打开该实
         else if (a == "--advanced") show_advanced = true;
         else if (a == "--show-new-exec") show_new_exec = true;
         else if (a == "--show-new-emu") show_new_emu = true;
+        else if (a == "--show-edit-sched") show_edit_sched = true;
+        else if (a == "--smart-sched") edit_sched_smart = true;
                         else if (a == "--emu-preview" && i + 1 < argc) open_preview_id = argv[++i];
         else if (a == "--show-ctx-menu" && i + 1 < argc) {
             show_ctx_menu = true;
@@ -1119,6 +1158,7 @@ std::string open_preview_id; // --emu-preview <id>：启动后直接打开该实
         if (show_ctx_menu) win.debug_open_ctx_menu(ctx_menu_task);
         if (show_new_exec) win.debug_open_new_exec();
         if (show_new_emu) win.debug_open_new_emu();
+        if (show_edit_sched) win.debug_open_edit_schedule(edit_sched_smart);
         if (!open_preview_id.empty()) win.debug_open_emu_preview(open_preview_id);
         Sleep(200);   // 等面板切换过渡（PANEL_ANIM_MS=140）落定，否则截到滑入中途
         win.render_to_file(page, dump_render_path);

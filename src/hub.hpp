@@ -25,6 +25,7 @@
 #include "json.hpp"
 #include "planner.hpp"
 #include "settings.hpp"
+#include "smart_agent.hpp"
 #include "util.hpp"
 #include "worker_client.hpp"
 
@@ -157,6 +158,7 @@ public:
         load_executors();
         load_task_params();
         load_schedules();
+        load_smart_state();
         load_llm_config();
         sched_thread_ = std::thread([this] { scheduler_loop(); });
     }
@@ -1061,7 +1063,8 @@ public:
         v.set("plans", mj::Value::array());
         v.set("events", mj::Value::array());
         v.set("data", mj::Value::object());
-        v.set("schedules", schedules_snapshot());
+        v.set("schedules", schedules_display_snapshot());
+        v.set("smart_agent", smart_state_snapshot());
         v.set("settings", settings_->get().to_json());
         return v;
     }
@@ -1135,7 +1138,8 @@ public:
             for (auto& kv : data_) data.set(kv.first, kv.second);
         }
         v.set("data", std::move(data));
-        v.set("schedules", schedules_snapshot());
+        v.set("schedules", schedules_display_snapshot());
+        v.set("smart_agent", smart_state_snapshot());
         v.set("settings", settings_->get().to_json());
         return v;
     }
@@ -1170,6 +1174,7 @@ public:
             }
             schedule_save();
         }
+        if (!e.id.empty()) update_smart_from_event(exec_id, e.kind, ev.what, ev.details);
     }
 
     std::vector<std::shared_ptr<HubEvent>> recent_events(int limit = 100,
@@ -1517,27 +1522,49 @@ public:
         auto exec_list = executors();
         normalize_schedule_entry(entry_in, exec_list);
         std::string id = entry_in.get_str("id", "");
-        std::lock_guard<std::mutex> lk(sched_mtx_);
-        if (!schedules_.has("entries") || !schedules_["entries"].is_array())
-            schedules_.set("entries", mj::Value::array());
-        auto& arr = schedules_["entries"].items();
-        bool updated = false;
-        for (auto& ex : arr) {
-            if (ex.get_str("id", "") == id) {
-                std::string lrd = ex.get_str("last_run_date", "");
-                std::string lrt = ex.get_str("last_run_time", "");
-                mj::Value lrs = ex.find("last_run_slots") ? *ex.find("last_run_slots") : mj::Value();
-                ex = entry_in;
-                if (!lrd.empty() && ex.get_str("last_run_date", "").empty()) ex.set("last_run_date", lrd);
-                if (!lrt.empty() && ex.get_str("last_run_time", "").empty()) ex.set("last_run_time", lrt);
-                if (lrs.is_array() && !ex.has("last_run_slots")) ex.set("last_run_slots", lrs);
-                updated = true;
-                break;
+        std::string kind = entry_in.get_str("kind", "");
+        bool need_smart_baseline = false;
+        {
+            std::lock_guard<std::mutex> lk(sched_mtx_);
+            if (!schedules_.has("entries") || !schedules_["entries"].is_array())
+                schedules_.set("entries", mj::Value::array());
+            auto& arr = schedules_["entries"].items();
+            bool updated = false;
+            for (auto& ex : arr) {
+                if (ex.get_str("id", "") == id) {
+                    const bool was_active_smart = ex.get_bool("smart_agent", false)
+                                               && ex.get_bool("enabled", true);
+                    const bool now_active_smart = entry_in.get_bool("smart_agent", false)
+                                               && entry_in.get_bool("enabled", true);
+                    const std::string prior_exec = ex.get_str("exec_id", "");
+                    need_smart_baseline = now_active_smart
+                        && (!was_active_smart || prior_exec != exec_id);
+                    std::string lrd = ex.get_str("last_run_date", "");
+                    std::string lrt = ex.get_str("last_run_time", "");
+                    mj::Value lrs = ex.find("last_run_slots") ? *ex.find("last_run_slots") : mj::Value();
+                    std::string lsr = ex.get_str("last_smart_reason", "");
+                    double lsa = 0;
+                    if (auto* p = ex.find("last_smart_at"); p && p->is_number()) lsa = p->as_double(0);
+                    ex = entry_in;
+                    if (!lrd.empty() && ex.get_str("last_run_date", "").empty()) ex.set("last_run_date", lrd);
+                    if (!lrt.empty() && ex.get_str("last_run_time", "").empty()) ex.set("last_run_time", lrt);
+                    if (lrs.is_array() && !ex.has("last_run_slots")) ex.set("last_run_slots", lrs);
+                    if (!lsr.empty() && !ex.has("last_smart_reason")) ex.set("last_smart_reason", lsr);
+                    if (lsa > 0 && !ex.has("last_smart_at")) ex.set("last_smart_at", lsa);
+                    if (kind.empty()) kind = ex.get_str("kind", "");
+                    updated = true;
+                    break;
+                }
             }
+            if (!updated) {
+                need_smart_baseline = entry_in.get_bool("smart_agent", false)
+                                   && entry_in.get_bool("enabled", true);
+                arr.push_back(std::move(entry_in));
+            }
+            schedules_.set("version", 1);
+            save_schedules_locked();
         }
-        if (!updated) arr.push_back(std::move(entry_in));
-        schedules_.set("version", 1);
-        save_schedules_locked();
+        if (need_smart_baseline) initialize_smart_baseline(exec_id, kind);
         return true;
     }
 
@@ -1557,16 +1584,28 @@ public:
 
     bool toggle_schedule(const std::string& id, bool enabled) {
         if (id.empty()) return false;
-        std::lock_guard<std::mutex> lk(sched_mtx_);
-        if (!schedules_.has("entries") || !schedules_["entries"].is_array()) return false;
-        for (auto& e : schedules_["entries"].items()) {
-            if (e.get_str("id", "") == id) {
+        bool found = false;
+        bool init_baseline = false;
+        std::string init_exec, init_kind;
+        {
+            std::lock_guard<std::mutex> lk(sched_mtx_);
+            if (!schedules_.has("entries") || !schedules_["entries"].is_array()) return false;
+            for (auto& e : schedules_["entries"].items()) {
+                if (e.get_str("id", "") != id) continue;
+                const bool was = e.get_bool("enabled", false);
                 e.set("enabled", enabled);
+                if (enabled && !was && e.get_bool("smart_agent", false)) {
+                    init_baseline = true;
+                    init_exec = e.get_str("exec_id", "");
+                    init_kind = e.get_str("kind", "");
+                }
                 save_schedules_locked();
-                return true;
+                found = true;
+                break;
             }
         }
-        return false;
+        if (init_baseline) initialize_smart_baseline(init_exec, init_kind);
+        return found;
     }
 
     bool run_schedule_now(const std::string& id) {
@@ -1616,12 +1655,168 @@ public:
         return schedules_;
     }
 
+    // ---------------------------------------------------------------- 智能代理
+    // 每执行器的关注数值（理智/调度券等）与触发基线，持久化 state\smart-agent.json
+    mj::Value smart_state_snapshot() const {
+        std::lock_guard<std::mutex> lk(smart_mtx_);
+        return smart_;
+    }
+
+    void load_smart_state() {
+        std::string content;
+        mj::Value v = mj::Value::object();
+        if (util::read_file(util::data_sub("state") + "\\smart-agent.json", content)) {
+            mj::Value parsed;
+            if (mj::try_parse(content, parsed) && parsed.is_object()) v = std::move(parsed);
+        }
+        if (!v.has("executors") || !v["executors"].is_object())
+            v.set("executors", mj::Value::object());
+        v.set("version", (int64_t)1);
+        std::lock_guard<std::mutex> lk(smart_mtx_);
+        smart_ = std::move(v);
+    }
+
+    static mj::Value read_task_lists_cache() {
+        mj::Value lists = mj::Value::object();
+        std::string content;
+        if (util::read_file(util::data_sub("state") + "\\task-lists.json", content)
+            && mj::try_parse(content, lists) && !lists.is_object()) {
+            lists = mj::Value::object();
+        }
+        return lists;
+    }
+
+    mj::Value smart_eval_fields(const mj::Value& entry, const mj::Value& lists,
+                                const mj::Value& smart_root, const SYSTEMTIME& now,
+                                double now_ts) const {
+        const std::string exec_id = entry.get_str("exec_id", "");
+        std::string kind = entry.get_str("kind", "");
+        if (kind.empty()) {
+            ExecutorEntry ex;
+            if (get_executor(exec_id, ex)) kind = ex.kind;
+        }
+        std::vector<std::string> tasks = schedule_task_list_for(exec_id, &lists);
+        mj::Value empty_state = mj::Value::object();
+        const mj::Value* st = &empty_state;
+        if (auto* exs = smart_root.find("executors"); exs && exs->is_object()) {
+            if (auto* p = exs->find(exec_id); p && p->is_object()) st = p;
+        }
+        smart::Decision d = smart::evaluate(kind, tasks, *st, now, now_ts);
+        mj::Value v = mj::Value::object();
+        v.set("kind", kind);
+        v.set("smart_due", d.due);
+        v.set("smart_reason", d.reason);
+        v.set("smart_trigger", d.trigger);
+        v.set("smart_next_at", d.next_at);
+        v.set("smart_next_reason", d.next_reason);
+        v.set("smart_summary", d.summary);
+        v.set("smart_sanity_current", (int64_t)d.sanity_current);
+        v.set("smart_sanity_projected", (int64_t)d.sanity_projected);
+        v.set("smart_sanity_max", (int64_t)d.sanity_max);
+        v.set("smart_full_at", d.sanity_full_at);
+        v.set("smart_tasks_empty", tasks.empty());
+        return v;
+    }
+
+    // GUI 快照：为智能代理条目附上当前评估（不打乱/不落盘原条目）
+    mj::Value schedules_display_snapshot(const SYSTEMTIME* now_override = nullptr) const {
+        mj::Value sched;
+        {
+            std::lock_guard<std::mutex> lk(sched_mtx_);
+            sched = schedules_;
+        }
+        if (!sched.has("entries") || !sched["entries"].is_array()) return sched;
+        bool any_smart = false;
+        for (auto& e : sched["entries"].items()) {
+            if (e.get_bool("smart_agent", false)) { any_smart = true; break; }
+        }
+        if (!any_smart) return sched;
+
+        SYSTEMTIME now;
+        if (now_override) now = *now_override;
+        else GetLocalTime(&now);
+        double now_ts = util::now_sec();
+        if (now_override) {
+            double e = 0;
+            if (smart::local_to_epoch(now, e)) now_ts = e;
+        }
+        mj::Value lists = read_task_lists_cache();
+        mj::Value smart_root = smart_state_snapshot();
+        for (auto& e : sched["entries"].items()) {
+            if (!e.get_bool("smart_agent", false)) continue;
+            mj::Value fields = smart_eval_fields(e, lists, smart_root, now, now_ts);
+            for (const auto& kv : fields.members()) e.set(kv.first, kv.second);
+        }
+        return sched;
+    }
+
+    // 单个计划条目的智能评估（CLI sched-eval / 测试用）
+    mj::Value evaluate_smart_entry(const mj::Value& entry, const SYSTEMTIME* now_override = nullptr) const {
+        SYSTEMTIME now;
+        if (now_override) now = *now_override;
+        else GetLocalTime(&now);
+        double now_ts = util::now_sec();
+        if (now_override) {
+            double e = 0;
+            if (smart::local_to_epoch(now, e)) now_ts = e;
+        }
+        mj::Value lists = read_task_lists_cache();
+        mj::Value smart_root = smart_state_snapshot();
+        mj::Value out = smart_eval_fields(entry, lists, smart_root, now, now_ts);
+        out.set("id", entry.get_str("id", ""));
+        out.set("exec_id", entry.get_str("exec_id", ""));
+        out.set("label", entry.get_str("label", ""));
+        return out;
+    }
+
+    void update_smart_from_event(const std::string& exec_id, const std::string& kind,
+                                 const std::string& what, const mj::Value& details) {
+        if (exec_id.empty() || (kind != "maa" && kind != "maaend")) return;
+        std::lock_guard<std::mutex> lk(smart_mtx_);
+        auto& st = smart_exec_locked(exec_id, kind);
+        if (smart::apply_event(st, kind, what, details, util::now_sec())) save_smart_locked();
+    }
+
+    // 新启用智能代理：从当前时刻起算基线，等下一次重置/数值条件
+    void initialize_smart_baseline(const std::string& exec_id, const std::string& kind) {
+        if (exec_id.empty()) return;
+        SYSTEMTIME now;
+        GetLocalTime(&now);
+        double now_ts = util::now_sec();
+        std::lock_guard<std::mutex> lk(smart_mtx_);
+        auto& st = smart_exec_locked(exec_id, kind);
+        smart::initialize_baseline(st, kind, now, now_ts);
+        save_smart_locked();
+    }
+
+    mj::Value& smart_exec_locked(const std::string& exec_id, const std::string& kind) {
+        if (!smart_.is_object()) smart_ = mj::Value::object();
+        if (!smart_.has("executors") || !smart_["executors"].is_object())
+            smart_.set("executors", mj::Value::object());
+        mj::Value& ex = smart_["executors"];
+        if (!ex.has(exec_id) || !ex[exec_id].is_object())
+            ex.set(exec_id, mj::Value::object());
+        mj::Value& st = ex[exec_id];
+        if (!st.has("kind") || !st["kind"].is_string()) {
+            if (!kind.empty()) st.set("kind", kind);
+        }
+        return st;
+    }
+
+    void save_smart_locked() {
+        if (!smart_.is_object()) smart_ = mj::Value::object();
+        smart_.set("version", (int64_t)1);
+        util::write_file(util::data_sub("state") + "\\smart-agent.json",
+                         mj::Value::dump_pretty(smart_));
+    }
+
     // 到点判定（纯函数，测试直测）：
     // 精确分钟匹配（Core: currentTime == startTime）+ 当日/时段去重 + 星期过滤。
     // 返回命中的时段字符串（"HH:MM"），未命中返回空。
     static std::string schedule_due_slot(const mj::Value& entry, const SYSTEMTIME& st,
                                          const std::string& today) {
         if (!entry.get_bool("enabled", false)) return "";
+        if (entry.get_bool("smart_agent", false)) return "";   // 智能代理不走手动时刻
         const int cur_m = (int)st.wHour * 60 + (int)st.wMinute;
         auto match_slot = [&](int h, int m, std::string& slot_out) -> bool {
             if (h < 0 || h > 23 || m < 0 || m > 59) return false;
@@ -1699,6 +1894,12 @@ public:
         SYSTEMTIME st;
         if (now) st = *now; else GetLocalTime(&st);
         std::string today = util::today_str();
+        double now_ts = util::now_sec();
+        if (now) {
+            double e = 0;
+            if (smart::local_to_epoch(st, e)) now_ts = e;
+        }
+        mj::Value smart_root = smart_state_snapshot();
 
         // 任务序列：GUI 一键长草选择是唯一权威（state\task-lists.json）
         mj::Value lists = mj::Value::object();
@@ -1710,8 +1911,11 @@ public:
             }
         }
 
-        struct Fire { std::string exec_id; std::vector<std::string> tasks; bool force_stop = false; };
-        struct Due { size_t idx; std::string id; std::string key; std::string slot; bool skipped = false; };
+        struct Fire { std::string exec_id; std::vector<std::string> tasks; bool force_stop = false;
+                      bool is_smart = false; std::string smart_trigger; std::string smart_reason;
+                      std::string smart_kind; };
+        struct Due { size_t idx; std::string id; std::string key; std::string slot; bool skipped = false;
+                     bool is_smart = false; std::string smart_reason; };
         std::vector<Fire> fires;
         std::vector<Due> due;
         std::set<std::string> queued_execs;
@@ -1722,6 +1926,45 @@ public:
             if (!entry.get_bool("enabled", false)) continue;
             const std::string exec_id = entry.get_str("exec_id", "");
             if (exec_id.empty()) continue;
+
+            // 智能代理：按游戏关注数值/周期决定，忽略手动时刻、星期与强制触发
+            if (entry.get_bool("smart_agent", false)) {
+                ExecutorEntry se;
+                if (!get_executor(exec_id, se) || !se.enabled) continue;
+                std::string skind = entry.get_str("kind", "");
+                if (skind.empty()) skind = se.kind;
+                std::vector<std::string> stasks = schedule_task_list_for(exec_id, &lists);
+                if (stasks.empty()) continue;
+                mj::Value empty_state = mj::Value::object();
+                const mj::Value* sst = &empty_state;
+                if (auto* sex = smart_root.find("executors"); sex && sex->is_object()) {
+                    if (auto* p = sex->find(exec_id); p && p->is_object()) sst = p;
+                }
+                smart::Decision sd = smart::evaluate(skind, stasks, *sst, st, now_ts);
+                if (!sd.due) continue;
+                // 智能代理不强制打断，忙时等下一次 tick 重试
+                bool sbusy = !running_task_of(exec_id).empty() || is_seq_running(exec_id);
+                if (sbusy) continue;
+                if (entry.get_bool("close_game_after", false)) {
+                    std::string close_t = (se.kind == "maa") ? "CloseDown" : "CloseGamePC";
+                    if (std::none_of(stasks.begin(), stasks.end(), [&](const std::string& t) {
+                            return task_base_name(t) == close_t;
+                        })) stasks.push_back(close_t);
+                }
+                if (!queued_execs.insert(exec_id).second) continue;
+                if (stopping_) return 0;
+                if (!worker_of(exec_id)) spawn_worker(exec_id);
+                char sbuf[8];
+                snprintf(sbuf, sizeof(sbuf), "%02d:%02d", (int)st.wHour, (int)st.wMinute);
+                util::trace("[sched] smart " + exec_id + " trigger=" + sd.trigger
+                            + " reason=" + sd.reason);
+                due.push_back({ i, entry.get_str("id", ""),
+                                exec_id + "\x1f" + entry.get_str("source", ""),
+                                sbuf, false, true, sd.reason });
+                fires.push_back({ exec_id, std::move(stasks), false, true,
+                                  sd.trigger, sd.reason, skind });
+                continue;
+            }
 
             // 到点判定（纯函数 schedule_due_slot：精确分钟 + 去重 + 星期）
             std::string matched_slot = schedule_due_slot(entry, st, today);
@@ -1773,6 +2016,23 @@ public:
         }
         if (fires.empty() || stopping_) return 0;
 
+        // 智能代理：派发前先消费触发条件（每日/冷却/理智基准），防止长任务期间重复入队
+        {
+            std::lock_guard<std::mutex> lk(smart_mtx_);
+            bool dirty = false;
+            for (auto& f : fires) {
+                if (!f.is_smart) continue;
+                auto& sst = smart_exec_locked(f.exec_id, f.smart_kind);
+                smart::Decision d;
+                d.due = true;
+                d.trigger = f.smart_trigger;
+                d.reason = f.smart_reason;
+                smart::apply_dispatch(sst, f.smart_kind, f.tasks, d, st, now_ts);
+                dirty = true;
+            }
+            if (dirty) save_smart_locked();
+        }
+
         // 先标记当日+时段已触发再 fire：长任务期间 10 秒 tick 不会重复入队
         {
             std::lock_guard<std::mutex> lk(sched_mtx_);
@@ -1784,26 +2044,36 @@ public:
                     mj::Value& e2 = arr[d.idx];
                     bool match = (!d.id.empty() && e2.get_str("id", "") == d.id)
                               || (e2.get_str("exec_id", "") + "\x1f" + e2.get_str("source", "") == d.key);
-                    if (match) {
-                        e2.set("last_run_date", today);
+                    if (!match) continue;
+                    if (d.is_smart) {
+                        char sdate[16];
+                        snprintf(sdate, sizeof(sdate), "%04d-%02d-%02d",
+                                 (int)st.wYear, (int)st.wMonth, (int)st.wDay);
+                        e2.set("last_run_date", std::string(sdate));
                         e2.set("last_run_time", d.slot);
-                        // 只保留今天的 slot 记录（每天重置，天然有界）
-                        mj::Value keep = mj::Value::array();
-                        if (auto* old = e2.find("last_run_slots"); old && old->is_array()) {
-                            for (auto& s : old->items()) {
-                                const std::string& sv = s.as_string();
-                                if (sv.rfind(today + "@", 0) == 0) keep.push(s);
-                            }
-                        }
-                        std::string sk = today + "@" + d.slot;
-                        if (std::none_of(keep.items().begin(), keep.items().end(),
-                                         [&](const mj::Value& v) { return v.as_string() == sk; })) {
-                            keep.push(mj::Value(sk));
-                        }
-                        e2.set("last_run_slots", std::move(keep));
-                        // skipped_busy：到点但忙（非强制）被作废；fired：已派发
-                        e2.set("last_run_status", d.skipped ? "skipped_busy" : "fired");
+                        e2.set("last_run_status", "smart_fired");
+                        e2.set("last_smart_reason", d.smart_reason);
+                        e2.set("last_smart_at", now_ts);
+                        continue;
                     }
+                    e2.set("last_run_date", today);
+                    e2.set("last_run_time", d.slot);
+                    // 只保留今天的 slot 记录（每天重置，天然有界）
+                    mj::Value keep = mj::Value::array();
+                    if (auto* old = e2.find("last_run_slots"); old && old->is_array()) {
+                        for (auto& s : old->items()) {
+                            const std::string& sv = s.as_string();
+                            if (sv.rfind(today + "@", 0) == 0) keep.push(s);
+                        }
+                    }
+                    std::string sk = today + "@" + d.slot;
+                    if (std::none_of(keep.items().begin(), keep.items().end(),
+                                     [&](const mj::Value& v) { return v.as_string() == sk; })) {
+                        keep.push(mj::Value(sk));
+                    }
+                    e2.set("last_run_slots", std::move(keep));
+                    // skipped_busy：到点但忙（非强制）被作废；fired：已派发
+                    e2.set("last_run_status", d.skipped ? "skipped_busy" : "fired");
                 }
             }
         }
@@ -1833,6 +2103,8 @@ public:
             if (async_exec) {
                 if (dispatch_sequence(f.exec_id, std::move(f.tasks))) ++fired;
             } else {
+                if (f.is_smart) util::trace("[sched] smart dispatch " + f.exec_id
+                                            + " trigger=" + f.smart_trigger + " reason=" + f.smart_reason);
                 std::string status = run_task_sequence(f.exec_id, f.tasks);
                 util::trace("[sched] " + f.exec_id + " -> " + status);
                 ++fired;
@@ -2309,6 +2581,33 @@ private:
             if (is_exec_stopped(s.exec_id)) status = "stopped";
         }
         update_plan_status(plan.id, status, fail_reason);
+        // 智能代理：一条任务序列结束后的关注数值/基线收尾（手动/自动都计入）
+        {
+            std::map<std::string, std::vector<std::string>> all_tasks, ok_tasks;
+            for (auto& s : plan.steps) all_tasks[s.exec_id].push_back(s.task);
+            for (auto& kv : all_tasks) {
+                for (auto& t : kv.second) {
+                    if (last_task_result(kv.first, t) == "ok") ok_tasks[kv.first].push_back(t);
+                }
+            }
+            std::map<std::string, std::string> kinds;
+            for (auto& kv : all_tasks) {
+                ExecutorEntry e;
+                if (get_executor(kv.first, e)) kinds[kv.first] = e.kind;
+            }
+            SYSTEMTIME now;
+            GetLocalTime(&now);
+            double now_ts = util::now_sec();
+            std::lock_guard<std::mutex> lk(smart_mtx_);
+            bool dirty = false;
+            for (auto& kv : kinds) {
+                auto& st = smart_exec_locked(kv.first, kv.second);
+                smart::note_sequence_finished(st, kv.second, all_tasks[kv.first],
+                                              ok_tasks[kv.first], status, now, now_ts);
+                dirty = true;
+            }
+            if (dirty) save_smart_locked();
+        }
         // run_on_executor 正常完成后不清 running_task_（只清 call 失败路径）。
         // 这里按 steps 涉及的执行器统一收尾，调度器 tick 才能靠 running_task_of
         // 判断"忙"，否则上一串跑完后 executor 会被永久视作忙。
@@ -2434,7 +2733,7 @@ private:
     }
 
     // ================================================================ 调度
-    // 统一 MaaHub 调度模型：{id,exec_id,kind,label,enabled,weekdays,times,hour,min,
+    // 统一 MaaHub 调度模型：{id,exec_id,kind,label,enabled,smart_agent,weekdays,times,hour,min,
     //                        force_start,close_game_after,config,source,last_run_date,last_run_time,last_run_slots}
     static bool normalize_schedule_entry(mj::Value& e, const std::vector<ExecutorEntry>& execs) {
         if (!e.is_object()) return false;
@@ -2493,6 +2792,15 @@ private:
         }
         if (!e.has("force_start")) { e.set("force_start", false); changed = true; }
         if (!e.has("close_game_after")) { e.set("close_game_after", false); changed = true; }
+        if (!e.has("smart_agent") || !e["smart_agent"].is_bool()) {
+            e.set("smart_agent", e.get_bool("smart_agent", false));
+            changed = true;
+        }
+        // 智能代理禁用手动强制触发
+        if (e.get_bool("smart_agent", false) && e.get_bool("force_start", false)) {
+            e.set("force_start", false);
+            changed = true;
+        }
         return changed;
     }
 
@@ -2989,6 +3297,8 @@ private:
     std::atomic<bool> sched_done_{ false };
     mj::Value schedules_ = mj::Value::object();   // schedules.json 镜像
     mutable std::mutex sched_mtx_;
+    mj::Value smart_ = mj::Value::object();       // smart-agent.json 镜像（关注数值/触发基线）
+    mutable std::mutex smart_mtx_;
 
     mutable std::mutex dev_mtx_map_lk_;
     std::map<std::string, std::shared_ptr<std::mutex>> dev_mtx_map_;

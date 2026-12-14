@@ -347,6 +347,227 @@ int main() {
         }
     }
 
+    // 10b. 智能代理：两款游戏的关注数值与自动触发规则
+    {
+        using namespace hub::smart;
+        auto sys = [](int y, int mo, int d, int h, int mi, int s = 0) {
+            SYSTEMTIME st = {};
+            st.wYear = (WORD)y; st.wMonth = (WORD)mo; st.wDay = (WORD)d;
+            st.wHour = (WORD)h; st.wMinute = (WORD)mi; st.wSecond = (WORD)s;
+            return st;
+        };
+        assert(game_day_key(sys(2026, 12, 15, 3, 59), 4) == "2026-12-14");
+        assert(game_day_key(sys(2026, 12, 15, 4, 0), 4) == "2026-12-15");
+        assert(game_day_key(sys(2026, 1, 1, 3, 0), 4) == "2025-12-31");
+        SYSTEMTIME t0 = sys(2026, 12, 15, 4, 0, 0);
+        double e0 = 0;
+        assert(local_to_epoch(t0, e0));
+        SYSTEMTIME tn = sys(2026, 12, 15, 4, 10, 0);
+        double en = 0;
+        assert(local_to_epoch(tn, en));
+        assert(en - e0 == 600.0);
+        // 恰好 04:00:00 时，下一次重置应是次日 04:00
+        assert(next_reset_epoch(t0, 4) > e0);
+        assert(next_reset_epoch(t0, 4) - e0 == 86400.0);
+        SYSTEMTIME t_before = sys(2026, 12, 15, 3, 59, 59);
+        double e_before = 0;
+        assert(local_to_epoch(t_before, e_before));
+        assert(next_reset_epoch(t_before, 4) - e_before == 1.0);
+
+        std::vector<std::string> maa_tasks = { "StartUp", "Fight", "Recruit", "Infrast", "Mall", "Award" };
+        mj::Value st = mj::Value::object();
+        st.set("last_daily_game_day", std::string("2026-12-14"));
+        st.set("last_run_at", en);
+        st.set("last_attempt_at", 0.0);
+        Decision d = evaluate("maa", maa_tasks, st, tn, en);
+        assert(d.due && d.trigger == "daily");
+        // 04:10 派发后：最早的下一次注意是当日 12:10 的基建/公募巡检
+        assert(d.next_reason == "基建/公募巡检");
+        apply_dispatch(st, "maa", maa_tasks, d, tn, en);
+        assert(st.get_str("last_daily_game_day", "") == "2026-12-15");
+        assert(st.get_int("sanity_current", -1) == 0);
+        assert(st.get_int("sanity_max", -1) == 210);
+        Decision d2 = evaluate("maa", maa_tasks, st, sys(2026, 12, 15, 4, 20, 0), en + 600);
+        assert(!d2.due);
+
+        // 理智：209/210 观测后 5 分钟未满、6 分钟回满触发
+        mj::Value s2 = mj::Value::object();
+        s2.set("last_daily_game_day", std::string("2026-12-15"));
+        s2.set("last_run_at", en);
+        s2.set("sanity_current", (int64_t)209);
+        s2.set("sanity_max", (int64_t)210);
+        SYSTEMTIME ts10 = sys(2026, 12, 15, 10, 0, 0);
+        double e10 = 0;
+        assert(local_to_epoch(ts10, e10));
+        s2.set("sanity_ts", e10);
+        SYSTEMTIME tf1 = sys(2026, 12, 15, 10, 5, 0);
+        double ef1 = 0;
+        assert(local_to_epoch(tf1, ef1));
+        Decision d3 = evaluate("maa", maa_tasks, s2, tf1, ef1);
+        assert(!d3.due);
+        assert(d3.sanity_projected == 209);
+        SYSTEMTIME tf2 = sys(2026, 12, 15, 10, 6, 0);
+        double ef2 = 0;
+        assert(local_to_epoch(tf2, ef2));
+        Decision d4 = evaluate("maa", maa_tasks, s2, tf2, ef2);
+        assert(d4.due && d4.trigger == "sanity");
+        std::vector<std::string> no_fight = { "StartUp", "Mall", "Award" };
+        Decision d5 = evaluate("maa", no_fight, s2, tf2, ef2);
+        assert(!(d5.due && d5.trigger == "sanity"));
+
+        // MAA 周期巡检：基建/公募 8 小时
+        mj::Value s3 = mj::Value::object();
+        s3.set("last_daily_game_day", std::string("2026-12-15"));
+        s3.set("last_run_at", en);   // 04:10
+        SYSTEMTIME t12 = sys(2026, 12, 15, 12, 15, 0);
+        double e12 = 0;
+        assert(local_to_epoch(t12, e12));
+        Decision d6 = evaluate("maa", maa_tasks, s3, sys(2026, 12, 15, 12, 0, 0), e12 - 900);
+        assert(!d6.due);
+        Decision d7 = evaluate("maa", maa_tasks, s3, t12, e12);
+        assert(d7.due && d7.trigger == "periodic" && d7.reason == "基建/公募巡检");
+
+        // MaaEnd：每日、12 小时采集/生产巡检、调度券溢出
+        std::vector<std::string> end_tasks = { "DailyRewards", "CreditShoppingN2", "ProtocolSpace",
+                                               "AutoSell", "AutoEcoFarm" };
+        mj::Value es = mj::Value::object();
+        es.set("last_daily_game_day", std::string("2026-12-15"));
+        es.set("last_run_at", en);   // 04:10
+        SYSTEMTIME te16b = sys(2026, 12, 15, 16, 5, 0);
+        double e16b = 0;
+        assert(local_to_epoch(te16b, e16b));
+        SYSTEMTIME te16 = sys(2026, 12, 15, 16, 20, 0);
+        double e16 = 0;
+        assert(local_to_epoch(te16, e16));
+        Decision de1 = evaluate("maaend", end_tasks, es, te16b, e16b);
+        assert(!de1.due);
+        Decision de2 = evaluate("maaend", end_tasks, es, te16, e16);
+        assert(de2.due && de2.trigger == "periodic");
+        mj::Value es2 = es;
+        mj::Value extra = mj::Value::object();
+        extra.set("tickets", (int64_t)30000000);
+        es2.set("extra", extra);
+        Decision de3 = evaluate("maaend", end_tasks, es2, te16b, e16b);
+        assert(de3.due && de3.trigger == "tickets" && de3.reason == "调度券溢出");
+        mj::Value es3 = mj::Value::object();
+        es3.set("last_daily_game_day", std::string("2026-12-14"));
+        es3.set("last_run_at", en);
+        Decision de4 = evaluate("maaend", end_tasks, es3, tn, en);
+        assert(de4.due && de4.trigger == "daily");
+        mj::Value co = es3;
+        co.set("last_attempt_at", en);
+        Decision de5 = evaluate("maaend", end_tasks, co, sys(2026, 12, 15, 4, 15, 0), en + 300);
+        assert(!de5.due && de5.cooldown);
+    }
+
+    // 10c. 游戏数值采集：MAA SanityBeforeStage / MaaEnd OCR 理智、调度券、活跃度
+    {
+        using namespace hub::smart;
+        mj::Value st = mj::Value::object();
+        mj::Value det = mj::Value::object();
+        mj::Value inner = mj::Value::object();
+        inner.set("current_sanity", (int64_t)123);
+        inner.set("max_sanity", (int64_t)210);
+        det.set("what", std::string("SanityBeforeStage"));
+        det.set("details", inner);
+        assert(apply_event(st, "maa", "SanityBeforeStage", det, 1234.0));
+        assert(st.get_int("sanity_current", -1) == 123);
+        assert(st.get_int("sanity_max", -1) == 210);
+        assert(num_of(st, "sanity_ts", 0) == 1234.0);
+        mj::Value detbad = mj::Value::object();
+        mj::Value inbad = mj::Value::object();
+        inbad.set("current_sanity", (int64_t)-1);
+        inbad.set("max_sanity", (int64_t)0);
+        detbad.set("details", inbad);
+        assert(!apply_event(st, "maa", "SanityBeforeStage", detbad, 2000.0));
+
+        mj::Value e2 = mj::Value::object();
+        e2.set("name", std::string("CommonSanityText"));
+        mj::Value rd = mj::Value::object();
+        mj::Value detail = mj::Value::object();
+        detail.set("text", std::string("360/360"));
+        rd.set("detail", detail);
+        e2.set("reco_details", rd);
+        assert(apply_event(st, "maaend", "Node.Recognition.Succeeded", e2, 3000.0));
+        assert(st.get_int("sanity_current", -1) == 360);
+        assert(st.get_int("sanity_max", -1) == 360);
+        // MapMind 图标节点上的无关数字不得改写理智
+        mj::Value em = mj::Value::object();
+        em.set("name", std::string("SharedZiplineDeleteDismissNoMapMind"));
+        mj::Value rdm = mj::Value::object();
+        mj::Value detm = mj::Value::object();
+        detm.set("text", std::string("999"));
+        rdm.set("detail", detm);
+        em.set("reco_details", rdm);
+        assert(!apply_event(st, "maaend", "Node.Recognition.Succeeded", em, 3500.0));
+        assert(st.get_int("sanity_current", -1) == 360);
+
+        mj::Value e3 = mj::Value::object();
+        e3.set("name", std::string("AutoSellOwnTicketCountRecognition"));
+        mj::Value rd3 = mj::Value::object();
+        mj::Value det3 = mj::Value::object();
+        det3.set("text", std::string("31,500,000"));
+        rd3.set("detail", det3);
+        e3.set("reco_details", rd3);
+        assert(apply_event(st, "maaend", "Node.Recognition.Succeeded", e3, 4000.0));
+        assert(st.find("extra") && st["extra"].get_int("tickets", 0) == 31500000);
+
+        mj::Value e4 = mj::Value::object();
+        e4.set("name", std::string("DailyTaskActivityFullCheck"));
+        mj::Value rd4 = mj::Value::object();
+        mj::Value det4 = mj::Value::object();
+        det4.set("text", std::string("今日活跃度已达上限"));
+        rd4.set("detail", det4);
+        e4.set("reco_details", rd4);
+        assert(apply_event(st, "maaend", "Node.Recognition.Succeeded", e4, 5000.0));
+        assert(st["extra"].get_bool("activity_full", false));
+    }
+
+    // 10d. Hub 智能代理计划：禁用手动触发、基线初始化、展示评估字段
+    {
+        hub::Hub h(mj::Value::object());
+        mj::Value s = mj::Value::object();
+        s.set("id", std::string("__test_smart_1"));
+        s.set("exec_id", std::string("__test_exec_smart"));
+        s.set("kind", std::string("maa"));
+        s.set("label", std::string("智能测试"));
+        s.set("enabled", true);
+        s.set("smart_agent", true);
+        s.set("force_start", true);
+        mj::Value ts = mj::Value::array();
+        ts.push(std::string("04:00"));
+        s.set("times", ts);
+        assert(h.upsert_schedule(s));
+        mj::Value snap = h.schedules_snapshot();
+        bool found = false;
+        for (const auto& e : snap["entries"].items()) {
+            if (e.get_str("id", "") != "__test_smart_1") continue;
+            found = true;
+            assert(e.get_bool("smart_agent", false));
+            assert(!e.get_bool("force_start", true));
+            assert(hub::Hub::schedule_due_slot(e, test_at(4, 0, 3), "2026-11-18").empty());
+        }
+        assert(found);
+        mj::Value ss = h.smart_state_snapshot();
+        assert(ss.has("executors") && ss["executors"].is_object());
+        assert(ss["executors"].has("__test_exec_smart"));
+        assert(ss["executors"]["__test_exec_smart"].get_str("last_daily_game_day", "").size() == 10);
+        mj::Value disp = h.schedules_display_snapshot();
+        bool disp_ok = false;
+        for (const auto& e : disp["entries"].items()) {
+            if (e.get_str("id", "") != "__test_smart_1") continue;
+            disp_ok = true;
+            assert(e.has("smart_due"));
+            assert(e.has("smart_next_reason"));
+            assert(e.has("smart_summary"));
+            assert(e.get_bool("smart_tasks_empty", false));
+        }
+        assert(disp_ok);
+        mj::Value ev = h.evaluate_smart_entry(snap["entries"].items()[0]);
+        assert(ev.get_str("kind", "") == "maa");
+        assert(h.remove_schedule("__test_smart_1"));
+    }
+
     // 11.（r28）设置模型往返：per-kind 自动更新开关 + 旧配置缺键默认 false
     {
         hub::AppSettings s;
