@@ -16,6 +16,7 @@
 #include "json.hpp"
 #include "util.hpp"
 #include "worker_main.hpp"
+#include "worker_paths.hpp"
 
 namespace hub {
 
@@ -69,7 +70,25 @@ static mj::Value status_to_json(const AppStatus& s, const mj::Value& cfg) {
     return v;
 }
 
-int worker_main(const std::string& kind, const mj::Value& cfg) {
+int worker_main(const std::string& kind, const mj::Value& input_cfg) {
+    // Direct protocol callers retain their relative input semantics too. Only
+    // this worker process changes cwd/environment, before any core is loaded.
+    const auto cfg = util::resolve_worker_paths(input_cfg, util::absolute_path("."));
+    if (kind != "maa" && kind != "maaend") {
+        printf("{\"error\":\"unknown worker kind\"}\n");
+        return 2;
+    }
+    const auto root = util::utf8_to_wide(util::runtime_dir());
+    const auto temp = util::utf8_to_wide(util::runtime_temp_dir());
+    const auto cwd = root + L"\\" + util::utf8_to_wide(
+        util::worker_data_key(kind.c_str(), cfg.get_str("exec_id", "")));
+    if (!root.empty()) CreateDirectoryW(cwd.c_str(), nullptr);
+    if (root.empty() || !util::ordinary_dir(cwd) || !util::ordinary_dir(temp) ||
+        !SetCurrentDirectoryW(cwd.c_str()) || !SetEnvironmentVariableW(L"TEMP", temp.c_str()) ||
+        !SetEnvironmentVariableW(L"TMP", temp.c_str())) {
+        printf("{\"error\":\"cannot initialize worker runtime\"}\n");
+        return 2;
+    }
     util::trace("worker start kind=" + kind);
     auto adapter = make_adapter(kind);
     if (!adapter) {

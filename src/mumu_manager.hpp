@@ -2,11 +2,13 @@
 #pragma once
 #include <windows.h>
 #include <string>
+#include <ws2ipdef.h> // IN6_ADDR enables the IPv6 TCP table declarations below.
 #include <iphlpapi.h>
 #pragma comment(lib, "iphlpapi.lib")
 #include <vector>
 #include <filesystem>
 #include <algorithm>
+#include <sstream>
 #include "json.hpp"
 #include "util.hpp"
 #include "mumu_display.hpp"
@@ -131,9 +133,11 @@ public:
         return util::dir_exists(root + "\\vms");
     }
     std::string uuid;
+    static std::string vm_name(int index) { return "MaaHub-MuMu-" + std::to_string(index); }
     bool select(int index, bool stopping = false) {
+        uuid.clear(); addr.clear(); instance.clear(); vm_index = -1;
         if (index < 0 || index > 255) return false;
-        name = "MaaHub-MuMu-" + std::to_string(index);
+        name = vm_name(index);
         const auto dir = root + "\\vms\\" + name + "\\";
         config = dir + name + ".nemu";
         std::string xml;
@@ -144,21 +148,29 @@ public:
         const auto u = xml.find(" uuid=\"{", machine);
         if (u == std::string::npos || end_tag == std::string::npos || u + 46 > end_tag ||
             xml.compare(u + 44, 2, "}\"") != 0) return false;
+        const auto machine_name = xml.find(" name=\"" + name + "\"", machine);
+        if (machine_name == std::string::npos || machine_name >= end_tag) return false;
         uuid = xml.substr(u + 8, 36);
         if (!valid_mumu_vm_id(uuid)) return false;
-        if (stopping) return true;
+        for (auto& ch : uuid) if (ch >= 'A' && ch <= 'F') ch += 'a' - 'A';
         vm_index = index;
+        if (stopping) return true;
         const std::string key = "/Config/instance_name\" value=\"";
         const auto pos = xml.find(key);
         if (pos == std::string::npos) return false;
         const auto value = pos + key.size();
-        instance = xml.substr(value, xml.find('"', value) - value);
+        const auto value_end = xml.find('"', value);
+        if (value_end == std::string::npos || value_end == value) return false;
+        instance = xml.substr(value, value_end - value);
         if (!util::file_exists(dir + "data.vdi") || !util::file_exists(dir + "ota.vdi")) return false;
         auto a = xml.find("<Forwarding ");
         if (a == std::string::npos) return false;
-        const auto rule = xml.substr(a, xml.find('>', a) - a);
+        const auto rule_end = xml.find('>', a);
+        if (rule_end == std::string::npos) return false;
+        const auto rule = xml.substr(a, rule_end - a);
         auto b = rule.find("hostport=\"");
         if (b == std::string::npos || rule.find("hostip=\"127.0.0.1\"") == std::string::npos ||
+            rule.find("proto=\"1\"") == std::string::npos ||
             rule.find("name=\"ADB_PORT\"") == std::string::npos || rule.find("guestport=\"5555\"") == std::string::npos ||
             xml.find("<Forwarding ", a + 1) != std::string::npos) return false;
         b += 10;
@@ -167,41 +179,113 @@ public:
         addr = "127.0.0.1:" + std::to_string(port);
         return true;
     }
-    // A same-name VM in another workspace is never ours. Check the registered path before any action.
-    bool state(std::string& status, std::string& err) const {
+    struct Registration { std::string name, uuid; };
+    bool registrations(std::vector<Registration>& entries, std::string& err) const {
+        entries.clear();
         std::string out;
         if (!run(manage, "list vms", out)) { err = out; return false; }
-        if (out.find("\"" + name + "\" {") == std::string::npos) { status = "unregistered"; return true; }
-        if (out.find("\"" + name + "\" {" + uuid + "}") == std::string::npos) {
-            err = "VM UUID mismatch"; return false;
+        std::istringstream lines(out);
+        for (std::string line; std::getline(lines, line);) {
+            line = util::trim_ascii(line);
+            if (line.empty()) continue;
+            const auto delim = line.rfind("\" {");
+            if (line.front() != '"' || line.back() != '}' || delim == std::string::npos ||
+                delim == 0 || line.size() != delim + 40) {
+                err = "无法确认 MuMu 注册列表: " + line;
+                return false;
+            }
+            Registration item{line.substr(1, delim - 1), line.substr(delim + 3, 36)};
+            if (!valid_mumu_vm_id(item.uuid)) { err = "MuMu 注册列表包含无效 UUID"; return false; }
+            for (auto& ch : item.uuid) if (ch >= 'A' && ch <= 'F') ch += 'a' - 'A';
+            entries.push_back(std::move(item));
         }
+        return true;
+    }
+    static bool same_name(const std::string& lhs, const std::string& rhs) {
+        const auto a = util::utf8_to_wide(lhs), b = util::utf8_to_wide(rhs);
+        return CompareStringOrdinal(a.c_str(), static_cast<int>(a.size()),
+                                    b.c_str(), static_cast<int>(b.size()), TRUE) == CSTR_EQUAL;
+    }
+    // Reject aliases and foreign same-name VMs before taking any action.
+    bool state(std::string& status, std::string& err) const {
+        status.clear();
+        if (!valid_mumu_vm_id(uuid)) { err = "Invalid VM UUID"; return false; }
+        std::vector<Registration> entries;
+        if (!registrations(entries, err)) return false;
+        bool found = false;
+        for (const auto& vm : entries) {
+            const bool name_matches = same_name(vm.name, name), uuid_matches = vm.uuid == uuid;
+            if (!name_matches && !uuid_matches) continue;
+            if (!name_matches || !uuid_matches || found) { err = "VM name or UUID mismatch"; return false; }
+            found = true;
+        }
+        if (!found) { status = "unregistered"; return true; }
+        std::string out;
         if (!run(manage, "showvminfo " + uuid + " --machinereadable", out)) { err = out; return false; }
         std::string path;
         for (char ch : config) { if (ch == '\\') path += ch; path += ch; }
-        if (out.find("CfgFile=\"" + path + "\"") == std::string::npos &&
-            out.find("CfgFile=\"" + config + "\"") == std::string::npos) {
-            err = "VM belongs to another directory"; return false;
+        bool path_matches = false;
+        std::istringstream lines(out);
+        for (std::string line; std::getline(lines, line);) {
+            line = util::trim_ascii(line);
+            if (line.rfind("CfgFile=", 0) == 0) {
+                if (path_matches || (line != "CfgFile=\"" + path + "\"" &&
+                                     line != "CfgFile=\"" + config + "\"")) {
+                    err = "VM belongs to another directory"; return false;
+                }
+                path_matches = true;
+            } else if (line.rfind("VMState=", 0) == 0) {
+                if (!status.empty() || line.size() <= 10 || line[8] != '"' || line.back() != '"') {
+                    err = "Unknown VM state"; return false;
+                }
+                status = line.substr(9, line.size() - 10);
+            }
         }
-        auto a = out.find("VMState=\"");
-        if (a == std::string::npos) { err = "unknown VM state"; return false; }
-        a += 9;
-        status = out.substr(a, out.find('"', a) - a);
+        if (!path_matches || status.empty()) { err = "Unknown VM path or state"; return false; }
         return true;
     }
-    DWORD listener() const {
-        DWORD size = 0;
-        if (GetExtendedTcpTable(nullptr, &size, FALSE, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0)
-                != ERROR_INSUFFICIENT_BUFFER) return MAXDWORD;
-        std::vector<unsigned char> buf(size);
-        auto* t = reinterpret_cast<PMIB_TCPTABLE_OWNER_PID>(buf.data());
-        if (GetExtendedTcpTable(t, &size, FALSE, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0)) return MAXDWORD;
-        const int port = atoi(addr.c_str() + 10);
+    // Caller holds the UUID lock for the entire removal transaction.
+    bool unregister_stopped(std::string& err) const {
+        std::string s;
+        if (!state(s, err)) return false;
+        if (s != "poweroff" && s != "unregistered") { err = "VM not powered off: " + s; return false; }
+        const auto port = number(addr.size() > 10 ? addr.substr(10) : "", 65535);
+        if (listener_on(port, true) != 0) { err = "ADB port occupied or unavailable: " + addr; return false; }
+        if (s == "poweroff" && !run(manage, "unregistervm " + uuid, err)) return false;
+        if (!state(s, err)) return false;
+        if (s != "unregistered" || listener_on(port, true) != 0) {
+            err = "Could not verify unregistered VM and free ADB port"; return false;
+        }
+        return true;
+    }
+    static DWORD listener_on(int port, bool all_addresses = false) {
+        if (port < 1024 || port > 65535) return MAXDWORD;
+        auto get = [](ULONG family, std::vector<unsigned char>& buf) {
+            DWORD size = 0;
+            if (GetExtendedTcpTable(nullptr, &size, FALSE, family, TCP_TABLE_OWNER_PID_LISTENER, 0)
+                    != ERROR_INSUFFICIENT_BUFFER) return false;
+            buf.resize(size);
+            return GetExtendedTcpTable(buf.data(), &size, FALSE, family, TCP_TABLE_OWNER_PID_LISTENER, 0) == NO_ERROR;
+        };
+        std::vector<unsigned char> buf;
+        if (!get(AF_INET, buf)) return MAXDWORD;
+        const auto* t = reinterpret_cast<const MIB_TCPTABLE_OWNER_PID*>(buf.data());
         for (DWORD i = 0; i < t->dwNumEntries; ++i) {
             const auto& row = t->table[i];
-            if ((row.dwLocalAddr == 0 || row.dwLocalAddr == 0x0100007f) &&
-                (int)_byteswap_ushort((USHORT)row.dwLocalPort) == port) return row.dwOwningPid;
+            if ((all_addresses || row.dwLocalAddr == 0 || row.dwLocalAddr == 0x0100007f) &&
+                (int)_byteswap_ushort((USHORT)row.dwLocalPort) == port) return row.dwOwningPid ? row.dwOwningPid : MAXDWORD;
+        }
+        if (!all_addresses) return 0;
+        if (!get(AF_INET6, buf)) return MAXDWORD;
+        const auto* t6 = reinterpret_cast<const MIB_TCP6TABLE_OWNER_PID*>(buf.data());
+        for (DWORD i = 0; i < t6->dwNumEntries; ++i) {
+            const auto& row = t6->table[i];
+            if ((int)_byteswap_ushort((USHORT)row.dwLocalPort) == port) return row.dwOwningPid ? row.dwOwningPid : MAXDWORD;
         }
         return 0;
+    }
+    DWORD listener() const {
+        return listener_on(addr.rfind("127.0.0.1:", 0) == 0 ? number(addr.substr(10), 65535) : -1);
     }
     bool owns(DWORD pid) const {
         HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
@@ -223,15 +307,21 @@ public:
         HANDLE handle;
         bool acquired;
         explicit VmLock(const std::string& id) : handle(CreateMutexW(nullptr, FALSE,
-            util::utf8_to_wide("Local\\MaaHub.Core." + id).c_str())), acquired(false) {
+            util::utf8_to_wide("Global\\MaaHub.Core." + id).c_str())), acquired(false) {
             DWORD wait = handle ? WaitForSingleObject(handle, 0) : WAIT_FAILED;
             acquired = wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED;
         }
+        VmLock(const VmLock&) = delete;
+        VmLock& operator=(const VmLock&) = delete;
         ~VmLock() { if (acquired) ReleaseMutex(handle); if (handle) CloseHandle(handle); }
     };
     bool stop(std::string& err, bool remove_registration = true) const {
         VmLock lock(uuid);
         if (!lock.acquired) { err = "VM operation in progress"; return false; }
+        MumuCore current;
+        if (!current.select(vm_index, true) || current.uuid != uuid || current.config != config) {
+            err = "VM identity changed before stop"; return false;
+        }
         std::string s;
         if (!state(s, err)) return false;
         if (s == "unregistered") return true;
@@ -243,6 +333,9 @@ public:
     bool start(int seconds, std::string& err, bool allow_start = true) const {
         VmLock lock(uuid);
         if (!lock.acquired) { err = "VM operation in progress"; return false; }
+        MumuCore current;
+        if (!current.select(vm_index) || current.uuid != uuid || current.config != config || current.addr != addr ||
+            current.instance != instance) { err = "VM identity changed before start"; return false; }
         std::string s, out;
         if (!state(s, err)) return false;
         if (s != "running" && !allow_start) { err = "Core restart cooldown"; return false; }

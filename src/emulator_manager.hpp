@@ -5,18 +5,22 @@
 //   <state>\emulators.json
 #pragma once
 #include <windows.h>
-#include <tlhelp32.h>
+#include <objbase.h>
+#pragma comment(lib, "ole32.lib")
 
 #include <algorithm>
-#include <atomic>
-#include <cctype>
+#include <cstdint>
 #include <map>
+#include <filesystem>
+#include <memory>
+#include <set>
 #include <mutex>
 #include <string>
 #include <vector>
 
 #include "json.hpp"
 #include "mumu_manager.hpp"
+#include "mumu_provision.hpp"
 #include "util.hpp"
 
 namespace hub {
@@ -33,12 +37,14 @@ struct EmulatorRuntimeStatus {
     std::string root;
     bool adb_ready = false;
     bool core_ready = false;
+    bool template_ready = false;
 
     mj::Value to_json() const {
         mj::Value v = mj::Value::object();
         v.set("ready", adb_ready && core_ready);
         v.set("adb_ready", adb_ready);
         v.set("core_ready", core_ready);
+        v.set("template_ready", template_ready);
         v.set("mode", "mumu-core");
         v.set("root", root);
         return v;
@@ -49,6 +55,7 @@ struct EmulatorInstance {
     std::string id;                 // 稳定标识（执行器按它绑定）
     int index = 0;                  // MuMu 内核实例序号 → MaaHub-MuMu-<index>
     std::string name;
+    std::string vm_uuid;            // Empty for legacy rows; never an authority for deletion.
     std::string game;               // 游戏预设 key，空 = 未指定
     int port = 16484;               // ADB 转发端口
     int width = 1280;
@@ -72,6 +79,7 @@ struct EmulatorInstance {
         v.set("id", id);
         v.set("index", (int64_t)index);
         v.set("name", name);
+        if (!vm_uuid.empty()) v.set("vm_uuid", vm_uuid);
         v.set("game", game);
         v.set("port", (int64_t)port);
         v.set("width", (int64_t)width);
@@ -95,6 +103,8 @@ struct EmulatorInstance {
         e.id = v.get_str("id", "");
         e.index = (int)v.get_int("index", -1);
         e.name = v.get_str("name", e.id);
+        e.vm_uuid = v.get_str("vm_uuid", "");
+        for (auto& ch : e.vm_uuid) if (ch >= 'A' && ch <= 'F') ch += 'a' - 'A';
         e.game = v.get_str("game", "");
         e.port = (int)v.get_int("port", 0);
         e.width = (int)v.get_int("width", 1280);
@@ -104,8 +114,8 @@ struct EmulatorInstance {
         e.ram_mb = (int)v.get_int("ram_mb", 4096);
         e.disk_mb = (int)v.get_int("disk_mb", 32768);
         e.headless = v.get_bool("headless", true);
-        e.created_at = (double)v.get_int("created_at", 0);
-        if (e.index < 0 && e.port >= 16484) e.index = e.port - 16484;
+        if (const auto* created = v.find("created_at")) e.created_at = created->as_double();
+        if (!v.find("index") && e.port >= 16484) e.index = e.port - 16484;
         return e;
     }
 };
@@ -137,8 +147,11 @@ public:
         EmulatorRuntimeStatus rt;
         rt.root = root_;
         rt.adb_ready = util::file_exists(adb_path());
-        std::string config = core_root() + "\\vms\\MaaHub-MuMu-0\\MaaHub-MuMu-0.nemu";
-        rt.core_ready = util::file_exists(config) && util::file_exists(core_root() + "\\system.vdi");
+        rt.core_ready = MumuCore{}.installed();
+        // Snapshot readiness is a presence check; creation validates the template contents.
+        const auto templates = core_root() + "\\templates\\";
+        rt.template_ready = safe_path(templates + "data.vdi", false) &&
+                            safe_path(templates + "ota.vdi", false);
         return rt;
     }
 
@@ -153,6 +166,14 @@ public:
         return false;
     }
 
+    bool get_current(const std::string& id, EmulatorInstance& out, std::string& err) {
+        err.clear();
+        auto tx = registry_lock();
+        if (!tx.acquired) return fail(err, "模拟器管理操作正在进行");
+        std::lock_guard<std::mutex> guard(mtx_);
+        return current_locked(id, out, err);
+    }
+
     bool find_by_key(const std::string& key, EmulatorInstance& out) const {
         std::lock_guard<std::mutex> lk(mtx_);
         for (const auto& x : instances_) if (x.id == key) { out = x; return true; }
@@ -163,39 +184,128 @@ public:
         return false;
     }
 
-    // 启动内核实例；seconds 是等待 Android 完全就绪的上限。
-    bool start(const std::string& id, std::string& err) {
-        EmulatorInstance inst;
-        if (!get(id, inst)) { err = "模拟器实例不存在: " + id; return false; }
-        MumuCore core;
-        if (!core.select(inst.index)) { err = "MuMu 内核实例缺失: " + inst.name; return false; }
+    bool deploy(std::string& err) {
         err.clear();
-        const bool ok = core.start(120, err, true);
-        refresh_status();
-        return ok;
+        auto tx = registry_lock();
+        if (!tx.acquired) return fail(err, "模拟器管理操作正在进行");
+        return mumu_provision::deploy(err);
+    }
+
+    bool create(const std::string& game, const std::string& name, EmulatorInstance& out, std::string& err) {
+        err.clear();
+        const auto* preset = find_game_preset(game);
+        if (!preset) return fail(err, "未知游戏预设: " + game);
+        const auto label = util::trim_ascii(name);
+        if (label.empty() || std::any_of(label.begin(), label.end(), [](unsigned char ch) {
+                return ch < 32 || ch == 127;
+            })) return fail(err, "实例名称无效");
+        auto tx = registry_lock();
+        if (!tx.acquired) return fail(err, "模拟器管理操作正在进行");
+        std::vector<EmulatorInstance> rows;
+        {
+            std::lock_guard<std::mutex> guard(mtx_);
+            if (!reload_locked(err)) return false;
+            rows = instances_;
+        }
+        for (const auto& row : rows)
+            if (MumuCore::same_name(row.name, label) || MumuCore::same_name(row.id, label) ||
+                row.adb_serial() == label || std::to_string(row.index) == label)
+                return fail(err, "实例名称重复: " + label);
+        if (!mumu_provision::deploy(err)) return false;
+        MumuCore core;
+        if (!core.installed() || !safe_path(core_root() + "\\vms", true))
+            return fail(err, "MuMu Core 未部署，或实例根目录不安全");
+        std::vector<MumuCore::Registration> registered;
+        if (!core.registrations(registered, err)) return false;
+        int index = -1;
+        for (int i = 0; i < kMaxInstances; ++i) {
+            if (std::any_of(rows.begin(), rows.end(), [i](const auto& row) { return row.index == i; })) continue;
+            const auto vm = MumuCore::vm_name(i);
+            if (std::any_of(registered.begin(), registered.end(), [&](const auto& row) {
+                    return MumuCore::same_name(row.name, vm);
+                })) continue;
+            const auto dir = vm_dir(i);
+            if (GetFileAttributesW(util::utf8_to_wide(dir).c_str()) != INVALID_FILE_ATTRIBUTES ||
+                GetLastError() != ERROR_FILE_NOT_FOUND || MumuCore::listener_on(kPortBase + i, true) != 0) continue;
+            index = i;
+            break;
+        }
+        if (index < 0) return fail(err, "没有可安全使用的 MuMu 槽位 (0–15)");
+        EmulatorInstance row;
+        row.id = "emu-" + new_guid();
+        if (row.id.size() != 40 || MumuCore::same_name(label, row.id) || std::any_of(rows.begin(), rows.end(), [&](const auto& item) {
+                return MumuCore::same_name(item.id, row.id) || MumuCore::same_name(item.name, row.id);
+            })) return fail(err, "不能生成唯一的实例标识");
+        row.index = index;
+        row.port = kPortBase + index;
+        row.name = label;
+        row.game = preset->key;
+        row.width = preset->width;
+        row.height = preset->height;
+        row.ram_mb = 5120;
+        row.dpi = 280;
+        row.created_at = util::now_sec();
+        if (!mumu_provision::create(index, row.width, row.height, err)) return false;
+        if (!open_vm(row, core, true, err)) {
+            err += "; 未登记新实例，目录保留供检查: " + vm_dir(index);
+            return false;
+        }
+        const auto vm_uuid_before_lock = core.uuid;
+        MumuCore::VmLock vm(vm_uuid_before_lock);
+        std::string status;
+        if (!vm.acquired || !open_vm(row, core, true, err, vm_uuid_before_lock) || !core.state(status, err) || status != "unregistered" || MumuCore::listener_on(row.port, true) != 0 ||
+            std::any_of(rows.begin(), rows.end(), [&](const auto& item) { return item.vm_uuid == core.uuid; })) {
+            err = "不能确认新实例独立且未运行; 未登记，目录保留: " + vm_dir(index) + " " + err;
+            return false;
+        }
+        row.vm_uuid = core.uuid;
+        if (!read_disk_capacity(vm_dir(index) + "\\data.vdi", row.disk_mb))
+            return fail(err, "不能确认新实例磁盘容量; 未登记，目录保留: " + vm_dir(index));
+        std::lock_guard<std::mutex> guard(mtx_);
+        if (!reload_locked(err)) {
+            err += "; 未登记新实例，目录保留: " + vm_dir(index);
+            return false;
+        }
+        if (instances_.size() != rows.size() ||
+            !std::equal(rows.begin(), rows.end(), instances_.begin(), [](const auto& lhs, const auto& rhs) {
+                return same_vm(lhs, rhs) && lhs.name == rhs.name && lhs.game == rhs.game;
+            })) return fail(err, "模拟器登记已变化; 新实例未登记，目录保留: " + vm_dir(index));
+        auto next = instances_;
+        next.push_back(row);
+        if (!persist(next, err)) {
+            std::string parked;
+            const auto persist_error = err;
+            if (open_vm(row, core, true, err) && core.state(status, err) && status == "unregistered" &&
+                MumuCore::listener_on(row.port, true) == 0 && recycle(index, parked, err))
+                err = persist_error + "; 新实例已移至回收区: " + parked;
+            else err = persist_error + "; 新实例目录保留: " + vm_dir(index);
+            return false;
+        }
+        instances_.swap(next);
+        out = std::move(row);
+        return true;
+    }
+
+    bool start(const std::string& id, std::string& err, int timeout_sec = 120) {
+        return lifecycle(id, err, [timeout_sec](const MumuCore& core, std::string& why) {
+            return core.start(std::clamp(timeout_sec, 1, 300), why, true);
+        });
     }
 
     bool stop(const std::string& id, std::string& err) {
-        EmulatorInstance inst;
-        if (!get(id, inst)) { err = "模拟器实例不存在: " + id; return false; }
-        err.clear();
-        const bool ok = MumuCore::managed(inst.adb_serial(), true, err);
-        refresh_status();
-        return ok;
+        return lifecycle(id, err, [](const MumuCore& core, std::string& why) { return core.stop(why); });
     }
 
-    bool restart(const std::string& id, std::string& err) {
-        std::string ignored;
-        stop(id, ignored);
-        return start(id, err);
+    bool restart(const std::string& id, std::string& err, int timeout_sec = 120) {
+        return lifecycle(id, err, [timeout_sec](const MumuCore& core, std::string& why) {
+            return core.stop(why) && core.start(std::clamp(timeout_sec, 1, 300), why, true);
+        });
     }
 
     bool wait_boot(const std::string& id, int timeout_sec, std::string& err) {
-        EmulatorInstance inst;
-        if (!get(id, inst)) { err = "模拟器实例不存在: " + id; return false; }
-        err.clear();
-        return MumuCore::start_address(inst.adb_serial(), err, false,
-                                       std::clamp(timeout_sec, 10, 300));
+        return lifecycle(id, err, [timeout_sec](const MumuCore& core, std::string& why) {
+            return core.start(std::clamp(timeout_sec, 1, 300), why, false);
+        });
     }
 
     bool install_apk(const std::string& id, const std::string& apk_path, std::string& err) {
@@ -214,36 +324,51 @@ public:
         return true;
     }
 
-    // 删除实例：先停内核，再删虚拟机目录。调用方负责解除执行器绑定。
-    bool remove(const std::string& id) {
-        EmulatorInstance inst;
-        if (!get(id, inst)) return false;
-        std::string ignored;
-        stop(id, ignored);
+    bool remove(const std::string& id, std::string& err) {
+        err.clear();
+        auto tx = registry_lock();
+        if (!tx.acquired) return fail(err, "模拟器管理操作正在进行");
+        std::lock_guard<std::mutex> guard(mtx_);
+        EmulatorInstance row;
+        if (!current_locked(id, row, err)) return false;
+        if (row.vm_uuid.empty()) return fail(err, "旧登记未绑定 VM UUID，不能安全删除");
         MumuCore core;
-        if (core.select(inst.index)) {
-            const std::string name = core.name;
-            std::string dummy;
-            core.state(dummy, dummy);   // 确保已停机
+        if (!open_vm(row, core, true, err)) return false;
+        MumuCore::VmLock vm(core.uuid);
+        if (!vm.acquired) return fail(err, "模拟器正在执行其他操作");
+        std::string status;
+        if (!open_vm(row, core, true, err) || !core.state(status, err)) return false;
+        if (status == "aborted") return fail(err, "VM 已异常退出 (aborted)，请先停止后再删除");
+        if (status != "poweroff" && status != "unregistered") return fail(err, "VM 未停止: " + status);
+
+        auto next = instances_;
+        next.erase(std::remove_if(next.begin(), next.end(), [&](const auto& item) { return item.id == id; }), next.end());
+        RegistryWrite pending;
+        if (!stage_registry(next, pending, err)) return false;
+        if (!core.unregister_stopped(err) || !open_vm(row, core, true, err)) return false;
+        std::string parked;
+        if (!prepare_recycle(row.index, parked, err)) return false;
+        // Precompute both names. After the rename neither commit nor rollback allocates.
+        RecycleMove move{util::utf8_to_wide(vm_dir(row.index)), util::utf8_to_wide(parked)};
+        if (!move.park()) return fail(err, "不能移入回收区，目录可能被占用: " + std::to_string(GetLastError()));
+        if (!pending.commit()) {
+            const bool restored = move.restore();
+            return fail(err, restored ? "无法原子保存模拟器登记，已恢复原目录" :
+                "无法原子保存模拟器登记；无法恢复原目录，实例数据仍在: " + parked);
         }
-        const std::string vm_dir = core_root() + "\\vms\\MaaHub-MuMu-" + std::to_string(inst.index);
-        if (util::dir_exists(vm_dir)) {
-            std::error_code ec;
-            std::filesystem::remove_all(std::filesystem::u8path(vm_dir), ec);
-            if (ec) return false;
-        }
-        std::lock_guard<std::mutex> lk(mtx_);
-        instances_.erase(std::remove_if(instances_.begin(), instances_.end(),
-                                        [&](const EmulatorInstance& x) { return x.id == id; }),
-                         instances_.end());
-        save_locked();
+        move.armed = false;
+        instances_.swap(next);
         return true;
     }
 
     void refresh_status() {
         std::vector<EmulatorInstance> snap;
         {
+            auto tx = registry_lock();
+            if (!tx.acquired) return;
             std::lock_guard<std::mutex> lk(mtx_);
+            std::string err;
+            if (!reload_locked(err)) return;
             snap = instances_;
         }
         if (snap.empty()) return;
@@ -265,54 +390,306 @@ public:
             }
         }
 
-        std::map<int, bool> running;
-        for (const auto& item : snap) {
+        for (auto& item : snap) {
             MumuCore core;
-            if (!core.select(item.index)) { running[item.index] = false; continue; }
-            std::string status;
-            std::string why;
-            running[item.index] = core.state(status, why) && status == "running";
+            std::string status, why;
+            item.adb_online = false;
+            item.last_error.clear();
+            if (!open_vm(item, core, false, why) || !core.state(status, why)) {
+                item.state = "error";
+                item.last_error = why;
+            } else if (status == "unregistered" || status == "poweroff") {
+                item.state = "stopped";
+            } else if (status == "aborted") {
+                item.state = "running";  // Keep the GUI Stop action available.
+                item.last_error = "VM 已异常退出 (aborted)，请先停止";
+            } else if (status == "running" || status == "starting") {
+                const auto it = adb_states.find(item.adb_serial());
+                const DWORD pid = status == "running" ? core.listener() : 0;
+                item.adb_online = pid && pid != MAXDWORD && core.owns(pid) &&
+                                  it != adb_states.end() && it->second == "device";
+                item.state = item.adb_online ? "running" : "starting";
+            } else {
+                item.state = "error";
+                item.last_error = "MuMu VM state: " + status;
+            }
         }
-
         std::lock_guard<std::mutex> lk(mtx_);
-        for (auto& x : instances_) {
-            const bool vm_up = running[x.index];
-            const auto it = adb_states.find(x.adb_serial());
-            x.adb_online = vm_up && it != adb_states.end() && it->second == "device";
-            x.state = x.adb_online ? "running" : (vm_up ? "starting" : "stopped");
-        }
-    }
-
-    void load() {
-        std::lock_guard<std::mutex> lk(mtx_);
-        instances_.clear();
-        std::string content;
-        if (!util::read_file(dir_ + "\\emulators.json", content)) return;
-        mj::Value v;
-        if (!mj::try_parse(content, v)) return;
-        if (auto* arr = v.find("emulators"); arr && arr->is_array()) {
-            for (const auto& item : arr->items()) {
-                EmulatorInstance e = EmulatorInstance::from_json(item);
-                if (!e.id.empty()) instances_.push_back(std::move(e));
+        for (auto& row : instances_) {
+            const auto it = std::find_if(snap.begin(), snap.end(), [&](const auto& item) { return same_vm(row, item); });
+            if (it != snap.end()) {
+                row.state = it->state;
+                row.adb_online = it->adb_online;
+                row.last_error = it->last_error;
             }
         }
     }
 
-    void save_locked() {
-        mj::Value v = mj::Value::object();
-        mj::Value arr = mj::Value::array();
-        for (const auto& x : instances_) arr.push(x.to_json());
-        v.set("emulators", std::move(arr));
-        v.set("updated_at", util::now_sec());
-        util::write_file(dir_ + "\\emulators.json", mj::Value::dump_pretty(v));
-    }
-
-    void save() {
+    void load() {
+        auto tx = registry_lock();
+        if (!tx.acquired) return;
         std::lock_guard<std::mutex> lk(mtx_);
-        save_locked();
+        std::string err;
+        reload_locked(err);
     }
 
 private:
+    // One per host: VMM VM names and host ADB ports are shared across data roots.
+    static MumuCore::VmLock registry_lock() { return MumuCore::VmLock("emulator-registry-v1"); }
+    static bool fail(std::string& err, const std::string& message) { err = message; return false; }
+    static bool same_vm(const EmulatorInstance& a, const EmulatorInstance& b) {
+        return a.id == b.id && a.index == b.index && a.port == b.port && a.vm_uuid == b.vm_uuid;
+    }
+    std::string vm_dir(int index) const { return core_root() + "\\vms\\" + MumuCore::vm_name(index); }
+
+    static std::string new_guid() {
+        GUID guid{};
+        wchar_t text[39]{};
+        if (FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(guid, text, 39)) return {};
+        return util::wide_to_utf8(std::wstring(text + 1, 36));
+    }
+
+    // Inspect the original path, not its canonical (junction-resolved) spelling.
+    static bool safe_path(const std::string& path, bool directory) {
+        const auto p = std::filesystem::u8path(path);
+        if (!p.is_absolute() || p.root_name().native().size() != 2 || p.root_name().native()[1] != L':') return false;
+        if (GetDriveTypeW(p.root_path().c_str()) != DRIVE_FIXED) return false;
+        for (auto q = p; ; q = q.parent_path()) {
+            if (q.filename() == L".." || q.filename() == L".") return false;
+            const auto attrs = GetFileAttributesW(q.c_str());
+            if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)) ||
+                ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) != (q != p || directory)) return false;
+            if (q == q.root_path()) return true;
+            if (q.parent_path() == q || q.parent_path().empty()) return false;
+        }
+    }
+    static bool safe_tree(const std::string& dir) {
+        if (!safe_path(dir, true)) return false;
+        std::error_code ec;
+        const std::filesystem::recursive_directory_iterator end;
+        for (auto it = std::filesystem::recursive_directory_iterator(std::filesystem::u8path(dir), ec);
+             !ec && it != end; it.increment(ec)) {
+            const auto attrs = GetFileAttributesW(it->path().c_str());
+            if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE))) return false;
+        }
+        return !ec;
+    }
+    bool open_vm(const EmulatorInstance& row, MumuCore& core, bool inspect_tree, std::string& err, const std::string& expected_uuid = {}) const {
+        const auto path = vm_dir(row.index);
+        if (!safe_path(path + "\\" + MumuCore::vm_name(row.index) + ".nemu", false) ||
+            !safe_path(path + "\\data.vdi", false) || !safe_path(path + "\\ota.vdi", false) ||
+            (inspect_tree && !safe_tree(path))) return fail(err, "VM 目录缺失或不安全: " + path);
+        if (!core.select(row.index) || core.addr != row.adb_serial() ||
+            (!row.vm_uuid.empty() && core.uuid != row.vm_uuid) ||
+            (!expected_uuid.empty() && core.uuid != expected_uuid)) return fail(err, "VM 配置、UUID 或 ADB 端口与登记不符: " + row.id);
+        return true;
+    }
+    struct RecycleMove {
+        std::wstring source, destination;
+        bool armed = false;
+        bool park() noexcept {
+            armed = MoveFileExW(source.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH) != FALSE;
+            return armed;
+        }
+        bool restore() noexcept {
+            if (!armed) return true;
+            if (!MoveFileExW(destination.c_str(), source.c_str(), MOVEFILE_WRITE_THROUGH)) return false;
+            armed = false;
+            return true;
+        }
+        ~RecycleMove() { restore(); }
+    };
+    bool prepare_recycle(int index, std::string& dest, std::string& err) const {
+        const auto source = vm_dir(index);
+        if (!safe_tree(source)) return fail(err, "VM 目录已变化或不安全: " + source);
+        for (const auto& basename : {MumuCore::vm_name(index) + ".nemu", std::string("data.vdi"), std::string("ota.vdi")}) {
+            const auto file = util::utf8_to_wide(source + "\\" + basename);
+            HANDLE probe = CreateFileW(file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                                       FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (probe == INVALID_HANDLE_VALUE) return fail(err, "VM 配置或虚拟磁盘被占用或不可读: " + basename);
+            CloseHandle(probe);
+        }
+        const auto dir = core_root() + "\\recycle";
+        if (!CreateDirectoryW(util::utf8_to_wide(dir).c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
+            return fail(err, "不能创建回收目录: " + std::to_string(GetLastError()));
+        if (!safe_path(dir, true)) return fail(err, "回收目录不安全: " + dir);
+        const auto suffix = new_guid();
+        if (suffix.empty()) return fail(err, "不能生成回收目录名");
+        dest = dir + "\\" + MumuCore::vm_name(index) + "-" + suffix;
+        return true;
+    }
+    bool recycle(int index, std::string& dest, std::string& err) const {
+        if (!prepare_recycle(index, dest, err)) return false;
+        if (!MoveFileExW(util::utf8_to_wide(vm_dir(index)).c_str(), util::utf8_to_wide(dest).c_str(), MOVEFILE_WRITE_THROUGH))
+            return fail(err, "不能移入回收区，目录可能被占用: " + std::to_string(GetLastError()));
+        return true;
+    }
+
+    // VDI 1.x stores the logical disk size at 0x170, not the sparse file length.
+    static bool read_disk_capacity(const std::string& path, int& mb) {
+        HANDLE file = CreateFileW(util::utf8_to_wide(path).c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                  nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return false;
+        unsigned char bytes[0x178]{};
+        DWORD count = 0;
+        const bool ok = ReadFile(file, bytes, sizeof(bytes), &count, nullptr) && count == sizeof(bytes);
+        CloseHandle(file);
+        if (!ok || bytes[64] != 0x7f || bytes[65] != 0x10 || bytes[66] != 0xda || bytes[67] != 0xbe ||
+            bytes[70] != 1 || bytes[71] != 0) return false;
+        uint64_t capacity = 0;
+        for (int i = 0; i < 8; ++i) capacity |= static_cast<uint64_t>(bytes[0x170 + i]) << (8 * i);
+        const auto capacity_mb = capacity / (1024 * 1024);
+        if (!capacity_mb || capacity_mb > 0x7fffffff) return false;
+        mb = static_cast<int>(capacity_mb);
+        return true;
+    }
+    static bool read_registry(const std::string& path, std::string& out) {
+        HANDLE file = CreateFileW(util::utf8_to_wide(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                                  nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return false;
+        LARGE_INTEGER size{};
+        BY_HANDLE_FILE_INFORMATION info{};
+        bool ok = GetFileInformationByHandle(file, &info) &&
+                  !(info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) &&
+                  GetFileSizeEx(file, &size) && size.QuadPart > 0 && size.QuadPart <= 1024 * 1024;
+        if (ok) {
+            out.resize(static_cast<size_t>(size.QuadPart));
+            DWORD count = 0;
+            ok = ReadFile(file, out.data(), static_cast<DWORD>(out.size()), &count, nullptr) && count == out.size();
+        }
+        CloseHandle(file);
+        return ok;
+    }
+    bool reload_locked(std::string& err) {
+        const auto path = dir_ + "\\emulators.json";
+        if (!safe_path(dir_, true)) return fail(err, "模拟器登记目录不安全或不存在");
+        auto attrs = GetFileAttributesW(util::utf8_to_wide(path).c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES) {
+            if (GetLastError() != ERROR_FILE_NOT_FOUND && GetLastError() != ERROR_PATH_NOT_FOUND)
+                return fail(err, "无法检查模拟器登记");
+            instances_.clear();
+            return true;
+        }
+        std::string content;
+        mj::Value doc;
+        if (!safe_path(path, false) || !read_registry(path, content) || !mj::try_parse(content, doc))
+            return fail(err, "模拟器登记不可读、不安全或已损坏");
+        const auto* arr = doc.find("emulators");
+        if (!arr || !arr->is_array()) return fail(err, "模拟器登记格式错误");
+        std::vector<EmulatorInstance> next;
+        std::set<int> slots;
+        std::set<std::string> uuids;
+        for (const auto& value : arr->items()) {
+            const auto* port = value.find("port");
+            const auto* index = value.find("index");
+            const auto* uuid = value.find("vm_uuid");
+            const auto* name = value.find("name");
+            const auto* game = value.find("game");
+            if (!port || !port->is_int() || port->as_int() < kPortBase || port->as_int() >= kPortBase + kMaxInstances ||
+                (index && (!index->is_int() || index->as_int() != port->as_int() - kPortBase)) ||
+                (name && !name->is_string()) || (game && !game->is_string()) || (uuid && !uuid->is_string()))
+                return fail(err, "模拟器登记包含无效索引、端口或字段");
+            auto row = EmulatorInstance::from_json(value);
+            if (row.id.empty() || row.id.size() > 128 || row.id.find_first_not_of(
+                    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") != std::string::npos ||
+                util::trim_ascii(row.name).empty() || std::any_of(row.name.begin(), row.name.end(), [](unsigned char ch) {
+                    return ch < 32 || ch == 127;
+                }) || (!row.game.empty() && !find_game_preset(row.game)) ||
+                !slots.insert(row.index).second ||
+                (!row.vm_uuid.empty() && (!valid_mumu_vm_id(row.vm_uuid) || !uuids.insert(row.vm_uuid).second)) ||
+                std::any_of(next.begin(), next.end(), [&](const auto& prior) {
+                    return MumuCore::same_name(prior.id, row.id) || MumuCore::same_name(prior.name, row.name);
+                })) return fail(err, "模拟器登记含无效或重复的实例: " + row.id);
+            const auto prior = std::find_if(instances_.begin(), instances_.end(), [&](const auto& item) { return same_vm(row, item); });
+            if (prior != instances_.end()) {
+                row.state = prior->state;
+                row.adb_online = prior->adb_online;
+                row.last_error = prior->last_error;
+            }
+            next.push_back(std::move(row));
+        }
+        instances_.swap(next);
+        return true;
+    }
+    bool current_locked(const std::string& id, EmulatorInstance& out, std::string& err) {
+        const auto old = std::find_if(instances_.begin(), instances_.end(), [&](const auto& row) { return row.id == id; });
+        const bool seen = old != instances_.end();
+        const EmulatorInstance expected = seen ? *old : EmulatorInstance{};
+        if (!reload_locked(err)) return false;
+        for (const auto& row : instances_) if (row.id == id) {
+            if (seen && !same_vm(expected, row)) return fail(err, "模拟器登记已变化，请刷新并重新确认: " + id);
+            out = row;
+            return true;
+        }
+        return fail(err, "模拟器实例不存在: " + id);
+    }
+    struct RegistryWrite {
+        std::wstring path, temp;
+        bool owned = false;
+        bool commit() noexcept {
+            if (!owned || !MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                return false;
+            owned = false;
+            return true;
+        }
+        ~RegistryWrite() { if (owned) DeleteFileW(temp.c_str()); }
+    };
+    bool stage_registry(const std::vector<EmulatorInstance>& rows, RegistryWrite& pending, std::string& err) const {
+        if (!safe_path(dir_, true)) return fail(err, "模拟器登记目录不安全或不存在");
+        auto doc = mj::Value::object(), arr = mj::Value::array();
+        for (const auto& row : rows) {
+            auto item = row.to_json();
+            // Keep the runtime-only fields neutral even when other VMs are up.
+            item.set("state", "stopped"); item.set("adb_online", false); item.set("last_error", "");
+            arr.push(std::move(item));
+        }
+        doc.set("emulators", std::move(arr));
+        doc.set("updated_at", util::now_sec());
+        const auto bytes = mj::Value::dump_pretty(doc);
+        const auto suffix = new_guid();
+        if (suffix.empty() || bytes.size() > 1024 * 1024) return fail(err, "不能生成模拟器登记文件");
+        pending.path = util::utf8_to_wide(dir_ + "\\emulators.json");
+        pending.temp = pending.path + L"." + util::utf8_to_wide(suffix) + L".tmp";
+        HANDLE file = CreateFileW(pending.temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return fail(err, "无法创建模拟器登记临时文件");
+        pending.owned = true;
+        DWORD written = 0;
+        const bool ok = WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr) &&
+                        written == bytes.size() && FlushFileBuffers(file);
+        CloseHandle(file);
+        return ok || fail(err, "无法准备模拟器登记（原登记未覆盖）");
+    }
+    bool persist(const std::vector<EmulatorInstance>& rows, std::string& err) const {
+        RegistryWrite pending;
+        if (!stage_registry(rows, pending, err)) return false;
+        return pending.commit() || fail(err, "无法原子保存模拟器登记（原登记未覆盖）");
+    }
+    template<class Action>
+    bool lifecycle(const std::string& id, std::string& err, Action action) {
+        err.clear();
+        MumuCore core;
+        std::unique_ptr<MumuCore::VmLock> vm;
+        {
+            auto tx = registry_lock();
+            if (!tx.acquired) return fail(err, "模拟器管理操作正在进行");
+            EmulatorInstance row;
+            {
+                std::lock_guard<std::mutex> guard(mtx_);
+                if (!current_locked(id, row, err)) return false;
+            }
+            if (!core.installed() || !open_vm(row, core, false, err)) {
+                if (err.empty()) err = "MuMu Core 未部署";
+                return false;
+            }
+            vm = std::make_unique<MumuCore::VmLock>(core.uuid);
+            if (!vm->acquired) return fail(err, "模拟器正在执行其他操作");
+        }
+        const bool ok = action(core, err);
+        vm.reset();
+        refresh_status();
+        return ok;
+    }
+
     std::string dir_;
     std::string root_;
     mutable std::mutex mtx_;

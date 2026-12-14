@@ -9,6 +9,7 @@
 #include <shobjidl.h>   // IFileDialog（导入安装路径选择）
 #include <shellapi.h>   // r25：Shell_NotifyIcon（系统托盘注册）
 #include <fstream>
+#include <sstream>
 #include <gdiplus.h>
 #pragma comment(lib, "gdiplus.lib")   // 预览帧 PNG 解码
 
@@ -918,9 +919,10 @@ void MaaHubWindow::on_paint(HDC dc, RECT client) {
         std::lock_guard<std::mutex> lk(pa_mtx_);
         power_active = !pending_power_action_.empty();
     }
-    // 画面预览不再算模态：画面在独立 scrcpy 窗口里，MaaHub 其余界面必须照常可点
+    // 独立 scrcpy 不挡操作；内嵌 ADB 预览有遮罩，不能点穿到下方按钮。
+    const bool emu_fallback_modal = !emu_preview_id_.empty() && !emu_scrcpy_proc_;
     bool global_modal = show_new_exec_ || show_edit_exec_ || exec_ctx_open_ || show_edit_sched_
-                     || power_active;
+                     || show_new_emu_ || !emu_confirm_del_.empty() || power_active || emu_fallback_modal;
     // r32：帧初快照，供浮层「点外部关闭」区分本帧刚打开它的那次按键
     modal_open_prev_ = show_add_task_ || show_post_action_ || ctx_menu_open_
                     || !renaming_task_.empty() || task_split_open_;
@@ -975,6 +977,8 @@ void MaaHubWindow::on_paint(HDC dc, RECT client) {
     draw_edit_exec_overlay();
     draw_exec_ctx_menu();
     draw_edit_schedule_overlay();
+    // Do not feed the event that opened a modal to its controls on the same frame.
+    if (global_modal && !power_active && !emu_fallback_modal) draw_emu_management_overlay(client);
     draw_power_countdown_overlay();
     save_nav_state();
 
@@ -5208,53 +5212,51 @@ void MaaHubWindow::page_emulators(RECT content) {
     RECT bar{ content.left, content.top, content.right, content.top + 88 };
     gui_.panel(bar);
 
-    int bx = bar.left + 14;
-
-    if (gui_.button("emu-refresh", { bx, bar.top + 8, bx + 68, bar.top + 32 },
-                    L"🔄 刷新", 0)) {
-        post_action([this] {
-            hub_->emulators().refresh_status();
-            refresh_snapshot();
-        }, "刷新模拟器状态");
+    bool runtime_ready = false;
+    bool template_ready = false;
+    if (const auto* rt = snap.find("emulator_runtime"); rt && rt->is_object()) {
+        runtime_ready = rt->get_bool("adb_ready", false) && rt->get_bool("core_ready", false);
+        template_ready = rt->get_bool("template_ready", false);
     }
-    bx += 76;
-
-
-
-    std::string notice, running_now;
+    const bool create_ready = runtime_ready && template_ready;
+    std::string notice, management_pending, running_now;
     {
         std::lock_guard<std::mutex> lk(msg_mtx_);
         notice = emu_msg_;
+        management_pending = emu_management_pending_;
         running_now = action_now_;
     }
-    if (!running_now.empty()) {
-        gui_.text_clipped({ bar.left + 14, bar.top + 40, bar.right - 14, bar.top + 58 },
-                          L"正在处理：" + gui::widen(running_now) +
-                              (notice.empty() ? L"" : L"    " + gui::widen(notice)),
-                          gui_.theme.primary, gui_.font_small);
-    } else if (!notice.empty()) {
-        gui_.text_clipped({ bar.left + 14, bar.top + 40, bar.right - 14, bar.top + 58 },
-                          gui::widen(notice),
-                          notice.find("失败") != std::string::npos ? gui_.theme.err
-                        : notice.find("未下载") != std::string::npos ? gui_.theme.warn
-                        : gui_.theme.ok,
-                          gui_.font_small);
+    const bool management_idle = management_pending.empty();
+    const int bx = bar.left + 14;
+    if (gui_.button("emu-refresh", { bx, bar.top + 8, bx + 68, bar.top + 32 },
+                    L"刷新", 0, management_idle)) {
+        if (!post_action([this] { hub_->emulators().refresh_status(); }, "刷新模拟器状态")) {
+            std::lock_guard<std::mutex> lk(msg_mtx_);
+            emu_msg_ = "刷新失败：操作队列已满，请稍后重试";
+        }
+    }
+    if (gui_.button("emu-deploy", { bx + 76, bar.top + 8, bx + 204, bar.top + 32 },
+                    L"自动部署 MuMu 核心", 0, management_idle && !create_ready)) {
+        queue_emu_management(false);
+    }
+    if (gui_.button("emu-create", { bx + 212, bar.top + 8, bx + 304, bar.top + 32 },
+                    L"新建实例", 1, management_idle)) {
+        open_new_emu();
     }
 
-    bool adb_ready = false, core_ready = false;
-    std::string rt_root = hub_->emulators().root();
-    if (auto* rt = snap.find("emulator_runtime"); rt && rt->is_object()) {
-        adb_ready = rt->get_bool("adb_ready", false);
-        core_ready = rt->get_bool("core_ready", false);
-        if (!rt->get_str("root", "").empty()) rt_root = rt->get_str("root", "");
+    const std::wstring status = !management_idle ? gui::widen(management_pending)
+        : !running_now.empty() ? L"正在处理：" + gui::widen(running_now)
+        : create_ready ? L"运行环境和模板已就绪，可以新建实例。"
+        : runtime_ready ? L"现有实例可运行；新建实例需准备干净模板。"
+                        : L"运行环境未就绪；新建时会先尝试部署。";
+    gui_.text_clipped({ bar.left + 14, bar.top + 40, bar.right - 14, bar.top + 58 },
+                      status, (!management_idle || !running_now.empty()) ? gui_.theme.primary : gui_.theme.dim,
+                      gui_.font_small);
+    if (!notice.empty()) {
+        gui_.text_clipped({ bar.left + 14, bar.top + 62, bar.right - 14, bar.top + 80 },
+                          gui::widen(notice), notice.find("失败") != std::string::npos
+                              ? gui_.theme.err : gui_.theme.ok, gui_.font_small);
     }
-    // MuMu 纯内核：只说能不能用
-    std::wstring rt_line;
-    if (!adb_ready) rt_line += L"adb 缺失，请检查 SDK 目录  ";
-    if (!core_ready) rt_line += L"MuMu 内核缺失，请先导入内核  ";
-    rt_line += L"内核目录：" + gui::widen(rt_root);
-    gui_.text_clipped({ bar.left + 14, bar.top + 62, bar.right - 14, bar.top + 80 },
-                      rt_line, gui_.theme.dim, gui_.font_small);
 
     int y = bar.bottom + 12;
 
@@ -5273,7 +5275,7 @@ void MaaHubWindow::page_emulators(RECT content) {
     int ry = list_top + 4 - (int)scroll_["emus"];
     if (emus.empty()) {
         gui_.text(panel.left + 18, ry + 10,
-                  L"未发现 MuMu 内核实例。请把内核放到 emulators\\mumu-core 后点「刷新」。",
+                  L"还没有模拟器实例。点「新建实例」创建独立的 Android 环境。",
                   gui_.theme.dim, gui_.font_small);
     }
     const int list_bottom = panel.bottom - 10;   // 与 begin_scroll 的裁剪区一致
@@ -5287,7 +5289,6 @@ void MaaHubWindow::page_emulators(RECT content) {
         std::string name = em.get_str("name", id);
         std::string state = em.get_str("state", "stopped");
         std::string serial = em.get_str("adb_serial", "");
-        const int emu_index = (int)em.get_int("index", 0);
         int cpu = (int)em.get_int("cpu_cores", 4);
         int ram = (int)em.get_int("ram_mb", 4096);
         int w = (int)em.get_int("width", 1280);
@@ -5391,8 +5392,7 @@ void MaaHubWindow::page_emulators(RECT content) {
 
         int by = card.top + 18;
         int rx = card.right - 12;
-        bool is_del_confirm = (emu_confirm_del_ == id);
-        RECT del_b{ rx - (is_del_confirm ? 78 : 54), by, rx, by + 26 };
+        RECT del_b{ rx - 54, by, rx, by + 26 };
         rx = del_b.left - 8;
         RECT rst_b{ rx - 54, by, rx, by + 26 };
         rx = rst_b.left - 8;
@@ -5402,7 +5402,7 @@ void MaaHubWindow::page_emulators(RECT content) {
         bool can_view = (state == "running");
         bool viewing = (emu_preview_id_ == id);
 
-        // 实例里装了游戏就给它一个入口：安卓抽屉里名字是中文、排在最后，容易找不到
+        // 按预设提供入口；是否安装由后台 ADB 查询确认。
         if (game_preset && !game_preset->package.empty()) {
             RECT game_b{ view_b.left - 96, by, view_b.left - 8, by + 26 };
             if (gui_.button(("emu-game-" + id).c_str(), game_b, L"打开游戏", 0, can_view && !emu_busy)) {
@@ -5410,18 +5410,38 @@ void MaaHubWindow::page_emulators(RECT content) {
                 const std::string ser = serial;
                 post_emu_action(id, "已受理：打开游戏…",
                     [this, id, pkg, ser] {
-                        std::string out;
-                        const std::wstring cmd = L"\"" + util::utf8_to_wide(hub_->emulators().adb_path()) +
-                                                 L"\" -s " + util::utf8_to_wide(ser) +
-                                                 L" shell monkey -p " + util::utf8_to_wide(pkg) +
-                                                 L" -c android.intent.category.LAUNCHER 1";
-                        util::run_capture(cmd, out, 10000);
+                        const std::wstring adb = L"\"" + util::utf8_to_wide(hub_->emulators().adb_path()) +
+                                                 L"\" -s \"" + util::utf8_to_wide(ser) + L"\" shell ";
+                        const auto query = mumu_detail::run_ex(
+                            adb + L"pm list packages " + util::utf8_to_wide(pkg), 10000);
+                        std::string message;
+                        if (!query.launched || query.timed_out || query.exit_code != 0) {
+                            message = "打开游戏失败：无法查询安装状态，请确认模拟器已启动且 ADB 已连接。";
+                        } else {
+                            std::istringstream packages(query.out);
+                            std::string line;
+                            const std::string expected = "package:" + pkg;
+                            while (std::getline(packages, line) && util::trim_ascii(line) != expected) {}
+                            if (!packages) {
+                                message = "打开游戏失败：未安装游戏，请在模拟器内安装官方客户端后重试。";
+                            } else {
+                                const auto launch = mumu_detail::run_ex(
+                                    adb + L"monkey -p " + util::utf8_to_wide(pkg) +
+                                    L" -c android.intent.category.LAUNCHER 1", 10000);
+                                if (!launch.launched || launch.timed_out || launch.exit_code != 0 ||
+                                    launch.out.find("Events injected: 1") == std::string::npos ||
+                                    launch.out.find("** ") != std::string::npos) {
+                                    message = "打开游戏失败：启动指令未成功，请在模拟器画面中尝试手动打开。";
+                                } else {
+                                    message = "已向模拟器发出启动游戏指令";
+                                }
+                            }
+                        }
                         {
                             std::lock_guard<std::mutex> lk(msg_mtx_);
                             emu_pending_.erase(id);
-                            emu_msg_ = "已向模拟器发出启动游戏指令";
+                            emu_msg_ = std::move(message);
                         }
-                        refresh_snapshot();
                     }, "打开游戏");
             }
         }
@@ -5467,24 +5487,15 @@ void MaaHubWindow::page_emulators(RECT content) {
                     refresh_snapshot();
                 }, "重启模拟器");
         }
-        if (gui_.button(("emu-del-" + id).c_str(), del_b,
-                        is_del_confirm ? L"确认删除?" : L"删除", 2, !emu_busy)) {
-            if (!is_del_confirm) {
-                emu_confirm_del_ = id;
+        if (gui_.button(("emu-del-" + id).c_str(), del_b, L"删除", 2, !emu_busy)) {
+            if (!bound_names.empty() || !stopped_or_err) {
+                std::lock_guard<std::mutex> lk(msg_mtx_);
+                emu_msg_ = "删除失败：请先停止实例并解除所有执行器绑定";
+                if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
             } else {
-                emu_confirm_del_.clear();
-                post_emu_action(id, "已受理：删除中…",
-                    [this, id, name] {
-                        const bool ok = hub_->emulators().remove(id);
-                        if (ok) hub_->clear_emulator_bindings(id);
-                        {
-                            std::lock_guard<std::mutex> lk(msg_mtx_);
-                            emu_pending_.erase(id);
-                            emu_msg_ = ok ? ("已删除实例 " + name)
-                                          : "删除实例失败（实例可能仍在运行或文件被占用）";
-                        }
-                        refresh_snapshot();
-                    }, "删除模拟器");
+                emu_confirm_del_ = id;
+                emu_confirm_name_ = name;
+                if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
             }
         }
         ry += row_h;
@@ -5493,6 +5504,138 @@ void MaaHubWindow::page_emulators(RECT content) {
     gui_.flush_combo_popup();
 }
 
+
+void MaaHubWindow::open_new_emu() {
+    new_emu_game_ = 0;
+    new_emu_name_.clear();
+    gui_.clear_focus();
+    show_new_emu_ = true;
+    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+bool MaaHubWindow::queue_emu_management(bool create, std::string game, std::string name) {
+    {
+        std::lock_guard<std::mutex> lk(msg_mtx_);
+        if (!emu_management_pending_.empty()) return false;
+        emu_msg_.clear();
+        emu_management_pending_ = create ? "已受理：正在准备新实例…" : "已受理：正在部署 MuMu 核心…";
+    }
+    const bool queued = post_action([this, create, game, name] {
+        std::string message;
+        const std::string failure = create ? "创建失败：" : "部署失败：";
+        try {
+            auto& manager = hub_->emulators();
+            std::string err;
+            if (create) {
+                EmulatorInstance instance;
+                if (manager.create(game, name, instance, err)) {
+                    message = "已创建 " + instance.name + "，请自行安装游戏。";
+                } else {
+                    message = failure + err;
+                }
+            } else if (manager.deploy(err)) {
+                message = "MuMu 核心与模板已部署。";
+            } else {
+                message = failure + err;
+            }
+        } catch (const std::exception& e) {
+            message = failure + e.what();
+        } catch (...) {
+            message = failure + "未知错误";
+        }
+        {
+            std::lock_guard<std::mutex> lk(msg_mtx_);
+            emu_msg_ = std::move(message);
+            emu_management_pending_.clear();
+        }
+    }, create ? "新建模拟器" : "部署 MuMu 核心");
+    if (!queued) {
+        std::lock_guard<std::mutex> lk(msg_mtx_);
+        emu_management_pending_.clear();
+        emu_msg_ = create ? "创建失败：操作队列已满，请稍后重试"
+                          : "部署失败：操作队列已满，请稍后重试";
+    }
+    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+    return queued;
+}
+
+void MaaHubWindow::draw_emu_management_overlay(RECT client) {
+    if (!show_new_emu_ && emu_confirm_del_.empty()) return;
+    gui_.scrim(client);
+    constexpr int W = 424, H = 218;
+    const int x = (client.left + client.right - W) / 2;
+    const int y = (client.top + client.bottom - H) / 2;
+    RECT card{ x, y, x + W, y + H };
+    gui_.round_rect(card, gui_.theme.panel, gui_.theme.border, 6);
+    RECT ok{ card.right - (show_new_emu_ ? 116 : 144), card.bottom - 42,
+             card.right - 16, card.bottom - 14 };
+    RECT cancel{ ok.left - 90, ok.top, ok.left - 8, ok.bottom };
+    if (show_new_emu_) {
+        gui_.text(x + 16, y + 14, L"新建模拟器实例", gui_.theme.text, gui_.font_title);
+        gui_.text(x + 16, y + 51, L"游戏预设", gui_.theme.dim, gui_.font_small);
+        const int game = gui_.option_strip("newemu-game", { x + 86, y + 45, card.right - 16, y + 72 },
+                                           { L"终末地", L"明日方舟" }, new_emu_game_);
+        if (game >= 0) new_emu_game_ = game;
+        const char* key = new_emu_game_ == 0 ? "endfield" : "arknights";
+        const auto* preset = EmulatorManager::find_game_preset(key);
+        const std::string prefix = preset->label;
+        std::set<std::string> names;
+        {
+            std::lock_guard<std::mutex> lk(snap_mtx_);
+            if (const auto* entries = snap_.find("emulators"); entries && entries->is_array()) {
+                for (const auto& entry : entries->items()) names.insert(entry.get_str("name", ""));
+            }
+        }
+        int suffix = 1;
+        while (names.count(prefix + "-" + std::to_string(suffix))) ++suffix;
+        const std::string suggested = prefix + "-" + std::to_string(suffix);
+        const std::wstring hint = L"留空使用 " + gui::widen(suggested);
+        gui_.text(x + 16, y + 85, L"实例名称", gui_.theme.dim, gui_.font_small);
+        gui_.text_input("newemu-name", { x + 86, y + 79, card.right - 16, y + 106 },
+                        new_emu_name_, hint.c_str());
+        gui_.text(x + 16, y + 116, L"创建纯净的独立 Android 实例，不含游戏，请自行安装。",
+                  gui_.theme.text, gui_.font_small);
+        gui_.text(x + 16, y + 139, L"分辨率 " + std::to_wstring(preset->width) + L" × " +
+                  std::to_wstring(preset->height) + L"；不自动绑定执行器。",
+                  gui_.theme.dim, gui_.font_small);
+        if (gui_.button("newemu-cancel", cancel, L"取消", 0) || input_.vk == VK_ESCAPE) {
+            show_new_emu_ = false;
+            gui_.clear_focus();
+        } else if (gui_.button("newemu-ok", ok, L"确认创建", 1)) {
+            // Return to the page so both queue rejection and async results are visible.
+            show_new_emu_ = false;
+            queue_emu_management(true, key, new_emu_name_.empty() ? suggested : new_emu_name_);
+        }
+    } else {
+        gui_.text(x + 16, y + 14, L"确认删除模拟器", gui_.theme.text, gui_.font_title);
+        gui_.text_clipped({ x + 16, y + 48, card.right - 16, y + 76 },
+                          gui::widen(emu_confirm_name_), gui_.theme.text, gui_.font_bold);
+        gui_.text(x + 16, y + 87, L"请先停止实例并解除所有执行器绑定。", gui_.theme.text, gui_.font_small);
+        gui_.text(x + 16, y + 112, L"实例数据将移入回收区，不会永久删除。", gui_.theme.dim, gui_.font_small);
+        if (gui_.button("delemu-cancel", cancel, L"取消", 0) || input_.vk == VK_ESCAPE) {
+            emu_confirm_del_.clear();
+        } else if (gui_.button("delemu-ok", ok, L"确认移入回收区", 2)) {
+            const std::string id = emu_confirm_del_, name = emu_confirm_name_;
+            emu_confirm_del_.clear();
+            post_emu_action(id, "已受理：正在移入回收区…", [this, id, name] {
+                std::string err;
+                bool ok = false;
+                try {
+                    ok = hub_->remove_emulator(id, err);
+                } catch (const std::exception& e) {
+                    err = e.what();
+                } catch (...) {
+                    err = "未知错误";
+                }
+                std::lock_guard<std::mutex> lk(msg_mtx_);
+                emu_pending_.erase(id);
+                emu_msg_ = ok ? ("已将 " + name + " 移入回收区") : "删除失败：" + err;
+            }, "删除模拟器");
+        }
+    }
+    // WM_PAINT consumes input; config changes on the closing click must repaint the page.
+    if (!show_new_emu_ && emu_confirm_del_.empty() && hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+}
 
 // ---------------------------------------------------------------- 模拟器画面预览
 // 预览抓帧：直接用 PNG（实测 1280x720 下 PNG 约 177ms，raw 约 310ms），
@@ -5551,12 +5694,8 @@ static bool emu_capture_bgra(const std::string& adb, const std::string& serial,
 }
 
 // ---------------------------------------------------------------- scrcpy 预览通道
-// 二进制放在 <exe目录>\tools\scrcpy\scrcpy.exe；找不到就回退到 adb 抓帧。
+// 优先读取数据目录内的工具；兼容旧随包布局和 winget 安装。
 std::string MaaHubWindow::find_scrcpy_exe() {
-    for (const char* cand : { "\\tools\\scrcpy\\scrcpy.exe", "\\tools\\scrcpy\\scrcpy.exe" }) {
-        (void)cand;
-    }
-    // 数据集中在 MaaHubData；为兼容旧布局，两处都找
     const std::string in_data = util::data_sub("tools") + "\\scrcpy\\scrcpy.exe";
     if (util::file_exists(in_data)) return in_data;
     const std::string bundled = util::exe_dir() + "\\tools\\scrcpy\\scrcpy.exe";
@@ -5592,6 +5731,19 @@ bool MaaHubWindow::start_emu_scrcpy(const std::string& id, const std::string& se
     if (scrcpy.empty() || serial.empty()) return false;
     const std::string adb = hub_->emulators().adb_path();
     if (adb.empty()) return false;
+    const auto wd = util::utf8_to_wide(util::runtime_dir());
+    const auto temp = util::utf8_to_wide(util::runtime_temp_dir());
+    if (wd.empty() || temp.empty()) {
+        util::trace("scrcpy runtime or temp directory unavailable");
+        return false;
+    }
+    const auto adb_exe = util::utf8_to_wide(adb);
+    if (adb_exe.empty()) return false;
+    auto env = util::make_env_block(L"", temp, adb_exe);
+    if (env.empty()) {
+        util::trace("scrcpy could not clone child environment");
+        return false;
+    }
     stop_emu_scrcpy();
 
     emu_scrcpy_title_ = "MaaHub 画面 · " + id;
@@ -5627,22 +5779,6 @@ bool MaaHubWindow::start_emu_scrcpy(const std::string& id, const std::string& se
                        L" --window-height " + std::to_wstring(ph) +
                        L" --window-x " + std::to_wstring(px) +
                        L" --window-y " + std::to_wstring(py);
-    // scrcpy 用环境变量 ADB 指定 adb 路径（本机 SDK 的 adb 不在 PATH 里）
-    std::wstring env;
-    {
-        LPWCH cur = GetEnvironmentStringsW();
-        if (cur) {
-            for (LPWCH p = cur; *p; p += wcslen(p) + 1) {
-                if (wcsncmp(p, L"ADB=", 4) == 0) continue;
-                env.append(p);
-                env.push_back(L'\0');
-            }
-            FreeEnvironmentStringsW(cur);
-        }
-        env.append(L"ADB=" + util::utf8_to_wide(adb));
-        env.push_back(L'\0');
-        env.push_back(L'\0');
-    }
     // scrcpy 不需要被驱动，但要能看到它为什么退出：stderr 落到 state\scrcpy-<id>.log
     STARTUPINFOW si{};
     si.cb = sizeof(si);
@@ -5650,27 +5786,34 @@ bool MaaHubWindow::start_emu_scrcpy(const std::string& id, const std::string& se
     std::vector<wchar_t> cmdline(cmd.begin(), cmd.end());
     cmdline.push_back(0);
     const DWORD flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
-    const std::wstring wd = util::utf8_to_wide(util::exe_dir());
-    auto* env_block = env.empty() ? nullptr : const_cast<wchar_t*>(env.c_str());
+
     const std::wstring log_path =
-        util::utf8_to_wide(util::data_sub("state") + "\\scrcpy-" + id + ".log");
-    HANDLE log = CreateFileW(log_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
-                             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (log != INVALID_HANDLE_VALUE) {
-        si.dwFlags |= STARTF_USESTDHANDLES;
-        si.hStdOutput = log;
-        si.hStdError = log;
-        si.hStdInput = (nul == INVALID_HANDLE_VALUE) ? nullptr : nul;
+        util::utf8_to_wide(util::data_sub("state") + "\\" + util::worker_data_key("scrcpy", id) + ".log");
+    SECURITY_ATTRIBUTES inherit{ sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE };
+    HANDLE log = CreateFileW(log_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &inherit,
+                             OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (log != INVALID_HANDLE_VALUE && (!util::ordinary_file_handle(log) || !SetEndOfFile(log))) {
+        CloseHandle(log);
+        log = INVALID_HANDLE_VALUE;
     }
-    const BOOL started = CreateProcessW(nullptr, cmdline.data(), nullptr, nullptr,
-                                        log != INVALID_HANDLE_VALUE, flags, env_block,
-                                        wd.c_str(), &si, &pi);
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                             &inherit, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (nul == INVALID_HANDLE_VALUE) {
+        const DWORD err = GetLastError();
+        if (log != INVALID_HANDLE_VALUE) CloseHandle(log);
+        util::trace("scrcpy could not open NUL err=" + std::to_string(err));
+        return false;
+    }
+    si.dwFlags |= STARTF_USESTDHANDLES;
+    si.hStdOutput = si.hStdError = log == INVALID_HANDLE_VALUE ? nul : log;
+    si.hStdInput = nul;
+    const BOOL started = CreateProcessW(nullptr, cmdline.data(), nullptr, nullptr, TRUE,
+                                        flags, env.data(), wd.c_str(), &si, &pi);
+    const DWORD start_error = started ? ERROR_SUCCESS : GetLastError();
     if (log != INVALID_HANDLE_VALUE) CloseHandle(log);
-    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    CloseHandle(nul);
     if (!started) {
-        util::trace("scrcpy CreateProcess failed err=" + std::to_string(GetLastError()));
+        util::trace("scrcpy CreateProcess failed err=" + std::to_string(start_error));
         return false;
     }
     CloseHandle(pi.hThread);
@@ -5805,6 +5948,7 @@ void MaaHubWindow::draw_emu_preview_overlay() {
     if (gui_.button("emu-prev-close", { card.right - 96, card.top + 10, card.right - 16, card.top + 36 },
                     L"关闭画面", 0)) {
         stop_emu_preview();
+        if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
         return;
     }
 
@@ -6175,10 +6319,10 @@ void MaaHubWindow::debug_open_new_exec() {
     fprintf(stderr, "[render] new-exec overlay opened\n");
 }
 
-// 保留参数以兼容既有离屏渲染脚本：AVD 新建流程已移除，这里只切到模拟器页
 void MaaHubWindow::debug_open_new_emu() {
     page_ = "emulators";
-    fprintf(stderr, "[render] emulator page (AVD creation removed)\n");
+    open_new_emu();
+    fprintf(stderr, "[render] new-emulator overlay opened\n");
 }
 
 void MaaHubWindow::merge_log_history(const mj::Value& events) {
@@ -6643,7 +6787,7 @@ bool MaaHubWindow::post_emu_action(const std::string& emu_id, const std::string&
     if (!queued) {
         std::lock_guard<std::mutex> lk(msg_mtx_);
         emu_pending_.erase(emu_id);
-        emu_msg_ = "操作队列已满，请稍后重试";
+        emu_msg_ = busy_text + "失败：操作队列已满，请稍后重试";
     }
     if (hwnd_) PostMessageW(hwnd_, WM_APP_SNAP, 0, 0);
     return queued;

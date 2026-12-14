@@ -36,7 +36,8 @@ REM /GL + /LTCG: whole-program optimization. Verified 2026-11-12 (docs\review-20
 REM identical warning set, byte-equal normalize probe, semantic-equal import + 6 CLI verbs; exe -3.9%.
 REM /GR-: disable RTTI. Verified 2026-11-13 (r19): whole tree has ZERO dynamic_cast/typeid/type_info
 REM usage, no third-party TUs; exe 1463296 -> 1455104 B (-8192 B, -0.56%) with identical gates 2/3/4.
-set CLFLAGS=/nologo /EHsc /std:c++17 /W3 /utf-8 /Fo:%ROOT%\build\ /Fe:%ROOT%\build\MaaHub.exe
+REM Winsock 2 must precede windows.h in each TU for the IPv6 owner-PID table.
+set CLFLAGS=/nologo /FIwinsock2.h /EHsc /std:c++17 /W3 /utf-8 /Fo:%ROOT%\build\ /Fe:%ROOT%\build\MaaHub.exe
 set LINKFLAGS=/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup gdi32.lib user32.lib shell32.lib winhttp.lib advapi32.lib msimg32.lib
 
 if /i "%CONFIG%"=="debug" (

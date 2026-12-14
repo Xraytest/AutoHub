@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 #include <cstdio>
+#include <cstdlib>
 #include <cstdint>
 #include <chrono>
 #include <random>
@@ -432,30 +433,36 @@ inline bool spawn_process(const std::wstring& cmdline, const std::wstring& workd
     return true;
 }
 
-// 构造环境块（在 PATH 前插入目录），返回 "\0\0" 结尾的宽字符串
-inline std::wstring make_env_block(const std::wstring& extra_path_dir) {
-    std::wstring path;
-    wchar_t buf[32768];
-    DWORD n = GetEnvironmentVariableW(L"PATH", buf, 32768);
-    if (n > 0) path.assign(buf, n);
-    std::wstring env = L"PATH=" + extra_path_dir + (path.empty() ? L"" : (L";" + path)) + L"\0";
-    // 只传 PATH 足够（CreateProcess 会用父进程其余环境？不会——传完整块才安全）
-    // 因此这里拷贝整个环境块并替换 PATH
+// Clone the child environment; never change the parent process or the machine.
+inline std::wstring make_env_block(const std::wstring& extra_path_dir,
+                                   const std::wstring& temp_dir = L"",
+                                   const std::wstring& adb_exe = L"") {
     LPWCH old = GetEnvironmentStringsW();
-    std::wstring full;
-    if (old) {
-        for (LPWCH p = old; *p; ) {
-            size_t len = wcslen(p);
-            std::wstring entry(p, len);
-            if (_wcsnicmp(entry.c_str(), L"PATH=", 5) != 0) {
-                full += entry;
-                full += L'\0';
-            }
-            p += len + 1;
+    if (!old) return {};
+    std::vector<std::wstring> entries;
+    std::wstring path;
+    for (LPWCH p = old; *p; p += wcslen(p) + 1) {
+        if (!extra_path_dir.empty() && _wcsnicmp(p, L"PATH=", 5) == 0) {
+            path = p + 5;
+        } else if ((temp_dir.empty() ||
+                    (_wcsnicmp(p, L"TMP=", 4) != 0 && _wcsnicmp(p, L"TEMP=", 5) != 0)) &&
+                   (adb_exe.empty() || _wcsnicmp(p, L"ADB=", 4) != 0)) {
+            entries.emplace_back(p);
         }
-        FreeEnvironmentStringsW(old);
     }
-    full += env;
+    FreeEnvironmentStringsW(old);
+    if (!extra_path_dir.empty())
+        entries.push_back(L"PATH=" + extra_path_dir + (path.empty() ? L"" : L";" + path));
+    if (!temp_dir.empty()) {
+        entries.push_back(L"TEMP=" + temp_dir);
+        entries.push_back(L"TMP=" + temp_dir);
+    }
+    if (!adb_exe.empty()) entries.push_back(L"ADB=" + adb_exe);
+    std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
+        return _wcsicmp(a.c_str(), b.c_str()) < 0;
+    });
+    std::wstring full;
+    for (const auto& entry : entries) { full += entry; full += L'\0'; }
     full += L'\0';
     return full;
 }
@@ -497,13 +504,33 @@ inline std::string today_str() {
     return buf;
 }
 
+inline std::wstring exe_path() {
+    for (DWORD size = MAX_PATH;; size = (std::min)(size * 2, 32768ul)) {
+        std::wstring buf(size, L'\0');
+        const DWORD n = GetModuleFileNameW(nullptr, buf.data(), size);
+        if (!n) break;
+        if (n < size) { buf.resize(n); return buf; }
+        if (size == 32768) break;
+    }
+    return {};
+}
+
 inline std::string exe_dir() {
-    wchar_t buf[MAX_PATH];
-    GetModuleFileNameW(nullptr, buf, MAX_PATH);
-    std::wstring p(buf);
-    size_t pos = p.find_last_of(L"\\/");
-    if (pos != std::wstring::npos) p = p.substr(0, pos);
-    return util::wide_to_utf8(p);
+    const std::wstring p = exe_path();
+    const auto pos = p.find_last_of(L"\\/");
+    return pos == std::wstring::npos ? std::string() : wide_to_utf8(p.substr(0, pos));
+}
+
+inline std::string absolute_path(const std::string& path) {
+    if (path.empty()) return {};
+    const std::wstring input = utf8_to_wide(path);
+    const DWORD size = GetFullPathNameW(input.c_str(), 0, nullptr, nullptr);
+    if (!size) return path;
+    std::wstring buf(size, L'\0');
+    const DWORD n = GetFullPathNameW(input.c_str(), size, buf.data(), nullptr);
+    if (!n || n >= size) return path;
+    buf.resize(n);
+    return wide_to_utf8(buf);
 }
 
 
@@ -551,47 +578,125 @@ inline void ensure_dir(const std::string& path) {
     }
 }
 
-// 所有持久化数据集中放在 exe 同级的 MaaHubData 目录：state / cores / emulators。
-// 旧版本把这三个目录直接放在 exe 同级，首次运行时搬到 MaaHubData 下（同分区是改名，瞬间完成）。
+// Migration is limited to known children of the executable directory. Never
+// replace existing data, follow reparse points, or copy a busy disk/file.
+inline bool ordinary_dir(const std::wstring& path) {
+    const DWORD a = GetFileAttributesW(path.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)
+        && !(a & FILE_ATTRIBUTE_REPARSE_POINT);
+}
+
+inline void migrate_legacy_dir(const std::wstring& src, const std::wstring& dst) {
+    if (!ordinary_dir(src)) return;
+    if (MoveFileExW(src.c_str(), dst.c_str(), 0)) return;
+    CreateDirectoryW(dst.c_str(), nullptr);
+    if (!ordinary_dir(dst)) return;
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((src + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        std::wstring name = fd.cFileName;
+        if (name == L"." || name == L".." || (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+            continue;
+        const auto from = src + L"\\" + name;
+        const auto to = dst + L"\\" + name;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) migrate_legacy_dir(from, to);
+        else MoveFileExW(from.c_str(), to.c_str(), 0);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    RemoveDirectoryW(src.c_str()); // Removes only an empty directory; conflicts remain for inspection.
+}
+
+// An empty or relative fallback is unsafe: callers append filenames directly.
+[[noreturn]] inline void fail_data_dir(const std::wstring& path) {
+    const auto message = L"MaaHub: expected a local, non-reparse data directory: " + path + L"\n";
+    fputs(wide_to_utf8(message).c_str(), stderr);
+    fflush(stderr);
+    OutputDebugStringW(message.c_str());
+    // Do not invoke exception/crash handlers that might write to this directory.
+    std::_Exit(2);
+}
+
+inline void check_data_dir(const std::wstring& path, bool allow_missing = false) {
+    const DWORD a = GetFileAttributesW(path.c_str());
+    if (a == INVALID_FILE_ATTRIBUTES) {
+        const DWORD error = GetLastError();
+        if (allow_missing && error == ERROR_FILE_NOT_FOUND) return;
+    } else if ((a & FILE_ATTRIBUTE_DIRECTORY) && !(a & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        return;
+    }
+    fail_data_dir(path);
+}
+
 inline std::string data_dir() {
     static const std::string dir = [] {
-        const std::string root = exe_dir() + "\\MaaHubData";
-        const std::string old_root = exe_dir();
-        ensure_dir(root);   // 必须先建好目标父目录，否则下面的改名会失败
-        for (const char* sub : { "state", "cores", "emulators" }) {
-            const std::string legacy = old_root + "\\" + sub;
-            const std::string target = root + "\\" + sub;
-            if (!dir_exists(legacy) || dir_exists(target)) continue;
-            if (!MoveFileExW(utf8_to_wide(legacy).c_str(), utf8_to_wide(target).c_str(),
-                             MOVEFILE_COPY_ALLOWED)) {
-                // 整个目录搬不动（有文件被占用）：逐个搬剩余文件，能搬多少算多少
-                WIN32_FIND_DATAW fd{};
-                HANDLE h = FindFirstFileW(utf8_to_wide(legacy + "\\*").c_str(), &fd);
-                if (h != INVALID_HANDLE_VALUE) {
-                    do {
-                        const std::wstring name = fd.cFileName;
-                        if (name == L"." || name == L"..") continue;
-                        const std::string src = legacy + "\\" + util::wide_to_utf8(name);
-                        const std::string dst = target + "\\" + util::wide_to_utf8(name);
-                        if (!dir_exists(dst)) {
-                            MoveFileExW(utf8_to_wide(src).c_str(), utf8_to_wide(dst).c_str(),
-                                        MOVEFILE_COPY_ALLOWED);
-                        }
-                    } while (FindNextFileW(h, &fd));
-                    FindClose(h);
-                }
-            }
+        const std::string base = exe_dir();
+        if (base.empty()) fail_data_dir(L"<executable directory unavailable>");
+        const std::string root = base + "\\MaaHubData";
+        const auto wbase = utf8_to_wide(base);
+        const auto wroot = utf8_to_wide(root);
+        CreateDirectoryW(wroot.c_str(), nullptr);
+        check_data_dir(wroot);
+        // Preflight every managed top-level directory before migrating anything.
+        for (const wchar_t* name : { L"state", L"cores", L"emulators", L"tools", L"runtime" })
+            check_data_dir(wroot + L"\\" + name, true);
+        for (const wchar_t* name : { L"state", L"cores", L"emulators" }) {
+            const auto dst = wroot + L"\\" + name;
+            migrate_legacy_dir(wbase + L"\\" + name, dst);
+            CreateDirectoryW(dst.c_str(), nullptr);
+            check_data_dir(dst);
         }
-        ensure_dir(root);
-        for (const char* sub : { "state", "cores", "emulators" }) {
-            ensure_dir(root + "\\" + sub);
+        const auto old_tools = wbase + L"\\tools";
+        const auto tools = wroot + L"\\tools";
+        // Legacy tools can also contain user tooling. Only move bundled scrcpy.
+        if (ordinary_dir(old_tools) && ordinary_dir(old_tools + L"\\scrcpy")) {
+            CreateDirectoryW(tools.c_str(), nullptr);
+            check_data_dir(tools);
+            migrate_legacy_dir(old_tools + L"\\scrcpy", tools + L"\\scrcpy");
+            RemoveDirectoryW(old_tools.c_str());
         }
+        const auto crash = wbase + L"\\maahub-crash.log";
+        const DWORD a = GetFileAttributesW(crash.c_str());
+        if (a != INVALID_FILE_ATTRIBUTES && !(a & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+            MoveFileExW(crash.c_str(), (wroot + L"\\state\\maahub-crash.log").c_str(), 0);
         return root;
     }();
+    check_data_dir(utf8_to_wide(dir));
     return dir;
 }
 
-inline std::string data_sub(const char* name) { return data_dir() + "\\" + name; }
+inline std::string data_sub(const char* name) {
+    auto path = data_dir() + "\\" + name;
+    check_data_dir(utf8_to_wide(path), true);
+    return path;
+}
+
+inline std::string runtime_dir() {
+    const auto root = utf8_to_wide(data_dir());
+    if (!ordinary_dir(root)) return {};
+    const auto dir = root + L"\\runtime";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return ordinary_dir(dir) ? wide_to_utf8(dir) : std::string();
+}
+
+inline std::string runtime_temp_dir() {
+    const auto root = runtime_dir();
+    if (root.empty()) return {};
+    const auto dir = utf8_to_wide(root + "\\temp");
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return ordinary_dir(dir) ? wide_to_utf8(dir) : std::string();
+}
+
+// IDs supplied in worker config must not introduce path separators, dot
+// components, reserved device names, or an alternate stream.
+inline std::string worker_data_key(const char* kind, const std::string& id) {
+    const auto safe = [](unsigned char ch) {
+        return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+            || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_';
+    };
+    return std::string(kind) + "-" + (!id.empty() && id.size() <= 80 &&
+        std::all_of(id.begin(), id.end(), safe) ? id : "pid-" + std::to_string(GetCurrentProcessId()));
+}
 
 // ---------------- agent 子进程 stdout 排空 ----------------
 // CreatePipe 默认缓冲只有 ~4KB：子进程把 stdout 管道写满后，任何写入都会永久阻塞。
@@ -627,6 +732,13 @@ inline void drain_proc_stdout(ProcHandle& p, const std::string& log_dir, const s
     }).detach();
 }
 
+// OPEN_REPARSE_POINT opens the link itself; inspect the opened handle before writing.
+inline bool ordinary_file_handle(HANDLE file) {
+    BY_HANDLE_FILE_INFORMATION info{};
+    return file != INVALID_HANDLE_VALUE && GetFileInformationByHandle(file, &info) &&
+        !(info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY));
+}
+
 // 收尾排查用：--cli 跑完任务后卡死时，只有日志能指出卡在 shutdown 的哪一步
 inline void trace(const std::string& what) {
     static CRITICAL_SECTION cs = [] {
@@ -634,13 +746,20 @@ inline void trace(const std::string& what) {
         InitializeCriticalSection(&c);
         return c;
     }();
-    ensure_dir(data_sub("state"));
+    const auto state = utf8_to_wide(data_sub("state"));
+    if (!ordinary_dir(state)) return;
+    const auto path = state + L"\\trace.log";
     EnterCriticalSection(&cs);
-    if (FILE* f = fopen((data_sub("state") + "\\trace.log").c_str(), "a")) {
-        fprintf(f, "%.1f pid=%lu tid=%lu %s\n", now_sec(), GetCurrentProcessId(),
-                GetCurrentThreadId(), what.c_str());
-        fclose(f);
+    HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA | FILE_READ_ATTRIBUTES,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                              FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (ordinary_file_handle(file)) {
+        const auto line = std::to_string(now_sec()) + " pid=" + std::to_string(GetCurrentProcessId())
+            + " tid=" + std::to_string(GetCurrentThreadId()) + " " + what + "\r\n";
+        DWORD written = 0;
+        WriteFile(file, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
     }
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
     LeaveCriticalSection(&cs);
 }
 
@@ -738,7 +857,12 @@ inline std::string trim_ascii(const std::string& s) {
 inline bool run_capture(const std::wstring& cmdline, std::string& out, DWORD max_wait_ms = 6000,
                         std::string* err_out = nullptr) {
     ProcHandle p;
-    if (!spawn_process(cmdline, L"", L"", p, err_out != nullptr)) return false;
+    // Capture callers may pass relative input paths (e.g. APKs to install).
+    // Keep their cwd while redirecting GetTempPath/TMP/TEMP for new children.
+    const auto temp = utf8_to_wide(runtime_temp_dir());
+    const auto env = make_env_block(L"", temp);
+    if (data_dir().empty() || !ordinary_dir(temp) || env.empty() ||
+        !spawn_process(cmdline, L"", env, p, err_out != nullptr)) return false;
     if (p.stdin_write) { CloseHandle(p.stdin_write); p.stdin_write = nullptr; }
     char buf[1024];
     const ULONGLONG deadline = GetTickCount64() + max_wait_ms;

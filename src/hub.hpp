@@ -139,16 +139,20 @@ struct ExecutorEntry {
 
 class Hub {
 public:
-    explicit Hub(mj::Value config)
-        : config_(std::move(config)) {
+    explicit Hub(mj::Value config, bool full_runtime = true)
+        : config_(std::move(config)), full_runtime_(full_runtime) {
         std::string state_dir = util::data_sub("state");
         util::ensure_dir(state_dir);
-        accounts_ = std::make_unique<AccountStore>(state_dir);
-        cores_ = std::make_unique<CoreManager>(state_dir,
-                                               CoreManager::default_cores_root());
         emulators_ = std::make_unique<EmulatorManager>(state_dir,
                                                        EmulatorManager::default_emulators_root());
         emulators_->load();
+        if (!full_runtime_) {
+            load_executors(); // Binding and deletion need metadata only, not worker/core setup.
+            return;
+        }
+        accounts_ = std::make_unique<AccountStore>(state_dir);
+        cores_ = std::make_unique<CoreManager>(state_dir,
+                                               CoreManager::default_cores_root());
         settings_ = std::make_unique<SettingsStore>(state_dir);
         load_executors();
         load_task_params();
@@ -158,6 +162,7 @@ public:
     }
 
     ~Hub() {
+        if (!full_runtime_) return;
         // 通知执行线程退出，唤醒调度器，再并行关停 worker（让阻塞中的 RPC 立刻返回）
         util::trace("hub dtor begin");
         stopping_ = true;
@@ -253,10 +258,13 @@ public:
 
         {
             std::lock_guard<std::mutex> lk(mtx_);
-            executors_[e.id] = e;
+            auto staged = executors_;
+            if (!staged.emplace(e.id, e).second) return "";
+            std::string err;
+            if (!persist_executors_locked(staged, err)) return "";
+            executors_.emplace(e.id, e);
         }
-        // 不在这里 spawn：由 start_all() 统一并行启动，避免串行等待拖慢启动
-        save_executors();
+        // 不在这里 spawn：由 start_all() 统一并行启动。
         return e.id;
     }
 
@@ -266,42 +274,22 @@ public:
             std::lock_guard<std::mutex> lk(mtx_);
             auto it = executors_.find(id);
             if (it == executors_.end()) return false;
+            auto staged = executors_;
+            staged.erase(id);
+            std::string err;
+            if (!persist_executors_locked(staged, err)) return false;
             old = it->second.worker;
-            it->second.worker.reset();
             executors_.erase(it);
-            save_executors_locked();
         }
-        // shutdown 会等 worker 线程退出，而 worker 事件回调也要拿 mtx_，必须在锁外调用
+        // Worker 回调需要 mtx_，在锁外关停。
         if (old) old->shutdown();
         CoreManager::remove_tree(cores_->cores_root() + "\\executors\\" + id);
         return true;
     }
 
     bool update_executor(const std::string& id, const mj::Value& patch) {
-        bool emu_changed = false;
-        {
-            std::lock_guard<std::mutex> lk(mtx_);
-            auto it = executors_.find(id);
-            if (it == executors_.end()) return false;
-            if (patch.has("label")) it->second.label = patch.get_str("label", it->second.label);
-            if (patch.has("account_id")) it->second.account_id = patch.get_str("account_id", "");
-            if (patch.has("enabled")) it->second.enabled = patch.get_bool("enabled", true);
-            if (patch.has("emulator_id")) {
-                std::string next_emu = patch.get_str("emulator_id", "");
-                if (next_emu != it->second.emulator_id) {
-                    it->second.emulator_id = next_emu;
-                    emu_changed = true;
-                }
-            }
-            CoreInfo latest = cores_->default_core(it->second.kind);
-            if (!latest.id.empty()) it->second.core_id = latest.id;
-            it->second.config = build_worker_config(it->second);
-            save_executors_locked();
-        }
-        if (emu_changed && worker_of(id)) {
-            restart_worker(id);
-        }
-        return true;
+        std::string err;
+        return update_executor(id, patch, mj::Value::object(), err);
     }
 
     // 模拟器页是单选：替换当前全部绑定，空 executor_id 表示全部解绑。
@@ -311,13 +299,12 @@ public:
                               std::string& err) {
         err.clear();
         std::map<std::string, ExecutorEntry> changes;
+        std::vector<std::string> restart;
         {
             std::lock_guard<std::mutex> lk(mtx_);
             EmulatorInstance inst;
-            if (emu_id.empty() || !emulators_ || !emulators_->get(emu_id, inst)) {
-                err = "模拟器实例不存在: " + emu_id;
-                return false;
-            }
+            if (emu_id.empty()) { err = "请输入模拟器实例 ID"; return false; }
+            if (!emulators_->get_current(emu_id, inst, err)) return false;
             if (!executor_id.empty()) {
                 auto it = executors_.find(executor_id);
                 if (it == executors_.end()) {
@@ -335,9 +322,9 @@ public:
                     changes.emplace(kv.first, entry).first->second.emulator_id.clear();
                 }
             }
-            if (!commit_executor_edits_locked(changes, err)) return false;
+            if (!commit_executor_edits_locked(changes, restart, err)) return false;
         }
-        finish_executor_edits(changes);
+        for (const auto& worker_id : restart) restart_worker(worker_id);
         return true;
     }
 
@@ -350,6 +337,7 @@ public:
             return false;
         }
         std::map<std::string, ExecutorEntry> changes;
+        std::vector<std::string> restart;
         {
             std::lock_guard<std::mutex> lk(mtx_);
             auto it = executors_.find(id);
@@ -383,29 +371,36 @@ public:
             for (const auto& kv : connect_patch.members()) next.connect.set(kv.first, kv.second);
             if (mj::Value::dump(next.to_json()) == mj::Value::dump(it->second.to_json())) return true;
             changes.emplace(id, std::move(next));
-            if (!commit_executor_edits_locked(changes, err)) return false;
+            if (!commit_executor_edits_locked(changes, restart, err)) return false;
         }
-        finish_executor_edits(changes);
+        for (const auto& worker_id : restart) restart_worker(worker_id);
         return true;
     }
 
-    // 删除模拟器后清掉指向它的执行器绑定，避免留下悬空 id
-    void clear_emulator_bindings(const std::string& emu_id) {
-        if (emu_id.empty()) return;
-        std::vector<std::string> touched;
-        {
-            std::lock_guard<std::mutex> lk(mtx_);
-            for (auto& kv : executors_) {
-                if (kv.second.emulator_id != emu_id) continue;
-                kv.second.emulator_id.clear();
-                kv.second.config = build_worker_config(kv.second);
-                touched.push_back(kv.first);
-            }
-            if (!touched.empty()) save_executors_locked();
+    // 不解绑、不改定时。与绑定写入共享本进程锁及跨进程锁。
+    bool remove_emulator(const std::string& id, std::string& err) {
+        err.clear();
+        if (id.empty()) { err = "请输入模拟器实例 ID"; return false; }
+        std::lock_guard<std::mutex> lk(mtx_);
+        ExecutorFileLock disk_lock;
+        if (!disk_lock) { err = "无法锁定执行器配置，请稍后重试"; return false; }
+        auto reject_binding = [&](const ExecutorEntry& e) {
+            if (e.emulator_id != id) return false;
+            err = "模拟器已绑定执行器 " + e.id + "，请先解绑";
+            return true;
+        };
+        for (const auto& kv : executors_) if (reject_binding(kv.second)) return false;
+        std::string bytes;
+        bool exists = false;
+        mj::Value disk;
+        if (!read_executor_file(bytes, exists, disk)) {
+            err = "无法核验磁盘上的执行器绑定，已取消删除";
+            return false;
         }
-        for (const auto& id : touched) {
-            if (worker_of(id)) restart_worker(id);
+        for (const auto& item : disk.items()) {
+            if (reject_binding(ExecutorEntry::from_json(item))) return false;
         }
+        return emulators_->remove(id, err);
     }
 
     void sync_executors_to_latest_core(const std::string& kind) {
@@ -433,13 +428,16 @@ public:
                 std::lock_guard<std::mutex> lk(mtx_);
                 auto it = executors_.find(id);
                 if (it == executors_.end()) continue;
-                it->second.core_id = latest.id;
-                it->second.config = build_worker_config(it->second);
-                it->second.catalog = mj::Value::array();
-                it->second.catalog_ts = 0;
+                auto staged = executors_;
+                auto& next = staged.at(id);
+                next.core_id = latest.id;
+                next.config = build_worker_config(next);
+                next.catalog = mj::Value::array();
+                next.catalog_ts = 0;
+                std::string err;
+                if (persist_executors_locked(staged, err)) it->second = std::move(next);
             }
         }
-        save_executors();
         for (const auto& id : ids) {
             spawn_worker(id);
         }
@@ -454,17 +452,8 @@ public:
 
     // 覆盖某执行器的连接参数（mode / adb_path / touch_mode / mouse_method …）并重启其 worker
     bool update_executor_connect(const std::string& id, const mj::Value& patch) {
-        if (!patch.is_object()) return false;
-        {
-            std::lock_guard<std::mutex> lk(mtx_);
-            auto it = executors_.find(id);
-            if (it == executors_.end()) return false;
-            for (auto& kv : patch.members()) it->second.connect.set(kv.first, kv.second);
-            it->second.config = build_worker_config(it->second);
-            save_executors_locked();
-        }
-        restart_worker(id);
-        return true;
+        std::string err;
+        return update_executor(id, mj::Value::object(), patch, err);
     }
 
     // ================================================================ 执行器操作
@@ -495,25 +484,14 @@ public:
                     log_emu("托管模拟器连接配置已失效，请重新绑定: " + cur.emulator_id);
                     return false;
                 }
-                emulators_->refresh_status();
-                if (!emulators_->get(cur.emulator_id, inst)) {
-                    log_emu("托管模拟器不存在: " + cur.emulator_id);
+                log_emu("正在检查托管模拟器: " + inst.name + " (" + inst.adb_serial() + ")");
+                const auto wait_s = cur.config.get_path_int("connect.emulator_wait_sec", 120);
+                std::string err;
+                if (!emulators_->start(cur.emulator_id, err, (int)std::clamp<int64_t>(wait_s, 30, 300))) {
+                    log_emu("托管模拟器未就绪: " + err);
                     return false;
                 }
-                if (!inst.adb_online) {
-                    log_emu("正在启动托管模拟器: " + inst.name + " (" + inst.adb_serial() + ")");
-                    std::string err;
-                    if (!emulators_->start(cur.emulator_id, err)) {
-                        log_emu("托管模拟器启动失败: " + err);
-                        return false;
-                    }
-                    int64_t wait_s = cur.config.get_path_int("connect.emulator_wait_sec", 120);
-                    if (!emulators_->wait_boot(cur.emulator_id, (int)std::clamp<int64_t>(wait_s, 30, 300), err)) {
-                        log_emu("托管模拟器未就绪: " + err);
-                        return false;
-                    }
-                    log_emu("托管模拟器已就绪: " + inst.adb_serial());
-                }
+                log_emu("托管模拟器已就绪: " + inst.adb_serial());
             }
             std::string mode = cur.config.get_path_str("connect.mode", "win32");
             std::string addr = cur.config.get_path_str("adb.address", "");
@@ -2515,7 +2493,7 @@ private:
     }
 
     // 调用方已持有 sched_mtx_ 时用这个（save_schedules 内部还要加锁，
-    // 持锁调用 = 同线程递归加锁 UB，同 save_executors_locked 的教训）。
+    // 持锁调用会导致同线程递归加锁（未定义行为）。
     // 磁盘 IO 在锁内做：schedules_ 体量小（几十条），换不来多少并发收益。
     void save_schedules_locked() {
         util::write_file(util::data_sub("state") + "\\schedules.json",
@@ -2608,34 +2586,84 @@ private:
                          mj::Value::dump_pretty(v));
     }
 
-    void load_executors() {
-        std::string content;
-        if (!util::read_file(util::data_sub("state") + "\\executors.json", content)) return;
-        mj::Value v;
-        if (!mj::try_parse(content, v)) return;
-        bool healed = false;
-        if (auto* arr = v.find("executors"); arr && arr->is_array()) {
-            for (auto& e : arr->items()) {
-                ExecutorEntry entry = ExecutorEntry::from_json(e);
-                std::string fixed = util::fix_mojibake(entry.label);
-                if (fixed != entry.label) {
-                    entry.label = fixed;
-                    healed = true;
-                }
-                CoreInfo latest = cores_->default_core(entry.kind);
-                if (!latest.id.empty() && entry.core_id != latest.id) {
-                    entry.core_id = latest.id;
-                    healed = true;
-                }
-                entry.config = build_worker_config(entry);
-                executors_[entry.id] = entry;
+    // Lock order: Hub mtx_ -> executor-file mutex -> emulator registry lock.
+    // Use the global namespace so terminal sessions sharing this install serialize too.
+    class ExecutorFileLock {
+    public:
+        ExecutorFileLock() : handle_(CreateMutexW(nullptr, FALSE,
+            (L"Global\\MaaHub_Executors_" + util::instance_key()).c_str())) {
+            if (handle_) {
+                const DWORD result = WaitForSingleObject(handle_, 5000);
+                held_ = result == WAIT_OBJECT_0 || result == WAIT_ABANDONED;
             }
         }
-        if (healed) save_executors_locked();
+        ~ExecutorFileLock() {
+            if (held_) ReleaseMutex(handle_);
+            if (handle_) CloseHandle(handle_);
+        }
+        ExecutorFileLock(const ExecutorFileLock&) = delete;
+        ExecutorFileLock& operator=(const ExecutorFileLock&) = delete;
+        explicit operator bool() const { return held_; }
+    private:
+        HANDLE handle_;
+        bool held_ = false;
+    };
+
+    static std::string executor_file_path() {
+        return util::data_sub("state") + "\\executors.json";
     }
 
-    // 调用方已持有 mtx_ 时用这个：save_executors 内部还会再加一次锁，
-    // 持锁再调用 = 同线程递归加锁（未定义行为，实测直接崩进程）
+    static bool read_executor_file(std::string& bytes, bool& exists, mj::Value& entries) {
+        const auto path = util::utf8_to_wide(executor_file_path());
+        bytes.clear();
+        HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+            OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        exists = file != INVALID_HANDLE_VALUE;
+        if (!exists) {
+            const DWORD err = GetLastError();
+            entries = mj::Value::array();
+            return err == ERROR_FILE_NOT_FOUND;
+        }
+        BY_HANDLE_FILE_INFORMATION info{};
+        bool ok = GetFileInformationByHandle(file, &info) &&
+            !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
+        char buf[4096];
+        while (ok) {
+            DWORD n = 0;
+            ok = ReadFile(file, buf, sizeof(buf), &n, nullptr) != FALSE;
+            if (!ok || !n) break;
+            bytes.append(buf, n);
+        }
+        CloseHandle(file);
+        mj::Value doc;
+        if (!ok || !mj::try_parse(bytes, doc) || !doc.is_object()) return false;
+        const auto* arr = doc.find("executors");
+        if (!arr || !arr->is_array()) return false;
+        for (const auto& entry : arr->items()) {
+            if (!entry.is_object() || entry.get_str("id", "").empty()) return false;
+            if (const auto* binding = entry.find("emulator_id"); binding && !binding->is_string()) return false;
+        }
+        entries = *arr;
+        return true;
+    }
+
+    void load_executors() {
+        ExecutorFileLock disk_lock;
+        mj::Value entries;
+        if (!disk_lock || !read_executor_file(executor_disk_bytes_, executor_disk_exists_, entries)) return;
+        executor_disk_loaded_ = true;
+        for (const auto& e : entries.items()) {
+            ExecutorEntry entry = ExecutorEntry::from_json(e);
+            if (full_runtime_) {
+                entry.label = util::fix_mojibake(entry.label);
+                CoreInfo latest = cores_->default_core(entry.kind);
+                if (!latest.id.empty()) entry.core_id = latest.id;
+                entry.config = build_worker_config(entry);
+            }
+            executors_[entry.id] = entry;
+        }
+    }
+
     // 绑定前置：只有 MAA / MaaEnd 能挂托管模拟器，实例必须真实存在。
     bool validate_emulator_binding_locked(const ExecutorEntry& e, const std::string& emu_id,
                                           std::string& err) const {
@@ -2644,76 +2672,87 @@ private:
             return false;
         }
         EmulatorInstance inst;
-        if (!emulators_ || !emulators_->get(emu_id, inst)) {
-            err = "模拟器实例不存在: " + emu_id;
-            return false;
-        }
-        return true;
+        return emulators_->get_current(emu_id, inst, err);
     }
 
     // 一次性提交：新配置整体写临时文件再原子替换，落盘成功后才改进程内状态。
     // 受影响执行器正在启动中则拒绝，避免半新半旧。
-    bool commit_executor_edits_locked(std::map<std::string, ExecutorEntry>& changes,
-                                      std::string& err) {
+    bool commit_executor_edits_locked(const std::map<std::string, ExecutorEntry>& changes,
+                                      std::vector<std::string>& restart, std::string& err) {
         if (changes.empty()) return true;
         std::map<std::string, ExecutorEntry> staged = executors_;
-        std::vector<std::string> restart;
         for (auto& kv : changes) {
             ExecutorEntry next = kv.second;
-            next.config = build_worker_config(next);
             auto old = staged.find(kv.first);
+            if (!next.emulator_id.empty() &&
+                (old == staged.end() || old->second.emulator_id != next.emulator_id) &&
+                !validate_emulator_binding_locked(next, next.emulator_id, err)) return false;
+            if (full_runtime_) next.config = build_worker_config(next);
             if (old != staged.end() && old->second.worker &&
                 mj::Value::dump(old->second.config) != mj::Value::dump(next.config)) {
                 restart.push_back(kv.first);
             }
             staged[kv.first] = next;
         }
-        mj::Value v = mj::Value::object();
-        mj::Value arr = mj::Value::array();
-        for (auto& kv : staged) arr.push(kv.second.to_json());
-        v.set("executors", std::move(arr));
-        const std::string path = util::data_sub("state") + "\\executors.json";
-        const std::string tmp = path + ".staged";
-        if (!util::write_file(tmp, mj::Value::dump_pretty(v))) {
-            err = "保存执行器配置失败";
-            return false;
-        }
-        if (!MoveFileExW(util::utf8_to_wide(tmp).c_str(), util::utf8_to_wide(path).c_str(),
-                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            DeleteFileW(util::utf8_to_wide(tmp).c_str());
-            err = "提交执行器配置失败";
-            return false;
-        }
+        if (!persist_executors_locked(staged, err)) return false;
         for (auto& kv : changes) {
             auto it = staged.find(kv.first);
             if (it != staged.end()) executors_[kv.first] = it->second;
         }
-        pending_restart_ = std::move(restart);
         return true;
     }
 
-    // 提交完成后按需重启受影响 worker（必须锁外调用）
-    void finish_executor_edits(const std::map<std::string, ExecutorEntry>&) {
-        std::vector<std::string> ids;
-        {
-            std::lock_guard<std::mutex> lk(mtx_);
-            ids.swap(pending_restart_);
+    // Do not overwrite another process's committed changes with a stale snapshot.
+    bool persist_executors_locked(const std::map<std::string, ExecutorEntry>& staged,
+                                  std::string& err) {
+        ExecutorFileLock disk_lock;
+        if (!disk_lock) { err = "无法锁定执行器配置，请稍后重试"; return false; }
+        std::string bytes;
+        bool exists = false;
+        mj::Value entries;
+        if (!executor_disk_loaded_ || !read_executor_file(bytes, exists, entries) ||
+            exists != executor_disk_exists_ || bytes != executor_disk_bytes_) {
+            err = "执行器配置无法核验或已由其他进程修改，请重新打开 MaaHub";
+            return false;
         }
-        for (const auto& id : ids) restart_worker(id);
-    }
-
-    void save_executors_locked() {
-        mj::Value v = mj::Value::object();
-        mj::Value arr = mj::Value::array();
-        for (auto& kv : executors_) arr.push(kv.second.to_json());
-        v.set("executors", std::move(arr));
-        util::write_file(util::data_sub("state") + "\\executors.json",
-                         mj::Value::dump_pretty(v));
-    }
-
-    void save_executors() {
-        std::lock_guard<std::mutex> lk(mtx_);
-        save_executors_locked();
+        // Refresh under the same cross-process lock as remove_emulator().
+        for (const auto& kv : staged) {
+            const auto& id = kv.second.emulator_id;
+            auto old = executors_.find(kv.first);
+            if (id.empty() || (old != executors_.end() && old->second.emulator_id == id)) continue;
+            if (!validate_emulator_binding_locked(kv.second, id, err)) return false;
+        }
+        mj::Value doc = mj::Value::object();
+        if (full_runtime_) {
+            mj::Value arr = mj::Value::array();
+            for (const auto& kv : staged) arr.push(kv.second.to_json());
+            doc.set("executors", std::move(arr));
+        } else {
+            // Only change the binding; preserve unknown fields and other entries.
+            if (!mj::try_parse(bytes, doc)) return false;
+            for (auto& item : doc["executors"].items()) {
+                const auto key = item.get_str("id", "");
+                const auto prev = executors_.find(key);
+                const auto next = staged.find(key);
+                if (prev != executors_.end() && next != staged.end() &&
+                    prev->second.emulator_id != next->second.emulator_id)
+                    item.set("emulator_id", next->second.emulator_id);
+            }
+        }
+        auto next_bytes = mj::Value::dump_pretty(doc);
+        const auto path = executor_file_path();
+        const auto tmp = path + ".staged-" + util::random_hex(16);
+        const auto tmp_w = util::utf8_to_wide(tmp);
+        if (!util::write_file(tmp, next_bytes) ||
+            !MoveFileExW(tmp_w.c_str(), util::utf8_to_wide(path).c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DeleteFileW(tmp_w.c_str());
+            err = "保存执行器配置失败";
+            return false;
+        }
+        executor_disk_bytes_ = std::move(next_bytes);
+        executor_disk_exists_ = true;
+        return true;
     }
 
     // LLM 配置以设置存储为唯一事实来源（UI 保存后立即生效）。
@@ -2761,6 +2800,7 @@ private:
     }
 
     mj::Value config_;
+    const bool full_runtime_;
     std::unique_ptr<AccountStore> accounts_;
     std::unique_ptr<CoreManager> cores_;
     std::unique_ptr<EmulatorManager> emulators_;
@@ -2769,8 +2809,10 @@ private:
     AppSettings llm_proxy_;   // r24：chat 需要复用的代理/凭据快照
 
     mutable std::mutex mtx_;
+    std::string executor_disk_bytes_;
+    bool executor_disk_exists_ = false;
+    bool executor_disk_loaded_ = false;
     std::map<std::string, ExecutorEntry> executors_;
-    std::vector<std::string> pending_restart_;   // 提交后待重启的 worker（受 mtx_ 保护）
 
     std::mutex ev_mtx_;
     std::vector<std::shared_ptr<HubEvent>> events_;

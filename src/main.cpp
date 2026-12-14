@@ -8,12 +8,14 @@
 #endif
 // GDI+ 需要完整 windows.h，不能定义 WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <shellapi.h>
 #include <gdiplus.h>
 #pragma comment(lib, "gdiplus.lib")
 #include <algorithm>
 #include <cstdio>
 #include <iostream>
 #include <atomic>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -83,13 +85,53 @@ static mj::Value load_config(const std::string& path) {
     return v;
 }
 
-static void crash_log(const char* why) {
-    FILE* f = nullptr;
-    fopen_s(&f, "maahub-crash.log", "a");
-    if (f) {
-        fprintf(f, "[%s] %s\n", util::now_str().c_str(), why);
-        fclose(f);
+static void crash_log(const char* why) noexcept {
+    // Do not initialize/migrate the normal data store from an exception handler.
+    // An early failure (including one during migration) must not fall back to CWD.
+    wchar_t path[32768];
+    const DWORD n = GetModuleFileNameW(nullptr, path, _countof(path));
+    if (n == 0 || n >= _countof(path)) return;
+    wchar_t* end = wcsrchr(path, L'\\');
+    if (!end) return;
+    const size_t remaining = _countof(path) - (end - path);
+    if (wcscpy_s(end, remaining, L"\\MaaHubData") != 0) return;
+    struct CrashDirectory {
+        HANDLE h = INVALID_HANDLE_VALUE;
+        ~CrashDirectory() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
+        bool open(const wchar_t* p) noexcept {
+            CreateDirectoryW(p, nullptr);
+            h = CreateFileW(p, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            BY_HANDLE_FILE_INFORMATION info{};
+            return h != INVALID_HANDLE_VALUE && GetFileInformationByHandle(h, &info) &&
+                (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+                !(info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE));
+        }
+    } root, state;
+    if (!root.open(path)) return;
+    if (wcscpy_s(end, remaining, L"\\MaaHubData\\state") != 0) return;
+    if (!state.open(path)) return;
+    if (wcscpy_s(end, remaining, L"\\MaaHubData\\state\\maahub-crash.log") != 0) return;
+    HANDLE file = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              nullptr, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return;
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (GetFileType(file) != FILE_TYPE_DISK || !GetFileInformationByHandle(file, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE))) {
+        CloseHandle(file);
+        return;
     }
+    SYSTEMTIME t{};
+    GetLocalTime(&t);
+    char line[256];
+    const int count = snprintf(line, sizeof(line), "[%04u-%02u-%02u %02u:%02u:%02u] %s\r\n",
+        (unsigned)t.wYear, (unsigned)t.wMonth, (unsigned)t.wDay, (unsigned)t.wHour,
+        (unsigned)t.wMinute, (unsigned)t.wSecond, why);
+    DWORD written = 0;
+    if (count > 0 && static_cast<size_t>(count) < sizeof(line)) {
+        WriteFile(file, line, static_cast<DWORD>(count), &written, nullptr);
+    }
+    CloseHandle(file);
 }
 
 // 子进程模式：加载核心 DLL 查询真实版本
@@ -182,8 +224,36 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
         return cmd.empty() ? 2 : 0;
     }
     if (cmd == "mumu") return MumuCore::cli(args);
-    Hub hub(config);
-    hub.ensure_default_executors();
+    if (cmd == "emulators") {
+        const auto sub = cli_arg(args, 1, "status");
+        if (sub == "help" || sub == "--help" || sub == "-h") {
+            printf("usage: MaaHub --cli emulators status|list|deploy|create|start|stop|restart|delete|install-apk|bind\n"
+                   "  deploy\n  create <endfield|arknights> <name>\n  delete <id> --confirm\n  bind <executor> <emulator|none|->\n");
+            return 0;
+        }
+        if (sub == "deploy" && args.size() != 2) {
+            fprintf(stderr, "usage: MaaHub --cli emulators deploy\n");
+            return 2;
+        }
+        if (sub == "create" && (args.size() != 4 || (args[2] != "endfield" && args[2] != "arknights") ||
+            util::trim_ascii(args[3]).empty() || args[3].rfind("--", 0) == 0)) {
+            fprintf(stderr, "usage: MaaHub --cli emulators create <endfield|arknights> <name>\n");
+            return 2;
+        }
+        if (sub == "delete" && (args.size() != 4 || args[2].empty() ||
+            args[2].rfind("--", 0) == 0 || args[3] != "--confirm")) {
+            fprintf(stderr, "usage: MaaHub --cli emulators delete <id> --confirm\n");
+            return 2;
+        }
+        if (sub == "bind" && (args.size() != 4 || util::trim_ascii(args[2]).empty() ||
+            util::trim_ascii(args[3]).empty() || args[2].rfind("--", 0) == 0 || args[3].rfind("--", 0) == 0)) {
+            fprintf(stderr, "usage: MaaHub --cli emulators bind <executor> <emulator|none|->\n");
+            return 2;
+        }
+    }
+    // Emulator administration must not start the scheduler or provision executors.
+    Hub hub(config, cmd != "emulators");
+    if (cmd != "emulators") hub.ensure_default_executors();
 
     auto execs = hub.executors();
     auto resolve = [&](const std::string& key) -> std::string {
@@ -286,17 +356,24 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
         auto has_flag = [&](const std::string& f) {
             return std::find(args.begin() + 1, args.end(), f) != args.end();
         };
-        auto flag_str = [&](const std::string& name, const std::string& def) -> std::string {
-            std::string eq = name + "=";
-            for (size_t i = 2; i < args.size(); ++i) {
-                if (args[i] == name && i + 1 < args.size()) return args[i + 1];
-                if (args[i].rfind(eq, 0) == 0) return args[i].substr(eq.size());
-            }
-            return def;
-        };
         auto& em = hub.emulators();
-        AppSettings st = hub.app_settings();
 
+        if (sub == "deploy") {
+            std::string err;
+            if (!em.deploy(err)) { fprintf(stderr, "DEPLOY_FAILED %s\n", err.c_str()); return 1; }
+            printf("DEPLOYED\n");
+            return 0;
+        }
+        if (sub == "create") {
+            EmulatorInstance inst;
+            std::string err;
+            if (!em.create(args[2], args[3], inst, err)) {
+                fprintf(stderr, "CREATE_FAILED %s\n", err.c_str());
+                return 1;
+            }
+            printf("CREATED id=%s game=%s\n", inst.id.c_str(), inst.game.c_str());
+            return 0;
+        }
         if (sub == "status" || sub == "list") {
             em.refresh_status();
             EmulatorRuntimeStatus rt = em.runtime_status();
@@ -329,15 +406,11 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
                 return 1;
             }
             std::string err;
-            bool ok = (sub == "restart") ? em.restart(inst.id, err) : em.start(inst.id, err);
-            if (!ok) { printf("START_FAILED %s\n", err.c_str()); return 1; }
-            int wait_s = cli_flag_int(args, "--wait", 0);
-            if (wait_s > 0) {
-                if (!em.wait_boot(inst.id, wait_s, err)) {
-                    printf("BOOT_FAILED %s\n", err.c_str());
-                    return 1;
-                }
-            }
+            const int wait_s = cli_flag_int(args, "--wait", 120);
+            const int timeout = wait_s > 0 ? wait_s : 120;
+            const bool ok = sub == "restart" ? em.restart(inst.id, err, timeout)
+                                               : em.start(inst.id, err, timeout);
+            if (!ok) { fprintf(stderr, "START_FAILED %s\n", err.c_str()); return 1; }
             em.get(inst.id, inst);
             printf("STARTED id=%s state=%s adb=%s online=%d index=%d\n",
                    inst.id.c_str(), inst.state.c_str(), inst.adb_serial().c_str(),
@@ -358,15 +431,12 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
             return 0;
         }
         if (sub == "delete") {
-            std::string key = cli_arg(args, 2);
-            EmulatorInstance inst;
-            if (!em.find_by_key(key, inst)) {
-                printf("emulator not found: %s\n", key.c_str());
+            std::string err;
+            if (!hub.remove_emulator(args[2], err)) {
+                fprintf(stderr, "DELETE_FAILED %s\n", err.c_str());
                 return 1;
             }
-            if (!em.remove(inst.id)) { printf("DELETE_FAILED\n"); return 1; }
-            hub.clear_emulator_bindings(inst.id);
-            printf("DELETED id=%s\n", inst.id.c_str());
+            printf("DELETED id=%s\n", args[2].c_str());
             return 0;
         }
         if (sub == "install-apk") {
@@ -390,7 +460,7 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
             if (eid.empty()) { printf("executor not found: %s\n", cli_arg(args, 2).c_str()); return 1; }
             std::string emu_key = cli_arg(args, 3);
             std::string emu_id;
-            if (!emu_key.empty() && emu_key != "none" && emu_key != "-") {
+            if (emu_key != "none" && emu_key != "-") {
                 EmulatorInstance inst;
                 if (!em.find_by_key(emu_key, inst)) {
                     printf("emulator not found: %s\n", emu_key.c_str());
@@ -400,7 +470,11 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
             }
             mj::Value patch = mj::Value::object();
             patch.set("emulator_id", emu_id);
-            if (!hub.update_executor(eid, patch)) { printf("BIND_FAILED\n"); return 1; }
+            std::string err;
+            if (!hub.update_executor(eid, patch, mj::Value::object(), err)) {
+                fprintf(stderr, "BIND_FAILED %s\n", err.c_str());
+                return 1;
+            }
             printf("BOUND exec=%s emulator=%s\n", eid.c_str(), emu_id.empty() ? "none" : emu_id.c_str());
             return 0;
         }
@@ -812,23 +886,37 @@ static void attach_parent_console_if_needed() {
     setvbuf(stdout, nullptr, _IONBF, 0);
 }
 
-int main(int argc, char** argv) {
-    if (argc >= 2 && std::string(argv[1]) == "--mumu-display") {
+int main() {
+    std::set_terminate([] {
+        crash_log("std::terminate (uncaught exception)");
+        abort();
+    });
+    // Keep mainCRTStartup, but do not use the CRT’s ANSI argv. Decode the
+    // original Windows arguments once, then own the UTF-8 strings until exit.
+    int argc = 0;
+    std::vector<std::string> argv;
+    {
+        std::unique_ptr<LPWSTR, decltype(&LocalFree)> wide(
+            CommandLineToArgvW(GetCommandLineW(), &argc), &LocalFree);
+        if (!wide) {
+            fprintf(stderr, "Failed to parse Windows command line\n");
+            return 2;
+        }
+        argv.reserve(argc);
+        for (int i = 0; i < argc; ++i) argv.push_back(util::wide_to_utf8(wide.get()[i]));
+    }
+    if (argc >= 2 && argv[1] == "--mumu-display") {
         if (argc != 6) return 2;
         const std::string idx = argv[3], parent = argv[4];
         if (idx.empty() || idx.size() > 3 || parent.empty() || parent.size() > 10 ||
             (idx + parent).find_first_not_of("0123456789") != std::string::npos) return 2;
-        return serve_mumu_display(argv[2], atoi(argv[3]), strtoul(argv[4], nullptr, 10), argv[5]);
+        return serve_mumu_display(argv[2], atoi(argv[3].c_str()), strtoul(argv[4].c_str(), nullptr, 10), argv[5]);
     }
     // GDI+ 是 GUI/离屏渲染才需要的依赖：以前在入口无条件 Startup 且从不 Shutdown，
     // --worker/--cli/--core-version 纯控制台进程也跟着加载 gdiplus（r24 修）。
     bool gdiplus_ready = false;
 
     setvbuf(stdout, nullptr, _IONBF, 0);
-    std::set_terminate([] {
-        crash_log("std::terminate (uncaught exception in thread)");
-        abort();
-    });
 
     std::string config_path;
     bool check_only = false;
@@ -874,7 +962,7 @@ std::string open_preview_id; // --emu-preview <id>：启动后直接打开该实
             if (i + 1 < argc && argv[i + 1][0] != '-') dump_task = argv[++i];
         }
         else if (a == "--dump-size" && i + 1 < argc) {
-            sscanf(argv[++i], "%dx%d", &dump_w, &dump_h);
+            sscanf(argv[++i].c_str(), "%dx%d", &dump_w, &dump_h);
         }
         else if (a == "--dump-update-demo") {
             dump_update_demo = true;   // 注入一条假更新结果，核对「更新检查」面板排版

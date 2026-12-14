@@ -443,11 +443,15 @@ public:
     // ---------------------------------------------------------------- 版本探测
     // 子进程加载 DLL 查询真实版本（MaaCore Ver / MaaEnd Core Ver），失败返回空串
     static std::string probe_dll_version(const std::string& kind, const std::string& path) {
-        wchar_t exe[MAX_PATH];
-        GetModuleFileNameW(nullptr, exe, MAX_PATH);
-        std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --core-version "
+        const auto exe = util::exe_path();
+        if (exe.empty()) return {};
+        const auto wd = util::utf8_to_wide(util::runtime_dir());
+        const auto temp = util::utf8_to_wide(util::runtime_temp_dir());
+        auto env = util::make_env_block(L"", temp);
+        if (wd.empty() || temp.empty() || env.empty()) return {};
+        std::wstring cmd = L"\"" + exe + L"\" --core-version "
                            + util::utf8_to_wide(kind) + L" \""
-                           + util::utf8_to_wide(path) + L"\"";
+                           + util::utf8_to_wide(util::absolute_path(path)) + L"\"";
         SECURITY_ATTRIBUTES sa{};
         sa.nLength = sizeof(sa);
         sa.bInheritHandle = TRUE;
@@ -464,7 +468,8 @@ public:
             std::vector<wchar_t> cmdv(cmd.begin(), cmd.end());
             cmdv.push_back(L'\0');
             if (CreateProcessW(nullptr, cmdv.data(), nullptr, nullptr, TRUE,
-                               CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+                               CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, env.data(),
+                               wd.c_str(), &si, &pi)) {
                 CloseHandle(wp);
                 wp = nullptr;
                 std::string out;
@@ -694,8 +699,12 @@ public:
     static bool extract_zip(const std::string& zip_path, const std::string& out_dir,
                             DWORD timeout_ms = 600000) {
         util::ensure_dir(out_dir);
-        std::wstring cmd = L"tar.exe -xf \"" + util::utf8_to_wide(zip_path) + L"\" -C \""
-                           + util::utf8_to_wide(out_dir) + L"\"";
+        const auto wd = util::utf8_to_wide(util::runtime_dir());
+        const auto temp = util::utf8_to_wide(util::runtime_temp_dir());
+        auto env = util::make_env_block(L"", temp);
+        if (wd.empty() || temp.empty() || env.empty()) return false;
+        std::wstring cmd = L"tar.exe -xf \"" + util::utf8_to_wide(util::absolute_path(zip_path)) + L"\" -C \""
+                           + util::utf8_to_wide(util::absolute_path(out_dir)) + L"\"";
         STARTUPINFOW si{};
         si.cb = sizeof(si);
         si.dwFlags = STARTF_USESHOWWINDOW;
@@ -704,7 +713,8 @@ public:
         std::vector<wchar_t> cmdv(cmd.begin(), cmd.end());
         cmdv.push_back(L'\0');
         if (!CreateProcessW(nullptr, cmdv.data(), nullptr, nullptr, FALSE,
-                            CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+                            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, env.data(),
+                            wd.c_str(), &si, &pi)) {
             return false;
         }
         DWORD wr = WaitForSingleObject(pi.hProcess, timeout_ms);
@@ -986,6 +996,25 @@ private:
             for (auto& c : arr->items()) {
                 CoreInfo ci = CoreInfo::from_json(c);
                 if (ci.name != c.get_str("name", "")) healed = true;
+                // Only heal the specific prefix used by our old install layout.
+                // Do not touch external imports or a still usable legacy path.
+                const auto old_root = util::utf8_to_wide(util::exe_dir() + "\\cores\\");
+                auto old_path = util::utf8_to_wide(ci.path);
+                std::replace(old_path.begin(), old_path.end(), L'/', L'\\');
+                if (old_path.size() > old_root.size() &&
+                    _wcsnicmp(old_path.c_str(), old_root.c_str(), old_root.size()) == 0 &&
+                    !valid_core_dir(ci.kind, ci.path)) {
+                    const auto suffix = old_path.substr(old_root.size());
+                    const auto new_root = util::utf8_to_wide(cores_root_ + "\\");
+                    const auto candidate = util::absolute_path(util::wide_to_utf8(new_root + suffix));
+                    const auto wide_candidate = util::utf8_to_wide(candidate);
+                    if (wide_candidate.size() > new_root.size() &&
+                        _wcsnicmp(wide_candidate.c_str(), new_root.c_str(), new_root.size()) == 0 &&
+                        valid_core_dir(ci.kind, candidate)) {
+                        ci.path = candidate;
+                        healed = true;
+                    }
+                }
                 cores_.push_back(std::move(ci));
             }
         }

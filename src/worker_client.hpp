@@ -10,6 +10,7 @@
 
 #include "adapters/adapter.hpp"
 #include "json.hpp"
+#include "worker_paths.hpp"
 #include "util.hpp"
 
 namespace hub {
@@ -27,16 +28,22 @@ public:
     ~WorkerClient() { shutdown(); }
 
     bool start() {
-        std::string exe_d = util::exe_dir();
-        std::string exe = exe_d + "\\MaaHub.exe";
-        // 配置通过首条 stdin JSON 下发，避免命令行 32K 上限及在进程列表中暴露配置/账号信息
-        std::wstring cmd = L"\"" + util::utf8_to_wide(exe) + L"\" --worker "
+        const auto exe = util::exe_path();
+        if (exe.empty()) return false;
+        // Resolve legacy relative inputs in the previous worker cwd, before changing cwd.
+        const auto exe_d = util::exe_dir();
+        const auto parent_d = util::parent_dir(exe_d);
+        const auto base = util::dir_exists(parent_d + "\\src") ? parent_d : exe_d;
+        cfg_ = util::resolve_worker_paths(std::move(cfg_), base);
+        const auto workdir = util::utf8_to_wide(util::runtime_dir());
+        const auto temp_dir = util::utf8_to_wide(util::runtime_temp_dir());
+        const auto env = util::make_env_block(L"", temp_dir);
+        if (util::data_dir().empty() || !util::ordinary_dir(workdir) ||
+            !util::ordinary_dir(temp_dir) || env.empty()) return false;
+        // Config is sent as the first stdin JSON line, not via the command line.
+        std::wstring cmd = L"\"" + exe + L"\" --worker "
                            + util::utf8_to_wide(kind_) + L" --stdin-cfg";
-        // 开发布局（build\MaaHub.exe）沿用项目根目录；安装/便携布局使用 exe 所在目录
-        std::string parent_d = util::parent_dir(exe_d);
-        std::string wd = util::dir_exists(parent_d + "\\src") ? parent_d : exe_d;
-        std::wstring workdir = util::utf8_to_wide(wd);
-        if (!util::spawn_process(cmd, workdir, L"", proc_)) {
+        if (!util::spawn_process(cmd, workdir, env, proc_)) {
             return false;
         }
         reader_exited_ = false;

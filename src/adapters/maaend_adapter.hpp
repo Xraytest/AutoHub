@@ -737,7 +737,7 @@ public:
         };
         st_.log_state = "rejected";
         {
-            std::string log_dir = st_.install_dir + "\\debug\\maahub-cpp";
+            std::string log_dir = worker_log_dir() + "\\framework";
             util::ensure_dir(log_dir);
             // LogDir 期望 UTF-8 char*。之前传 wchar_t* 会被当窄字符串在第一个 NUL
             // 截断成 "C"，框架只在 CWD 下建出个空目录 "C"，核心日志永远不落盘。
@@ -890,7 +890,7 @@ public:
                     if (slash != std::string::npos) stem = stem.substr(slash + 1);
                     if (stem.size() > 4 && stem.compare(stem.size() - 4, 4, ".exe") == 0)
                         stem.resize(stem.size() - 4);
-                    util::drain_proc_stdout(proc, st_.install_dir + "\\debug", stem);
+                    util::drain_proc_stdout(proc, worker_log_dir(), stem);
                 }
                 {
                     std::lock_guard<std::mutex> lk(proc_mtx_);
@@ -1306,6 +1306,11 @@ public:
         if (w != WAIT_OBJECT_0) { err = "pretask timeout"; return false; }
         if (code != 0) { err = "pretask exit=" + std::to_string((int)code); return false; }
         return true;
+    }
+
+    std::string worker_log_dir() const {
+        return util::data_sub("state") + "\\worker-logs\\"
+            + util::worker_data_key("maaend", cfg_.get_str("exec_id", ""));
     }
 
     // 任务序列的第一段：游戏没起来才按 pretask 拉起。

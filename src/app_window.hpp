@@ -220,6 +220,9 @@ private:
     void page_executors(RECT content);
     void page_cores(RECT content);
     void page_emulators(RECT content);
+    void draw_emu_management_overlay(RECT client);
+    void open_new_emu();
+    bool queue_emu_management(bool create, std::string game = {}, std::string name = {});
     void draw_emu_preview_overlay();
     void start_emu_preview(const std::string& id);
     void stop_emu_preview();
@@ -482,7 +485,12 @@ private:
     std::string action_now_;
     int edit_save_state_ = 0;   // 0=无 1=成功 2=失败
     std::string edit_save_err_;
+    std::string emu_management_pending_;  // msg_mtx_
+    bool show_new_emu_ = false;
+    int new_emu_game_ = 0;
+    std::string new_emu_name_;
     std::string emu_confirm_del_;
+    std::string emu_confirm_name_;
     double last_emu_refresh_ = 0.0;
 
     // 模拟器画面预览：关闭只收起预览，模拟器继续在后台运行
