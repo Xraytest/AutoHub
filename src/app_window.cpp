@@ -2414,6 +2414,10 @@ void MaaHubWindow::draw_log_column(RECT area, const std::string& id, const std::
                 : (cat == "warning" || cat == "connection") ? gui_.theme.warn
                 : gui_.theme.text;
 
+        if (e.get_str("source", "") == "hub" && Hub::maa_panel_task(task)) {
+            out_text = tname + "：" + what;
+            return true;
+        }
         // 过滤官方界面不直接刷屏的底层探测信息
         if (what == "ConnectToRemote" || what == "TouchMode" || what == "ScreencapMethod"
             || what == "SupportedResolution" || what == "Screenshot"
@@ -2915,6 +2919,8 @@ void MaaHubWindow::page_executor(RECT content) {
         if (al != task_alias_.end() && !al->second.empty()) {
             label = gui::widen(al->second);
         }
+        if (kind == "maa" && type == "DepotMaintain")
+            label += L"（未支持）";
         // 齿轮始终保留在右端；hover 时复制/重命名/删除出现在齿轮左侧。
         // 任务名在 hover 时收窄，避免文字与操作按钮重叠。
         const int ACT_W = 66;                    // 3 × 22
@@ -3136,7 +3142,26 @@ void MaaHubWindow::page_executor(RECT content) {
             for (const char* key : { "mumu_extras", "mumu_bridge", "ld_extras", "ld_manual_index" })
                 gui_.set_control_disabled((id + ":StartUp:" + key).c_str(), true);
         }
-        draw_task_panel(pctx, &specs);
+        if (kind == "maa" && sel_type == "UserDataUpdate") {
+            gui_.text_clipped({ rx, pctx.y, right_col.right, pctx.y + 20 },
+                              L"与队列中的识别任务合并，不重复执行",
+                              gui_.theme.dim, gui_.font_small);
+            pctx.y += 22;
+            gui_.text_clipped({ rx, pctx.y, right_col.right, pctx.y + 20 },
+                              L"触发间隔须为 0，否则跳过更新",
+                              gui_.theme.warn, gui_.font_small);
+            pctx.y += 22;
+            // 副本也使用专用面板；保留完整 key 区分控件与配置。
+            panel_user_data_update(pctx);
+        } else {
+            if (kind == "maa" && sel_type == "DepotMaintain") {
+                gui_.text_clipped({ rx, pctx.y, right_col.right, pctx.y + 20 },
+                                  L"库存保持暂未支持，运行时跳过",
+                                  gui_.theme.warn, gui_.font_small);
+                pctx.y += 22;
+            }
+            draw_task_panel(pctx, &specs);
+        }
         // 面板三态与任务勾选共用同一规则：Once 只覆盖本次运行，原始 bool 不得变 false。
         for (auto& kv : ui.params) {
             if (kv.first.rfind("__once_", 0) != 0 || !kv.second.as_bool(false)) continue;
@@ -7274,7 +7299,11 @@ void MaaHubWindow::launch_ui_sequence(const std::string& id,
         set_notice("\u6ca1\u6709\u53ef\u8fd0\u884c\u7684\u5df2\u52fe\u9009\u4efb\u52a1");
         return;
     }
-    apply_startup_connect(id);
+    const bool has_panel = kind_of(id) == "maa" && std::any_of(steps.begin(), steps.end(),
+        [](const auto& step) { return Hub::maa_panel_task(step.first); });
+    const bool all_skipped = has_panel && std::all_of(steps.begin(), steps.end(),
+        [](const auto& step) { return Hub::maa_panel_skip_reason(step.first, step.second) != nullptr; });
+    if (!all_skipped) apply_startup_connect(id);
     mj::Value pa = post_action_copy(id);
     int count = (int)steps.size();
     auto alive = alive_;
@@ -7301,7 +7330,10 @@ void MaaHubWindow::launch_ui_sequence(const std::string& id,
                 }, "\u6e05\u7406\u5b8c\u6210\u540e\u52a8\u4f5c");
             }
         });
-    if (started) {
+    if (started && has_panel) {
+        set_notice(all_skipped ? "未执行：所选任务均已跳过，请查看执行器日志"
+                               : "队列已提交，识别与跳过详情见执行器日志");
+    } else if (started) {
         set_notice(std::string(label_notice) + " (" + std::to_string(count) + " \u4e2a\u4efb\u52a1)");
     } else {
         set_notice("\u5f53\u524d\u6267\u884c\u5668\u6b63\u5728\u8fd0\u884c\u4e2d");

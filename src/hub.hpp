@@ -27,6 +27,7 @@
 #include "settings.hpp"
 #include "util.hpp"
 #include "worker_client.hpp"
+#include "maa_login.hpp"
 
 namespace hub {
 
@@ -657,6 +658,72 @@ public:
         return out;
     }
 
+    // 仅这两个复合项不是 MaaCore 的任务类型。其它类型由已安装核心决定。
+    static bool maa_panel_task(const std::string& name) {
+        const auto base = task_base_name(name);
+        return base == "UserDataUpdate" || base == "DepotMaintain";
+    }
+
+    // nullptr 表示可执行（含可展开的更新数据）。与面板一样，未勾选即关闭。
+    static const char* maa_panel_skip_reason(const std::string& task, const mj::Value& params) {
+        if (!maa_panel_task(task)) return nullptr;
+        if (task_base_name(task) != "UserDataUpdate") return "暂未支持，已跳过";
+        const auto p = resolve_once_params(params);
+        if (const auto* interval = p.find("trigger_interval"); interval && interval->as_double(-1) != 0)
+            return "暂不支持触发间隔，已跳过；请将间隔设为 0";
+        if (!p.get_bool("update_oper_box", false) && !p.get_bool("update_depot", false))
+            return "未勾选干员或仓库识别，已跳过";
+        return nullptr;
+    }
+
+    struct MaaPanelNotice {
+        std::string exec_id, task, message;
+        bool skipped;
+    };
+
+    // 只改本次执行副本。先保留显式识别的位置与参数，再在复合项原位补缺。
+    static std::vector<MaaPanelNotice> expand_maa_steps(std::vector<PlanStep>& steps) {
+        if (std::none_of(steps.begin(), steps.end(), [](const PlanStep& s) {
+                return s.kind == "maa" && maa_panel_task(s.task);
+            })) return {};
+        std::set<std::pair<std::string, std::string>> scans;
+        for (auto& s : steps) {
+            if (s.kind != "maa") continue;
+            s.task = task_base_name(s.task);
+            if (s.task == "OperBox" || s.task == "Depot") scans.emplace(s.exec_id, s.task);
+        }
+        std::vector<MaaPanelNotice> notices;
+        std::vector<PlanStep> out;
+        out.reserve(steps.size());
+        for (auto& s : steps) {
+            if (s.kind != "maa" || !maa_panel_task(s.task)) {
+                out.push_back(std::move(s));
+                continue;
+            }
+            if (const char* why = maa_panel_skip_reason(s.task, s.params)) {
+                const auto p = resolve_once_params(s.params);
+                bool covered = s.task == "UserDataUpdate" && !p.get_bool("update_depot", false)
+                    && !p.get_bool("update_oper_box", false) && (!p.has("trigger_interval") || p.find("trigger_interval")->as_double(-1) == 0)
+                    && scans.count({s.exec_id, "Depot"}) && scans.count({s.exec_id, "OperBox"});
+                notices.push_back({s.exec_id, s.task, covered ? "无额外子项，沿用已选识别任务" : why, !covered});
+                continue;
+            }
+            const auto p = resolve_once_params(s.params);
+            auto add = [&](const char* name) {
+                if (!scans.emplace(s.exec_id, name).second) return;
+                PlanStep child = s;
+                child.task = name;
+                child.params = mj::Value::object();
+                out.push_back(std::move(child));
+            };
+            if (p.get_bool("update_oper_box", false)) add("OperBox");
+            if (p.get_bool("update_depot", false)) add("Depot");
+            notices.push_back({s.exec_id, s.task, "已合并到识别队列，以识别结果为准", false});
+        }
+        steps.swap(out);
+        return notices;
+    }
+
     // 把 UI 面板的辅助键转换为 MaaCore/MaaEnd 真实参数名
     // （面板用更友好的键，下发前在此归一化）
     static mj::Value normalize_task_params(const std::string& kind,
@@ -960,13 +1027,21 @@ public:
         auto w = worker_of(id);
         if (!w) return 0;
         ExecutorEntry e;
-        get_executor(id, e);
+        if (!get_executor(id, e)) return 0;
+        mj::Value catalog;
+        if (e.kind == "maa") {
+            catalog = executor_catalog(id);
+            if (maa_panel_task(task)) {
+                util::trace("[exec] rejected unsupported MAA task: " + id + " " + task);
+                return 0;
+            }
+        }
         Account acc;
         bool has_acc = false;
         if (!e.account_id.empty()) has_acc = accounts_->get(e.account_id, acc);
         static const std::vector<std::string> aware_tasks = { "StartUp", "CloseDown", "AccountSwitch" };
         bool is_aware = std::find(aware_tasks.begin(), aware_tasks.end(), task) != aware_tasks.end();
-        mj::Value filled = e.kind == "maa" ? fill_defaults(executor_catalog(id), task, params)
+        mj::Value filled = e.kind == "maa" ? fill_defaults(catalog, task, params)
                                            : params;
         mj::Value normalized = normalize_task_params(e.kind, task, filled);
         bool allow_acc = !(e.kind == "maa" && task == "StartUp"
@@ -1307,7 +1382,7 @@ public:
         }
         stop_flag_ = false;
         exec_worker(plan);   // 同步：CLI 直接等整串跑完
-        std::string status = "done";
+        std::string status = "failed";
         {
             std::lock_guard<std::mutex> lk(plans_mtx_);
             auto it = std::find_if(plans_.begin(), plans_.end(), [&](const Plan& p) { return p.id == plan.id; });
@@ -1360,11 +1435,7 @@ public:
                          on_done = std::move(on_done), done_flag]() mutable {
             std::string status = "failed";
             try {
-                if (auto_reload) {
-                    restart_worker(exec_id);
-                    connect_executor(exec_id);
-                }
-                exec_worker(plan);
+                exec_worker(plan, auto_reload);
                 {
                     std::lock_guard<std::mutex> lk(plans_mtx_);
                     auto it = std::find_if(plans_.begin(), plans_.end(),
@@ -2113,7 +2184,7 @@ private:
         return chain;
     }
 
-    void exec_worker(Plan plan) {
+    void exec_worker(Plan plan, bool auto_reload = false) {
         std::string status = "done";
         std::string fail_reason;
         bool had_step_error = false;
@@ -2130,8 +2201,34 @@ private:
         held_locks.reserve(dev_locks.size());
         for (auto& kv : dev_locks) held_locks.emplace_back(*kv.second);
 
+        // 手动、定时、启动及计划统一在连接前展开；跳过项不能算作成功。
+        const auto notices = expand_maa_steps(plan.steps);
+        for (const auto& note : notices) set_task_result(note.exec_id, note.task, "");
+        for (const auto& note : notices) {
+            AdapterEvent ev;
+            ev.app = "maa";
+            ev.source = "hub";
+            ev.category = note.skipped ? "warning" : "info";
+            ev.task = note.task;
+            ev.what = note.message;
+            on_worker_event(note.exec_id, ev);
+            util::trace("[exec] " + note.exec_id + " " + note.task + ": " + note.message);
+            if (note.skipped) {
+                set_task_result(note.exec_id, note.task, "skipped");
+                had_step_error = true;
+                if (!fail_reason.empty()) fail_reason += "; ";
+                fail_reason += note.task + ": " + note.message;
+            }
+        }
+        if (auto_reload && !plan.steps.empty()) {
+            const auto& id = plan.steps.front().exec_id;
+            restart_worker(id);
+            connect_executor(id);
+        }
         std::set<std::string> prepared;   // 每个执行器整串只准备一次
-        for (auto& step : plan.steps) {
+        std::set<std::string> recovered_login;
+        for (size_t index=0; index<plan.steps.size(); ++index) {
+            auto& step = plan.steps[index];
             if (stop_flag_ || stopping_ || is_exec_stopped(step.exec_id)) {
                 status = "stopped";
                 break;
@@ -2169,6 +2266,25 @@ private:
                 }
             }
 
+            // 失效会话会在成功步骤之后掉回唤醒页。只重跑用户已选的 StartUp，
+            // 不重放已完成的消费类步骤；再次掉线时停止队列，避免整串误操作。
+            if (cur_exec.kind=="maa" && !cur_exec.emulator_id.empty() && step.task!="StartUp" && step.task!="CloseDown") {
+                auto before=plan.steps.begin()+index;
+                auto startup=std::find_if(plan.steps.begin(),before,[&](const auto& s){return s.exec_id==step.exec_id && s.task=="StartUp";});
+                if (startup!=before && maa_login::at_login(cur_exec.config)) {
+                    if (!recovered_login.insert(step.exec_id).second) {
+                        fail_reason="会话再次退回开始唤醒，已停止剩余任务";
+                        util::trace("[exec] " + fail_reason);
+                        status="failed";
+                        break;
+                    }
+                    PlanStep retry=*startup;
+                    util::trace("[exec] session expired; retry selected StartUp before " + step.task);
+                    plan.steps.insert(before,std::move(retry));
+                    --index; // startup!=before implies index>0
+                    continue;
+                }
+            }
             // Fight 多关卡落地（2026-11-23）：UI 的 use_alternate_stage / candidate_stages /
             // stage_reset_mode 此前只存不消费，活动关过期（TL-4 实锤）后整步连败。
             // 派发时把关卡策略解析成有序尝试链，导航失败降级到下一关再跑。

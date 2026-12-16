@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <memory>
 #include <set>
+#include <sstream>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -119,6 +120,63 @@ struct EmulatorInstance {
         return e;
     }
 };
+
+namespace emulator_detail {
+struct AdbDevices {
+    bool listed = false;
+    std::map<std::string, std::string> states;
+
+    void parse(const std::string& out) {
+        std::istringstream lines(out);
+        for (std::string line; std::getline(lines, line);) {
+            line = util::trim_ascii(line);
+            if (line == "List of devices attached") listed = true;
+            const auto tab = line.find('\t');
+            if (listed && tab != std::string::npos) states[line.substr(0, tab)] = line.substr(tab + 1);
+        }
+    }
+};
+
+// One attempt per refresh, with a per-listener cooldown across refreshes.
+struct AdbRetry {
+    DWORD pid = 0;
+    ULONGLONG next = 0;
+    bool claim(DWORD owner, ULONGLONG now) {
+        if (pid == owner && now < next) return false;
+        pid = owner;
+        next = now + 30000;
+        return true;
+    }
+};
+
+// The VM has already passed open_vm and state. Never start/stop a VM from a snapshot.
+template<class Core, class Claim>
+void refresh_adb(EmulatorInstance& item, const Core& core, const std::string& status,
+                 const AdbDevices& devices, Claim claim) {
+    item.state = "starting";
+    item.adb_online = false;
+    item.last_error.clear();
+    if (status != "running") return;
+    const DWORD pid = core.listener();
+    if (!pid || pid == MAXDWORD || !core.owns(pid)) return;
+
+    const auto it = devices.states.find(core.addr);
+    if (it == devices.states.end() || it->second != "device") {
+        item.last_error = "模拟器已运行，ADB 未连接";
+        if (!devices.listed || (it != devices.states.end() && it->second != "offline")) return;
+        typename Core::VmLock vm(core.uuid);
+        if (!vm.acquired || !claim(pid) || core.listener() != pid || !core.owns(pid)) return;
+        // adb connect can exit successfully even when the connection failed.
+        std::string out;
+        if (!core.run(core.adb, "connect " + core.addr, out, 600) ||
+            !core.run(core.adb, "-s " + core.addr + " get-state", out, 400) ||
+            out != "device" || core.listener() != pid || !core.owns(pid)) return;
+    }
+    item.adb_online = true;
+    item.state = "running";
+    item.last_error.clear();
+}
+} // namespace emulator_detail
 
 class EmulatorManager {
 public:
@@ -370,26 +428,18 @@ public:
             std::string err;
             if (!reload_locked(err)) return;
             snap = instances_;
+            // Rotate only the private snapshot so a persistently offline VM cannot starve others.
+            if (!snap.empty()) std::rotate(snap.begin(), snap.begin() + refresh_cursor_++ % snap.size(), snap.end());
         }
         if (snap.empty()) return;
 
-        std::map<std::string, std::string> adb_states;
+        emulator_detail::AdbDevices devices;
         if (util::file_exists(adb_path())) {
             std::string out;
-            if (util::run_capture(L"\"" + util::utf8_to_wide(adb_path()) + L"\" devices", out, 5000)) {
-                size_t pos = 0;
-                while (pos < out.size()) {
-                    size_t nl = out.find('\n', pos);
-                    std::string line = util::trim_ascii(out.substr(pos, nl == std::string::npos
-                                                                   ? std::string::npos : nl - pos));
-                    pos = (nl == std::string::npos) ? out.size() : nl + 1;
-                    size_t tab = line.find('\t');
-                    if (tab == std::string::npos) continue;
-                    adb_states[line.substr(0, tab)] = line.substr(tab + 1);
-                }
-            }
+            if (MumuCore::run(adb_path(), "devices", out, 5000)) devices.parse(out);
         }
 
+        bool tried = false;
         for (auto& item : snap) {
             MumuCore core;
             std::string status, why;
@@ -404,11 +454,13 @@ public:
                 item.state = "running";  // Keep the GUI Stop action available.
                 item.last_error = "VM 已异常退出 (aborted)，请先停止";
             } else if (status == "running" || status == "starting") {
-                const auto it = adb_states.find(item.adb_serial());
-                const DWORD pid = status == "running" ? core.listener() : 0;
-                item.adb_online = pid && pid != MAXDWORD && core.owns(pid) &&
-                                  it != adb_states.end() && it->second == "device";
-                item.state = item.adb_online ? "running" : "starting";
+                emulator_detail::refresh_adb(item, core, status, devices, [&](DWORD pid) {
+                    // Periodic refresh runs on the backend. Never add ADB waits on the UI thread.
+                    if (tried || (GetCurrentThreadId() == creator_thread_ && IsGUIThread(FALSE))) return false;
+                    std::lock_guard<std::mutex> lk(mtx_);
+                    tried = adb_retry_[item.index].claim(pid, GetTickCount64());
+                    return tried;
+                });
             } else {
                 item.state = "error";
                 item.last_error = "MuMu VM state: " + status;
@@ -693,6 +745,9 @@ private:
     std::string dir_;
     std::string root_;
     mutable std::mutex mtx_;
+    const DWORD creator_thread_ = GetCurrentThreadId();
+    size_t refresh_cursor_ = 0;
+    emulator_detail::AdbRetry adb_retry_[kMaxInstances]{};
     std::vector<EmulatorInstance> instances_;
 };
 
