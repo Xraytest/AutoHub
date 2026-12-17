@@ -988,23 +988,41 @@ public:
             if (out.has("support_unit_name") && out.get_str("support_unit_name", "").empty()) {
                 out.members().erase("support_unit_name");
             }
+            // 多作业模式：catalog 默认值可能补出空 filename；MaaCore 只要发现 filename 键就走单文件分支
+            if ((out.has("copilot_list") || out.has("list")) && out.get_str("filename", "").empty()) {
+                out.members().erase("filename");
+            }
         }
         if (task == "Custom") {
             if (auto* v = in.find("task_names"); v && v->is_string()) {
                 out.set("task_names", split_tokens(v->as_string(), ",;"));
             }
+            // MaaCore Custom 的小游戏参数（event_shop / auto_raise_potential）必须放在 params 子对象里
+            mj::Value cp = out.has("params") && out["params"].is_object()
+                ? out["params"] : mj::Value::object();
             if (auto* eb = in.find("event_shop_blacklist"); eb && eb->is_string() && !eb->as_string().empty()) {
-                mj::Value es = out.has("event_shop") && out["event_shop"].is_object()
-                    ? out["event_shop"] : mj::Value::object();
+                mj::Value es = cp.has("event_shop") && cp["event_shop"].is_object()
+                    ? cp["event_shop"] : mj::Value::object();
                 es.set("blacklist", split_tokens(eb->as_string(), ";,"));
-                out.set("event_shop", std::move(es));
+                cp.set("event_shop", std::move(es));
+            }
+            if (auto* es_in = in.find("event_shop"); es_in && es_in->is_object()) {
+                cp.set("event_shop", *es_in);
             }
             if (in.find("use_normal_token")) {
-                mj::Value arp = out.has("auto_raise_potential") && out["auto_raise_potential"].is_object()
-                    ? out["auto_raise_potential"] : mj::Value::object();
+                mj::Value arp = cp.has("auto_raise_potential") && cp["auto_raise_potential"].is_object()
+                    ? cp["auto_raise_potential"] : mj::Value::object();
                 arp.set("use_normal_token", boolean("use_normal_token", false));
-                out.set("auto_raise_potential", std::move(arp));
+                cp.set("auto_raise_potential", std::move(arp));
             }
+            if (auto* arp_in = in.find("auto_raise_potential"); arp_in && arp_in->is_object()) {
+                cp.set("auto_raise_potential", *arp_in);
+            }
+            out.members().erase("event_shop_blacklist");
+            out.members().erase("event_shop");
+            out.members().erase("use_normal_token");
+            out.members().erase("auto_raise_potential");
+            if (cp.is_object() && !cp.members().empty()) out.set("params", std::move(cp));
         }
         if (task == "StartUp" || task == "CloseDown") {
             std::string ct;

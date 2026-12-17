@@ -1,5 +1,7 @@
 // 探针：验证 normalize_task_params / canonical_task_order 的最终下发形态。
 // 不参与产品构建；单独 cl 编译（见 probe_norm.bat）。
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include "../src/hub.hpp"
 #include <cstdio>
 #include <string>
@@ -101,6 +103,68 @@ int main() {
         printf("ORDER-END =>");
         for (auto& s : r3) printf(" %s", s.c_str());
         printf("\n");
+    }
+    // --- Custom: 小游戏参数必须收进 params 子对象（MaaCore CustomTask::set_params 只读 params.*）
+    {
+        mj::Value in = mj::Value::object();
+        mj::Value names = mj::Value::array();
+        names.push(std::string("SS@Store@Begin"));
+        in.set("task_names", std::move(names));
+        in.set("event_shop_blacklist", std::string("\u6570\u636e\u589e\u8865\u4eea;\u9f99\u95e8\u5e01"));
+        show("CUS-ESHOP", "maa", "Custom", in);
+
+        mj::Value in2 = mj::Value::object();
+        mj::Value names2 = mj::Value::array();
+        names2.push(std::string("MiniGame@AutoRaisePotential@Begin"));
+        in2.set("task_names", std::move(names2));
+        mj::Value arp = mj::Value::object();
+        arp.set("use_normal_token", true);
+        in2.set("auto_raise_potential", std::move(arp));
+        show("CUS-ARP", "maa", "Custom", in2);
+
+        mj::Value in3 = mj::Value::object();
+        mj::Value names3 = mj::Value::array();
+        names3.push(std::string("MiniGame@SecretFront@Begin@EndingC@\u6e38\u4fa0"));
+        in3.set("task_names", std::move(names3));
+        show("CUS-SF", "maa", "Custom", in3);
+    }
+    // --- Copilot: 多作业模式 copilot_list 透传，空 stage_name/support_unit_name 清理
+    {
+        mj::Value in = mj::Value::object();
+        mj::Value list = mj::Value::array();
+        mj::Value it = mj::Value::object();
+        it.set("id", (int64_t)0);
+        it.set("filename", std::string("a.json"));
+        it.set("nav_name_override", std::string("\u6d4b\u8bd5"));
+        list.push(std::move(it));
+        in.set("copilot_list", std::move(list));
+        in.set("formation", true);
+        in.set("support_unit_usage", (int64_t)1);
+        in.set("stage_name", std::string(""));
+        show("CP-LIST", "maa", "Copilot", in);
+    }
+    // --- Copilot: 多作业模式 + catalog 默认补出的空 filename 必须被清掉（否则核心走单文件分支）
+    {
+        mj::Value in = mj::Value::object();
+        mj::Value list = mj::Value::array();
+        mj::Value it = mj::Value::object();
+        it.set("id", (int64_t)0);
+        it.set("filename", std::string("a.json"));
+        list.push(std::move(it));
+        in.set("copilot_list", std::move(list));
+        in.set("filename", std::string(""));
+        in.set("loop_times", (int64_t)1);
+        show("CP-LIST2", "maa", "Copilot", in);
+
+        mj::Value in2 = mj::Value::object();
+        mj::Value l2 = mj::Value::array();
+        mj::Value it2 = mj::Value::object();
+        it2.set("id", (int64_t)0);
+        it2.set("filename", std::string("p.json"));
+        l2.push(std::move(it2));
+        in2.set("list", std::move(l2));
+        in2.set("filename", std::string(""));
+        show("CP-PARALIST", "maa", "Copilot", in2);
     }
     printf("PROBE-DONE\n");
     return 0;

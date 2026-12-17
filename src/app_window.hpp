@@ -173,9 +173,23 @@ private:
     std::map<std::string, bool> copilot_opt_;
     std::string copilot_stage_;
     int copilot_type_ = 0;            // 0=Copilot 1=SSSCopilot 2=ParadoxCopilot
+    int copilot_tab_ = 0;             // 0=主线/故事集 1=保全派驻 2=悖论模拟 3=其他活动
     int copilot_loop_ = 1;
-    int copilot_support_ = 0;         // 0=不用 1=按需 2=随机
+    int copilot_support_ = 1;         // 0=不用 1=补漏(按需) 2=随机
+    bool copilot_use_support_ = false;// 借助战开关（对齐 MAA：勾选后才选策略）
     std::string copilot_support_name_;
+    bool copilot_use_list_ = false;   // 多作业模式
+    std::vector<std::string> cp_list_paths_;   // 多作业列表（文件路径，按添加顺序）
+    std::vector<std::string> cp_list_names_;   // 对应「任务名称」（空 = 用关卡名）
+    int cp_list_sel_ = -1;
+    // 追加自定义干员（name / skill 0..3 / module -1..5）
+    std::string cp_add_name_in_;
+    int cp_add_skill_in_ = 0;
+    int cp_add_module_in_ = 0;        // 索引 0..6 → 模组 -1,0,1,2,3,4,5
+    bool cp_add_edit_ = false;
+    std::vector<std::string> cp_add_name_;
+    std::vector<int> cp_add_skill_;
+    std::vector<int> cp_add_module_;
     bool copilot_clip_auto_ = false;
     std::string copilot_last_clip_;
     std::string copilot_scan_dir_;
@@ -190,17 +204,28 @@ private:
     std::string fetched_copilot_path_;   // msg_mtx_ 保护：神秘代码拉取回传给 UI 线程
 
     // ToolboxView（小工具）
-    int toolbox_tab_ = 0;             // 0=公招 1=仓库与干员 2=生息演算 3=牛牛小游戏与视频识别
+    int toolbox_tab_ = 0;             // 0=公招 1=仓库与干员 2=生息演算 3=小游戏 4=视频识别
     int tb_ra_theme_ = 0;             // 0=Tales 1=Fire
     int tb_ra_mode_ = 0;              // 0=无存档 1=读档
     std::string tb_ra_tools_;
     int tb_ra_batches_ = 16;
     int tb_ra_inc_ = 0;
     bool tb_ra_clear_store_ = false;
-    int tb_mg_kind_ = 0;              // 0=活动商店 1=材料合成 2=自动升潜能 3=隐秘战线 4=视频识别
-    std::string tb_mg_shop_blacklist_;
-    bool tb_mg_use_normal_token_ = false;
-    std::string tb_mg_secret_event_;
+    // 小游戏（对齐 MAA GUI Toolbox → 小游戏：按官方分组选条目 + 对应选项）
+    std::string tb_mg_selected_ = "SS@Store@Begin";
+    bool tb_mg_shop_instrument_ = false;   // 活动商店常用黑名单：数据增补仪
+    bool tb_mg_shop_stick_ = false;        // 数据增补条
+    bool tb_mg_shop_lmd_ = false;          // 龙门币
+    bool tb_mg_shop_furniture_ = false;    // 家具零件
+    bool tb_mg_shop_other_ = false;        // 其他自定义商品
+    std::string tb_mg_shop_blacklist_;     // 其他自定义商品（分号分隔）
+    bool tb_mg_use_normal_token_ = false;  // 自动提升潜能：中坚信物不足时使用普通信物
+    int tb_mg_secret_ending_ = 0;          // 隐秘战线结局 A..E
+    std::string tb_mg_secret_event_;       // 隐秘战线优先系列事件（空/支援作战平台/游侠/诡影迷踪）
+    int tb_mg_sp_season_ = 1;              // 卫戍协议主题 0=盟约 1=规程
+    int tb_mg_sp_mode_ = 0;                // 0=刷角标 1=刷分
+    int tb_mg_sp_target_ = 0;              // 0=金色角标(3) 1=彩色角标(6)
+    int tb_mg_sp_runs_ = 60;               // 目标通关局数
     std::string tb_video_path_;
     int tb_depot_sub_ = 0;            // 0=仓库物品 1=干员Box
 

@@ -3782,13 +3782,6 @@ void MaaHubWindow::refresh_copilot_list(const std::string& maa_install_dir, bool
 bool MaaHubWindow::resolve_copilot_params(const std::string& id, mj::Value& params,
                                           std::string& error) const {
     error.clear();
-    std::string path = params.get_str("filename", "");
-    if (path.empty()) path = params.get_str("copilot_file", "");
-    CopilotFileEntry metadata;
-    if (path.empty() || !read_copilot_metadata(path, metadata)) {
-        error = "无法读取有效的 Copilot JSON：" + path;
-        return false;
-    }
     ExecutorEntry executor;
     CoreInfo core;
     if (hub_->get_executor(id, executor)) hub_->cores().get(executor.core_id, core);
@@ -3798,17 +3791,53 @@ bool MaaHubWindow::resolve_copilot_params(const std::string& id, mj::Value& para
         mj::Value status = hub_->executor_status(id, 0);
         current = status.get_str("version", "");
     }
-    if (!metadata.minimum_required.empty()) {
+    // 多作业模式（对齐 MAA GUI Copilot）：Copilot 用 copilot_list，悖论模拟用 list。
+    auto check_file_version = [&](const CopilotFileEntry& metadata, const std::string& p) -> bool {
+        if (metadata.minimum_required.empty()) return true;
         if (current.empty()) {
             error = "无法确认当前 MAA 核心版本，已拒绝运行该作业";
             return false;
         }
         if (!version_at_least(current, metadata.minimum_required)) {
             error = "当前 MAA 核心 " + current + " 低于作业要求 "
-                  + metadata.minimum_required + "，已拒绝运行";
+                  + metadata.minimum_required + "（" + p + "），已拒绝运行";
             return false;
         }
+        return true;
+    };
+    for (const char* list_key : { "copilot_list", "list" }) {
+        auto* arr = params.find(list_key);
+        if (!arr || !arr->is_array()) continue;
+        std::vector<std::string> names;
+        for (auto& it : arr->items()) {
+            if (!it.is_object()) continue;
+            names.push_back(it.get_str("filename", ""));
+        }
+        if (names.empty()) {
+            error = "多作业列表中没有任何作业";
+            return false;
+        }
+        for (const auto& p : names) {
+            CopilotFileEntry metadata;
+            if (p.empty() || !read_copilot_metadata(p, metadata)) {
+                error = "无法读取有效的 Copilot JSON：" + p;
+                return false;
+            }
+            if (!check_file_version(metadata, p)) return false;
+        }
+        params.members().erase("copilot_file");
+        if (std::string(list_key) == "list") params["copilot_type"] = mj::Value((int64_t)2);
+        else if (!params.has("copilot_type")) params["copilot_type"] = mj::Value((int64_t)0);
+        return true;
     }
+    std::string path = params.get_str("filename", "");
+    if (path.empty()) path = params.get_str("copilot_file", "");
+    CopilotFileEntry metadata;
+    if (path.empty() || !read_copilot_metadata(path, metadata)) {
+        error = "无法读取有效的 Copilot JSON：" + path;
+        return false;
+    }
+    if (!check_file_version(metadata, path)) return false;
     params.set("filename", path);
     // 分类只认 JSON 顶层 type；上面已解析，这里按 metadata.cat 回填。
     params["copilot_type"] = mj::Value((int64_t)(
@@ -3952,7 +3981,21 @@ void MaaHubWindow::page_copilot(RECT content) {
         }
     }
 
-    int top_y = content.top + 32;
+    // 对齐 MAA GUI：顶部四类页签（主线/故事集/SideStory、保全派驻、悖论模拟、其他活动）
+    int tabs_y = content.top + 28;
+    {
+        int th = gui_.option_strip("cp-tabs", { content.left, tabs_y, content.right, tabs_y + 28 },
+                                   { L"\u4e3b\u7ebf/\u6545\u4e8b\u96c6/SideStory", L"\u4fdd\u5168\u6d3e\u9a7b",
+                                     L"\u6096\u8bba\u6a21\u62df", L"\u5176\u4ed6\u6d3b\u52a8" },
+                                   copilot_tab_);
+        if (th >= 0 && th != copilot_tab_) {
+            copilot_tab_ = th;
+            copilot_type_ = th == 1 ? 1 : th == 2 ? 2 : 0;
+            if (th == 1 || th == 3) copilot_use_list_ = false;   // 官方仅主线/悖论支持多作业列表
+        }
+    }
+
+    int top_y = tabs_y + 36;
     int total_w = content.right - content.left;
     int list_w = (std::min)(244, total_w * 39 / 100);
     if (list_w < 190) list_w = 190;
@@ -4009,6 +4052,7 @@ void MaaHubWindow::page_copilot(RECT content) {
                 copilot_path_ = cf.path;
                 copilot_stage_ = cf.stage;
                 copilot_type_ = (cf.cat == "sss") ? 1 : (cf.cat == "paradox" ? 2 : 0);
+                copilot_tab_ = copilot_type_;
                 copilot_type_bound_path_ = cf.path;
                 inspect_copilot_file(cf.path);
             }
@@ -4029,7 +4073,7 @@ void MaaHubWindow::page_copilot(RECT content) {
     int y0 = right_r.top - (int)rsy;
     int y = y0;
 
-    gui_.text(rx, y + 2, L"\u4f5c\u4e1a\u8def\u5f84 / \u795e\u79d8\u4ee3\u7801 (maa:// \u6216 JSON)",
+    gui_.text(rx, y + 2, L"\u4f5c\u4e1a\u8def\u5f84/\u795e\u79d8\u4ee3\u7801 (maa:// \u6216 JSON)",
               gui_.theme.dim, gui_.font_small);
     y += 20;
     {
@@ -4095,13 +4139,16 @@ void MaaHubWindow::page_copilot(RECT content) {
             std::lock_guard<std::mutex> lk(copilot_mtx_);
             preview_snap = copilot_preview_;
         }
-        if (copilot_stage_.empty() && !preview_snap.stage.empty()) {
+        if (copilot_stage_.empty() && !preview_snap.stage.empty() && !copilot_use_list_) {
             copilot_stage_ = preview_snap.stage;
         }
         if (preview_snap.metadata_valid && copilot_preview_path_ == copilot_path_
             && copilot_type_bound_path_ != copilot_path_) {
             copilot_type_ = preview_snap.cat == "sss" ? 1
                            : preview_snap.cat == "paradox" ? 2 : 0;
+            if (copilot_type_ == 1) copilot_tab_ = 1;
+            else if (copilot_type_ == 2) copilot_tab_ = 2;
+            else if (copilot_tab_ != 0 && copilot_tab_ != 3) copilot_tab_ = 0;
             copilot_type_bound_path_ = copilot_path_;
         }
         RECT pcard{ rx, y, rx + rw, y + 66 };
@@ -4127,52 +4174,154 @@ void MaaHubWindow::page_copilot(RECT content) {
         y = pcard.bottom + 8;
     }
 
-    // 作业类型与选项卡
-    {
-        RECT card{ rx, y, rx + rw, y + 258 };
-        gui_.round_rect(card, gui_.theme.card_bg, gui_.theme.border, 4);
-        int cy = card.top + 10;
-        gui_.text(card.left + 12, cy + 4, L"\u4f5c\u4e1a\u7c7b\u578b", gui_.theme.dim, gui_.font_small);
-        int thit = gui_.option_strip("cp-type", { card.left + 84, cy, card.right - 12, cy + 24 },
-                                     { L"\u666e\u901a Copilot", L"\u4fdd\u5168 SSS", L"\u6096\u8bba\u6a21\u62df" },
-                                     copilot_type_);
-        if (thit >= 0) copilot_type_ = thit;
-        cy += 30;
+    // 多作业模式（主线/悖论，对齐 MAA GUI Copilot 的 UseList）
+    const bool cp_form_tab = (copilot_tab_ == 0 || copilot_tab_ == 3);
+    const bool cp_list_tab = (copilot_tab_ == 0 || copilot_tab_ == 2);
+    if (!cp_list_tab) copilot_use_list_ = false;
 
-        int half = (card.right - card.left - 32) / 2;
-        gui_.text_input("cp-stage", { card.left + 12, cy, card.left + 12 + half, cy + 24 },
-                        copilot_stage_, L"\u5173\u5361\u540d\uff08\u53ef\u7559\u7a7a\uff09");
-        gui_.number_input("cp-loop", { card.left + 20 + half, cy, card.right - 12, cy + 24 },
-                          L"\u5faa\u73af", copilot_loop_, 1, 1, 999);
-        cy += 32;
-
-        struct Opt { const char* key; const wchar_t* label; };
-        const Opt opts[] = {
-            { "formation",           L"\u81ea\u52a8\u7f16\u961f" },
-            { "add_trust",           L"\u8865\u5145\u4f4e\u4fe1\u8d56\u5e72\u5458" },
-            { "ignore_requirements", L"\u5ffd\u7565\u5e72\u5458\u7ec3\u5ea6\u8981\u6c42" },
-            { "use_sanity_potion",   L"\u81ea\u52a8\u4f7f\u7528\u7406\u667a\u836f" },
-        };
-        for (auto& o : opts) {
-            bool v = copilot_opt_[o.key];
-            CheckState st = v ? CheckState::On : CheckState::Off;
-            if (gui_.checkbox3((std::string("cp-") + o.key).c_str(),
-                               { card.left + 14, cy, card.right - 14, cy + 22 }, o.label, st)) {
-                copilot_opt_[o.key] = (st == CheckState::On);
+    // 选项（对齐官方命名：自动编队 / 忽略干员属性要求 / 借助战 / 补充低信赖干员 / 追加自定义干员 / 使用理智药）
+    if (cp_form_tab) {
+        auto chk = [&](const char* cid, const char* key, const wchar_t* label) {
+            CheckState st = copilot_opt_[key] ? CheckState::On : CheckState::Off;
+            if (gui_.checkbox3(cid, { rx, y, rx + rw, y + 22 }, label, st)) {
+                copilot_opt_[key] = (st == CheckState::On);
             }
-            cy += 25;
+            y += 26;
+        };
+        chk("cp-formation", "formation", L"\u81ea\u52a8\u7f16\u961f");
+        chk("cp-ignore_requirements", "ignore_requirements", L"\u5ffd\u7565\u5e72\u5458\u5c5e\u6027\u8981\u6c42");
+        {
+            CheckState st = copilot_use_support_ ? CheckState::On : CheckState::Off;
+            if (gui_.checkbox3("cp-use-support", { rx, y, rx + 120, y + 22 }, L"\u501f\u52a9\u6218", st)) {
+                copilot_use_support_ = (st == CheckState::On);
+            }
+            if (copilot_use_support_) {
+                int cur = copilot_support_ == 2 ? 1 : 0;
+                int hit = gui_.option_strip("cp-support", { rx + 132, y, rx + 132 + 170, y + 24 },
+                                            { L"\u8865\u6f0f", L"\u968f\u673a" }, cur);
+                if (hit >= 0) copilot_support_ = hit == 1 ? 2 : 1;
+            }
+            y += 28;
         }
-        gui_.text(card.left + 14, cy + 4, L"\u52a9\u6218\u7b56\u7565", gui_.theme.dim, gui_.font_small);
-        int shit = gui_.option_strip("cp-sup", { card.left + 84, cy, card.right - 12, cy + 24 },
-                                     { L"\u4e0d\u501f", L"\u6309\u9700", L"\u968f\u673a" },
-                                     copilot_support_);
-        if (shit >= 0) copilot_support_ = shit;
-        cy += 30;
-        if (copilot_support_ > 0) {
-            gui_.text_input("cp-sup-name", { card.left + 14, cy, card.right - 14, cy + 24 },
-                            copilot_support_name_, L"\u6307\u5b9a\u52a9\u6218\u5e72\u5458\u540d\uff08\u53ef\u7559\u7a7a\uff09");
+        chk("cp-add_trust", "add_trust", L"\u8865\u5145\u4f4e\u4fe1\u8d56\u5e72\u5458");
+        {
+            CheckState st = copilot_opt_["user_additional"] ? CheckState::On : CheckState::Off;
+            if (gui_.checkbox3("cp-user_add", { rx, y, rx + 150, y + 22 }, L"\u8ffd\u52a0\u81ea\u5b9a\u4e49\u5e72\u5458", st)) {
+                copilot_opt_["user_additional"] = (st == CheckState::On);
+            }
+            if (gui_.button("cp-user_edit", { rx + 158, y, rx + 214, y + 22 },
+                            cp_add_edit_ ? L"\u6536\u8d77" : L"\u7f16\u8f91", 0)) {
+                cp_add_edit_ = !cp_add_edit_;
+            }
+            if (!cp_add_name_.empty()) {
+                gui_.text(rx + 222, y + 3,
+                          L"\u5df2\u6dfb\u52a0 " + std::to_wstring(cp_add_name_.size()) + L" \u540d",
+                          gui_.theme.dim, gui_.font_small);
+            }
+            y += 28;
         }
-        y = card.bottom + 8;
+        if (cp_add_edit_) {
+            int ix = rx + 6;
+            int iy = y;
+            gui_.text_input("cp-add-name", { ix, iy, ix + 130, iy + 24 }, cp_add_name_in_, L"\u5e72\u5458\u540d");
+            gui_.number_input("cp-add-skill", { ix + 138, iy, ix + 240, iy + 24 }, L"\u6280\u80fd", cp_add_skill_in_, 1, 0, 3);
+            gui_.number_input("cp-add-module", { ix + 248, iy, ix + 364, iy + 24 }, L"\u6a21\u7ec4", cp_add_module_in_, 1, -1, 5);
+            if (gui_.button("cp-add-do", { ix + 372, iy, ix + 424, iy + 24 }, L"\u6dfb\u52a0", 0)) {
+                if (cp_add_name_in_.empty()) set_notice("\u8bf7\u586b\u5199\u5e72\u5458\u540d");
+                else {
+                    cp_add_name_.push_back(cp_add_name_in_);
+                    cp_add_skill_.push_back(cp_add_skill_in_);
+                    cp_add_module_.push_back(cp_add_module_in_);
+                    cp_add_name_in_.clear();
+                }
+            }
+            y += 28;
+            for (size_t i = 0; i < cp_add_name_.size(); ++i) {
+                if (y + 22 < right_r.top) { y += 24; continue; }
+                std::string line = cp_add_name_[i] + "  \u6280\u80fd" + std::to_string(cp_add_skill_[i])
+                                 + "  \u6a21\u7ec4" + std::to_string(cp_add_module_[i]);
+                gui_.text_clipped({ rx + 8, y + 3, rx + rw - 52, y + 21 }, gui::widen(line),
+                                  gui_.theme.text, gui_.font_small);
+                if (gui_.button(("cp-add-del-" + std::to_string(i)).c_str(),
+                                { rx + rw - 46, y, rx + rw, y + 22 }, L"\u5220\u9664", 0)) {
+                    cp_add_name_.erase(cp_add_name_.begin() + (long)i);
+                    cp_add_skill_.erase(cp_add_skill_.begin() + (long)i);
+                    cp_add_module_.erase(cp_add_module_.begin() + (long)i);
+                    break;
+                }
+                y += 24;
+            }
+        }
+    }
+
+    if (cp_list_tab) {
+        CheckState st = copilot_use_list_ ? CheckState::On : CheckState::Off;
+        if (gui_.checkbox3("cp-use_list", { rx, y, rx + rw, y + 22 },
+                           L"\u591a\u4f5c\u4e1a\u6a21\u5f0f", st)) {
+            copilot_use_list_ = (st == CheckState::On);
+        }
+        y += 28;
+    }
+
+    if (copilot_use_list_) {
+        gui_.text(rx, y + 2, L"\u4f5c\u4e1a\u5217\u8868\uff08" + std::to_wstring(cp_list_paths_.size()) + L"\uff09",
+                  gui_.theme.dim, gui_.font_small);
+        y += 20;
+        for (size_t i = 0; i < cp_list_paths_.size(); ++i) {
+            if (i >= cp_list_names_.size()) cp_list_names_.resize(i + 1);
+            if (y + 24 < right_r.top) { y += 26; continue; }
+            RECT row{ rx, y, rx + rw - 52, y + 24 };
+            bool sel = (cp_list_sel_ == (int)i);
+            bool hov = gui_.hovered(row);
+            gui_.round_rect(row, sel ? gui_.theme.primary_light : (hov ? gui_.theme.hover : gui_.theme.card_bg_soft),
+                            sel ? gui_.theme.primary : gui_.theme.border, 3);
+            std::string title = cp_list_names_[i].empty() ? cp_list_paths_[i] : cp_list_names_[i];
+            size_t slash = title.find_last_of("\\/");
+            if (slash != std::string::npos) title = title.substr(slash + 1);
+            gui_.text_clipped({ row.left + 8, row.top + 4, row.right - 8, row.bottom - 2 },
+                              gui::widen(title), sel ? gui_.theme.primary_dark : gui_.theme.text, gui_.font_small);
+            if (hov && gui_.input().pressed) cp_list_sel_ = (int)i;
+            if (gui_.button(("cp-list-del-" + std::to_string(i)).c_str(),
+                            { rx + rw - 46, y, rx + rw, y + 24 }, L"\u5220\u9664", 0)) {
+                cp_list_paths_.erase(cp_list_paths_.begin() + (long)i);
+                cp_list_names_.erase(cp_list_names_.begin() + (long)i);
+                cp_list_sel_ = -1;
+                break;
+            }
+            y += 26;
+        }
+        if (gui_.button("cp-list-add", { rx, y, rx + 96, y + 26 }, L"\u6dfb\u52a0\u4efb\u52a1", 0)) {
+            if (copilot_path_.empty()) set_notice("\u8bf7\u5148\u5728\u5de6\u4fa7\u9009\u62e9\u4f5c\u4e1a");
+            else {
+                cp_list_paths_.push_back(copilot_path_);
+                cp_list_names_.push_back("");
+                cp_list_sel_ = (int)cp_list_paths_.size() - 1;
+            }
+        }
+        if (gui_.button("cp-list-clear", { rx + 104, y, rx + 200, y + 26 }, L"\u6e05\u7a7a\u4efb\u52a1", 0)) {
+            cp_list_paths_.clear();
+            cp_list_names_.clear();
+            cp_list_sel_ = -1;
+        }
+        y += 32;
+        if (cp_list_sel_ >= 0 && cp_list_sel_ < (int)cp_list_names_.size()) {
+            gui_.text(rx, y + 4, L"\u4efb\u52a1\u540d\u79f0", gui_.theme.dim, gui_.font_small);
+            gui_.text_input("cp-list-name", { rx + 70, y, rx + rw, y + 24 },
+                            cp_list_names_[cp_list_sel_], L"\u5173\u5361\u540d\uff08\u53ef\u7559\u7a7a\uff09");
+            y += 30;
+        }
+    } else {
+        int half = (rw - 12) / 2;
+        gui_.text_input("cp-stage", { rx, y, rx + half, y + 24 }, copilot_stage_, L"\u5173\u5361\u540d");
+        gui_.number_input("cp-loop", { rx + half + 12, y, rx + rw, y + 24 }, L"\u5faa\u73af\u6b21\u6570", copilot_loop_, 1, 1, 9999);
+        y += 30;
+    }
+    if (copilot_use_list_ && copilot_tab_ == 0) {
+        CheckState st = copilot_opt_["use_sanity_potion"] ? CheckState::On : CheckState::Off;
+        if (gui_.checkbox3("cp-use_sanity_potion", { rx, y, rx + rw, y + 22 }, L"\u4f7f\u7528\u7406\u667a\u836f", st)) {
+            copilot_opt_["use_sanity_potion"] = (st == CheckState::On);
+        }
+        y += 26;
     }
     rh = y - y0 + 12;
     gui_.end_scroll();
@@ -4185,8 +4334,61 @@ void MaaHubWindow::page_copilot(RECT content) {
                 post_action([this, id] { hub_->request_stop_executor(id); }, "\u505c\u6b62\u4f5c\u4e1a");
             }
         } else {
-            if (gui_.button("copilot-start", sb, L"\u5f00\u59cb\u6284\u4f5c\u4e1a", 1, !id.empty())) {
-                if (copilot_path_.empty()) {
+            if (gui_.button("copilot-start", sb, L"\u5f00\u59cb", 1, !id.empty())) {
+                if (copilot_use_list_) {
+                    if (cp_list_paths_.empty()) {
+                        set_notice("\u6b63\u5728\u4f7f\u7528\u300c\u591a\u4f5c\u4e1a\u6a21\u5f0f\u300d\uff0c\u4f46\u672a\u6dfb\u52a0\u4efb\u4f55\u4f5c\u4e1a");
+                    } else {
+                        mj::Value p = mj::Value::object();
+                        mj::Value arr = mj::Value::array();
+                        for (size_t i = 0; i < cp_list_paths_.size(); ++i) {
+                            mj::Value it = mj::Value::object();
+                            it.set("id", (int64_t)i);
+                            it.set("filename", cp_list_paths_[i]);
+                            if (copilot_tab_ != 2 && i < cp_list_names_.size() && !cp_list_names_[i].empty()) {
+                                it.set("nav_name_override", cp_list_names_[i]);
+                            }
+                            arr.push(std::move(it));
+                        }
+                        if (copilot_tab_ == 2) {
+                            p.set("copilot_type", (int64_t)2);
+                            p.set("list", std::move(arr));
+                        } else {
+                            p.set("copilot_type", (int64_t)0);
+                            p.set("copilot_list", std::move(arr));
+                            p.set("formation", copilot_opt_["formation"]);
+                            p.set("add_trust", copilot_opt_["add_trust"]);
+                            p.set("ignore_requirements", copilot_opt_["ignore_requirements"]);
+                            p.set("use_sanity_potion", copilot_opt_["use_sanity_potion"]);
+                            p.set("support_unit_usage", (int64_t)(
+                                copilot_use_support_ ? (copilot_support_ == 2 ? 2 : 1) : 0));
+                            if (copilot_opt_["user_additional"] && !cp_add_name_.empty()) {
+                                mj::Value ua = mj::Value::array();
+                                for (size_t i = 0; i < cp_add_name_.size(); ++i) {
+                                    mj::Value u = mj::Value::object();
+                                    u.set("name", cp_add_name_[i]);
+                                    u.set("skill", (int64_t)cp_add_skill_[i]);
+                                    u.set("module", (int64_t)cp_add_module_[i]);
+                                    ua.push(std::move(u));
+                                }
+                                p.set("user_additional", std::move(ua));
+                            }
+                        }
+                        post_action([this, id, p]() mutable {
+                            std::string error;
+                            if (!resolve_copilot_params(id, p, error)) {
+                                set_notice(error);
+                                return;
+                            }
+                            apply_startup_connect(id);
+                            if (!hub_->connect_executor(id)) {
+                                set_notice("\u8fde\u63a5\u5931\u8d25\uff1a" + hub_->executor_status(id).get_str("last_error", ""));
+                                return;
+                            }
+                            action_run(id, "Copilot", p);
+                        }, "\u81ea\u52a8\u6218\u6597");
+                    }
+                } else if (copilot_path_.empty()) {
                     set_notice("\u8bf7\u5148\u9009\u62e9\u4f5c\u4e1a JSON \u6587\u4ef6");
                 } else {
                     mj::Value p = mj::Value::object();
@@ -4198,10 +4400,19 @@ void MaaHubWindow::page_copilot(RECT content) {
                         p.set("formation", copilot_opt_["formation"]);
                         p.set("add_trust", copilot_opt_["add_trust"]);
                         p.set("ignore_requirements", copilot_opt_["ignore_requirements"]);
-                        p.set("use_sanity_potion", copilot_opt_["use_sanity_potion"]);
-                        p.set("support_unit_usage", (int64_t)copilot_support_);
-                        if (copilot_support_ > 0 && !copilot_support_name_.empty()) {
-                            p.set("support_unit_name", copilot_support_name_);
+                        p.set("use_sanity_potion", false);
+                        p.set("support_unit_usage", (int64_t)(
+                            copilot_use_support_ ? (copilot_support_ == 2 ? 2 : 1) : 0));
+                        if (copilot_opt_["user_additional"] && !cp_add_name_.empty()) {
+                            mj::Value ua = mj::Value::array();
+                            for (size_t i = 0; i < cp_add_name_.size(); ++i) {
+                                mj::Value u = mj::Value::object();
+                                u.set("name", cp_add_name_[i]);
+                                u.set("skill", (int64_t)cp_add_skill_[i]);
+                                u.set("module", (int64_t)cp_add_module_[i]);
+                                ua.push(std::move(u));
+                            }
+                            p.set("user_additional", std::move(ua));
                         }
                     }
                     post_action([this, id, p]() mutable {
@@ -4212,11 +4423,11 @@ void MaaHubWindow::page_copilot(RECT content) {
                         }
                         apply_startup_connect(id);
                         if (!hub_->connect_executor(id)) {
-                            set_notice("连接失败：" + hub_->executor_status(id).get_str("last_error", ""));
+                            set_notice("\u8fde\u63a5\u5931\u8d25\uff1a" + hub_->executor_status(id).get_str("last_error", ""));
                             return;
                         }
                         action_run(id, "Copilot", p);
-                    }, "自动战斗");
+                    }, "\u81ea\u52a8\u6218\u6597");
                 }
             }
         }
@@ -4224,6 +4435,67 @@ void MaaHubWindow::page_copilot(RECT content) {
 }
 
 // ================================================================ 小工具 (Toolbox)
+// 小游戏条目（对齐 MAA GUI：StageActivityV2 动态条目 + StageManager 预置条目）
+struct MiniGameItem {
+    std::string value;
+    std::wstring display;
+    std::wstring category;
+    std::wstring tip;
+};
+
+static std::vector<MiniGameItem> collect_minigame_items(const std::string& server) {
+    std::vector<MiniGameItem> out;
+    std::string content;
+    if (util::read_file(util::data_sub("state") + "\\StageActivityV2.json", content)) {
+        mj::Value root;
+        if (mj::try_parse(content, root) && root.is_object()) {
+            const std::string srv = stage_catalog::normalize_server(server);
+            const mj::Value* r = root.find(srv);
+            if (!r || !r->is_object()) r = root.find("Official");
+            if (r && r->is_object()) {
+                if (auto* mg = r->find("miniGame")) {
+                    std::vector<const mj::Value*> items;
+                    if (mg->is_array()) for (auto& x : mg->items()) items.push_back(&x);
+                    else if (mg->is_object()) items.push_back(mg);
+                    for (const mj::Value* it : items) {
+                        if (!it->is_object()) continue;
+                        std::string val = it->get_str("Value", it->get_str("value", ""));
+                        if (val.empty()) continue;
+                        std::string disp = it->get_str("Display", "");
+                        if (disp.empty()) disp = it->get_str("DisplayKey", val);
+                        std::string ck = it->get_str("CategoryKey", "");
+                        std::wstring cat;
+                        if (ck == "Toolbox.MiniGame.Category.CurrentEvent") cat = L"当期活动";
+                        else if (ck == "Toolbox.MiniGame.Category.Permanent") cat = L"常驻活动";
+                        else if (ck == "Toolbox.MiniGame.Category.PermanentFeature") cat = L"常驻功能";
+                        if (cat.empty()) {
+                            std::string c = it->get_str("Category", "");
+                            if (!c.empty()) cat = gui::widen(c);
+                            else cat = it->get_str("UtcStartTime", "").empty() ? L"常驻活动" : L"当期活动";
+                        }
+                        out.push_back({ val, gui::widen(disp), cat, gui::widen(it->get_str("Tip", "")) });
+                    }
+                }
+            }
+        }
+    }
+    struct Def { const char* value; const char* display; const char* category; };
+    static const Def defs[] = {
+        { "MiniGame@SecretFront", "\u9690\u79d8\u6218\u7ebf", "\u5e38\u9a7b\u6d3b\u52a8" },
+        { "Reclamation", "\u751f\u606f\u6f14\u7b97", "\u5e38\u9a7b\u6d3b\u52a8" },
+        { "SS@Store@Begin", "\u6d3b\u52a8\u5546\u5e97", "\u5e38\u9a7b\u529f\u80fd" },
+        { "GreenTicket@Store@Begin", "\u7eff\u7968\u5546\u5e97", "\u5e38\u9a7b\u529f\u80fd" },
+        { "YellowTicket@Store@Begin", "\u9ec4\u7968\u5546\u5e97", "\u5e38\u9a7b\u529f\u80fd" },
+        { "RA@Store@Begin", "\u751f\u606f\u6f14\u7b97\u5546\u5e97", "\u5e38\u9a7b\u529f\u80fd" },
+        { "MiniGame@AutoRaisePotential@Begin", "\u81ea\u52a8\u63d0\u5347\u6f5c\u80fd", "\u5e38\u9a7b\u529f\u80fd" },
+        { "MiniGame@MaterialSynthesis@Begin", "\u7f3a\u53e3\u6750\u6599\u5408\u6210", "\u5e38\u9a7b\u529f\u80fd" },
+        { "MiniGame@CursedRelic@Begin", "\u5237\u5080\u5f71\u7ef4\u591a\u5229\u4e9a\u7687\u51a0", "\u5e38\u9a7b\u529f\u80fd" },
+        { "StrongholdProtocol@Farm@Begin", "\u536b\u620d\u534f\u8bae", "\u5e38\u9a7b\u6d3b\u52a8" },
+    };
+    for (auto& d : defs) out.push_back({ d.value, gui::widen(d.display), gui::widen(d.category), L"" });
+    return out;
+}
+
 void MaaHubWindow::page_toolbox(RECT content) {
     mj::Value snap;
     {
@@ -4259,7 +4531,7 @@ void MaaHubWindow::page_toolbox(RECT content) {
     int y = content.top + 30;
     int hit = gui_.option_strip("tb-subtabs", { content.left, y, content.right, y + 28 },
                                 { L"\u516c\u62db\u8bc6\u522b", L"\u4ed3\u5e93 / \u5e72\u5458\u8bc6\u522b",
-                                  L"\u751f\u606f\u6f14\u7b97", L"\u725b\u725b\u5c0f\u6e38\u620f & \u89c6\u9891\u8bc6\u522b" },
+                                  L"\u751f\u606f\u6f14\u7b97", L"\u5c0f\u6e38\u620f", L"\u89c6\u9891\u8bc6\u522b" },
                                 toolbox_tab_);
     if (hit >= 0) toolbox_tab_ = hit;
     y += 38;
@@ -4449,76 +4721,317 @@ void MaaHubWindow::page_toolbox(RECT content) {
                 post_action([this, id] { hub_->request_stop_executor(id); }, "\u505c\u6b62");
             }
         }
-    } else {
-        int y0 = body.top + 14;
-        int lx = body.left + 18, rr = body.right - 18;
-        int mh = gui_.option_strip("tb-mg-kind", { lx, y0, rr, y0 + 26 },
-                                   { L"\u6d3b\u52a8\u5546\u5e97", L"\u6750\u6599\u5408\u6210",
-                                     L"\u81ea\u52a8\u5347\u6f5c", L"\u9690\u79d8\u6218\u7ebf", L"\u89c6\u9891\u8bc6\u522b" },
-                                   tb_mg_kind_);
-        if (mh >= 0) tb_mg_kind_ = mh;
-        y0 += 40;
+    } else if (toolbox_tab_ == 3) {
+        // 小游戏（对齐 MAA GUI Toolbox → 小游戏）：左列按官方分组列条目，右侧为对应选项/提示
+        std::vector<MiniGameItem> items = collect_minigame_items(stage_server(id));
+        bool sel_ok = false;
+        for (auto& it : items) if (it.value == tb_mg_selected_) { sel_ok = true; break; }
+        if (!sel_ok && !items.empty()) tb_mg_selected_ = items[0].value;
 
-        if (tb_mg_kind_ == 0) {
-            gui_.text(lx, y0 + 4, L"\u5546\u5e97\u9ed1\u540d\u5355", gui_.theme.dim, gui_.font_small);
-            gui_.text_input("tb-mg-bl", { lx + 96, y0, rr, y0 + 26 }, tb_mg_shop_blacklist_,
-                            L"\u8df3\u8fc7\u8d2d\u4e70\u7684\u7269\u54c1\uff0c\u5206\u53f7\u5206\u9694");
-            y0 += 36;
-        } else if (tb_mg_kind_ == 1) {
-            gui_.text(lx, y0 + 4,
-                      L"\u81ea\u52a8\u8ba1\u7b97\u5de5\u5382\u5408\u6210\u914d\u65b9\u5e76\u6279\u91cf\u5408\u6210\u6750\u6599\uff08MiniGame@MaterialSynthesis@Begin\uff09",
-                      gui_.theme.dim, gui_.font_small);
-            y0 += 36;
-        } else if (tb_mg_kind_ == 2) {
-            CheckState ts = tb_mg_use_normal_token_ ? CheckState::On : CheckState::Off;
-            if (gui_.checkbox3("tb-mg-tok", { lx, y0, lx + 280, y0 + 24 },
-                               L"\u4e2d\u7ea7\u4fe1\u7269\u4e0d\u8db3\u65f6\u5141\u8bb8\u4f7f\u7528\u901a\u7528\u4fe1\u7269", ts)) {
-                tb_mg_use_normal_token_ = (ts == CheckState::On);
-            }
-            y0 += 36;
-        } else if (tb_mg_kind_ == 3) {
-            gui_.text(lx, y0 + 4, L"\u6d3b\u52a8\u540d\uff08\u53ef\u9009\uff09", gui_.theme.dim, gui_.font_small);
-            gui_.text_input("tb-mg-sf", { lx + 110, y0, rr, y0 + 26 }, tb_mg_secret_event_,
-                            L"\u9690\u79d8\u6218\u7ebf Custom task (MiniGame@SecretFront@Begin)");
-            y0 += 36;
-        } else {
-            gui_.text(lx, y0 + 4, L"\u5f55\u5c4f\u89c6\u9891", gui_.theme.dim, gui_.font_small);
-            gui_.text_input("tb-vid-path", { lx + 86, y0, rr - 72, y0 + 26 }, tb_video_path_,
-                            L"\u9009\u62e9 .mp4 / .mkv \u6218\u6597\u89c6\u9891\u8fdb\u884c\u8bc6\u522b");
-            if (gui_.button("tb-vid-pick", { rr - 66, y0, rr, y0 + 26 }, L"\u6d4f\u89c8", 0)) {
-                defer_ui([this] {
-                    std::string p = browse_file_dialog(L"\u9009\u62e9\u6218\u6597\u89c6\u9891",
-                                                       L"Video\0*.mp4;*.mkv;*.avi\0All Files\0*.*\0");
-                    if (!p.empty()) tb_video_path_ = p;
-                });
-            }
-            y0 += 36;
+        int y0 = body.top + 10;
+        int left_w = 210;
+        if (left_w > (body.right - body.left) / 2) left_w = (body.right - body.left) / 2;
+        RECT list_card{ body.left + 10, y0, body.left + 10 + left_w, body.bottom - 62 };
+        gui_.round_rect(list_card, gui_.theme.card_bg_soft, gui_.theme.border, 4);
+        RECT list_r{ list_card.left + 4, list_card.top + 4, list_card.right - 4, list_card.bottom - 4 };
+
+        struct MgRow { bool header; std::wstring text; int idx; };
+        std::vector<MgRow> rows;
+        std::vector<std::wstring> cats;
+        for (auto& it : items)
+            if (std::find(cats.begin(), cats.end(), it.category) == cats.end()) cats.push_back(it.category);
+        auto cat_rank = [](const std::wstring& c) {
+            return c == L"\u5f53\u671f\u6d3b\u52a8" ? 0 : c == L"\u5e38\u9a7b\u6d3b\u52a8" ? 1
+                 : c == L"\u5e38\u9a7b\u529f\u80fd" ? 2 : 3;
+        };
+        std::stable_sort(cats.begin(), cats.end(), [&](const std::wstring& a, const std::wstring& b) {
+            return cat_rank(a) < cat_rank(b);
+        });
+        for (auto& c : cats) {
+            rows.push_back({ true, c, -1 });
+            for (size_t i = 0; i < items.size(); ++i)
+                if (items[i].category == c) rows.push_back({ false, items[i].display, (int)i });
         }
+        const int rh = 26, hh = 24;
+        int total_h = 8;
+        for (auto& r : rows) total_h += r.header ? hh : rh;
+        gui_.begin_scroll(list_r, total_h, scroll_["tb-mg-list"]);
+        int ry = list_r.top - (int)scroll_["tb-mg-list"];
+        for (auto& r : rows) {
+            int h = r.header ? hh : rh;
+            if (ry + h < list_r.top) { ry += h; continue; }
+            if (ry > list_r.bottom) break;
+            if (r.header) {
+                gui_.fill({ list_r.left + 2, ry + 3, list_r.right - 2, ry + hh - 4 }, gui_.theme.row_alt);
+                gui_.text_clipped({ list_r.left + 8, ry + 4, list_r.right - 6, ry + hh - 4 }, r.text,
+                                  gui_.theme.dim, gui_.font_small);
+            } else {
+                RECT ir{ list_r.left + 2, ry, list_r.right - 2, ry + rh - 2 };
+                bool sel = items[(size_t)r.idx].value == tb_mg_selected_;
+                bool hov = gui_.hovered(ir);
+                if (sel) gui_.round_rect(ir, gui_.theme.primary_light, gui_.theme.primary, 3);
+                else if (hov) gui_.round_rect(ir, gui_.theme.hover, gui_.theme.hover, 3);
+                gui_.text_clipped({ ir.left + 8, ir.top + 4, ir.right - 6, ir.bottom - 2 }, r.text,
+                                  sel ? gui_.theme.primary_dark : gui_.theme.text, gui_.font_small);
+                if (hov && gui_.input().pressed) tb_mg_selected_ = items[(size_t)r.idx].value;
+            }
+            ry += h;
+        }
+        gui_.end_scroll();
 
-        if (!busy) {
-            if (gui_.button("tb-mg-run", { lx, y0, lx + 130, y0 + 32 }, L"\u25b6 \u5f00\u59cb\u6267\u884c", 1, !id.empty())) {
-                if (tb_mg_kind_ == 4) {
-                    if (tb_video_path_.empty()) {
-                        set_notice("\u8bf7\u5148\u9009\u62e9\u89c6\u9891\u6587\u4ef6");
-                    } else {
-                        mj::Value p = mj::Value::object();
-                        p.set("filename", tb_video_path_);
-                        dispatch_tool("VideoRecognition", p, "\u89c6\u9891\u8bc6\u522b");
+        // 选中条目
+        const MiniGameItem* sel = nullptr;
+        for (auto& it : items) if (it.value == tb_mg_selected_) { sel = &it; break; }
+
+        // 左下：开始 / 停止（对齐官方 100x44 ± 标签 Link Start!）
+        {
+            int bw = (std::min)(120, left_w - 20);
+            RECT sb{ list_card.left + (left_w - bw) / 2, body.bottom - 52, list_card.left + (left_w + bw) / 2, body.bottom - 8 };
+            if (busy) {
+                if (gui_.button("tb-mg-stop", sb, L"\u505c\u6b62", 2)) {
+                    post_action([this, id] { hub_->request_stop_executor(id); }, "\u505c\u6b62");
+                }
+            } else if (gui_.button("tb-mg-run", sb, L"Link Start!", 0, !id.empty())) {
+                std::string val = sel ? sel->value : tb_mg_selected_;
+                if (val == "Reclamation") {
+                    mj::Value p = mj::Value::object();
+                    p.set("theme", (int64_t)tb_ra_theme_);
+                    p.set("mode", (int64_t)tb_ra_mode_);
+                    p.set("tools_to_craft", tb_ra_tools_);
+                    p.set("num_craft_batches", (int64_t)tb_ra_batches_);
+                    p.set("increment_mode", (int64_t)tb_ra_inc_);
+                    p.set("clear_store", tb_ra_clear_store_);
+                    dispatch_tool("Reclamation", p, "\u751f\u606f\u6f14\u7b97");
+                } else if (val == "StrongholdProtocol@Farm@Begin") {
+                    mj::Value p = mj::Value::object();
+                    bool badge = tb_mg_sp_mode_ == 0;
+                    p.set("mode", badge ? "badge" : "score");
+                    if (badge) {
+                        p.set("theme", tb_mg_sp_season_ == 0 ? "Alliance" : "Regulation");
+                        p.set("target", (int64_t)(tb_mg_sp_target_ == 0 ? 3 : 6));
+                        p.set("runs", (int64_t)tb_mg_sp_runs_);
+                        p.set("attempts", (int64_t)0);
                     }
+                    dispatch_tool("StrongholdProtocol", p, "\u536b\u620d\u534f\u8bae");
+                } else if (val == "MiniGame@SecretFront") {
+                    static const char* kEnd[] = { "A", "B", "C", "D", "E" };
+                    std::string tn = "MiniGame@SecretFront@Begin@Ending";
+                    tn += kEnd[std::clamp(tb_mg_secret_ending_, 0, 4)];
+                    if (!tb_mg_secret_event_.empty()) tn += "@" + tb_mg_secret_event_;
+                    mj::Value p = mj::Value::object();
+                    mj::Value names = mj::Value::array();
+                    names.push(tn);
+                    p.set("task_names", names);
+                    dispatch_tool("Custom", p, "\u9690\u79d8\u6218\u7ebf");
+                } else if (val == "MiniGame@AutoRaisePotential@Begin") {
+                    mj::Value p = mj::Value::object();
+                    mj::Value names = mj::Value::array();
+                    names.push(val);
+                    p.set("task_names", names);
+                    if (tb_mg_use_normal_token_) {
+                        mj::Value arp = mj::Value::object();
+                        arp.set("use_normal_token", true);
+                        p.set("auto_raise_potential", std::move(arp));
+                    }
+                    dispatch_tool("Custom", p, "\u81ea\u52a8\u63d0\u5347\u6f5c\u80fd");
+                } else if (val == "SS@Store@Begin") {
+                    std::string bl;
+                    auto add_tok = [&](const wchar_t* w) {
+                        if (!bl.empty()) bl += ";";
+                        bl += util::wide_to_utf8(w);
+                    };
+                    if (tb_mg_shop_instrument_) add_tok(L"\u6570\u636e\u589e\u8865\u4eea");
+                    if (tb_mg_shop_stick_) add_tok(L"\u6570\u636e\u589e\u8865\u6761");
+                    if (tb_mg_shop_lmd_) add_tok(L"\u9f99\u95e8\u5e01");
+                    if (tb_mg_shop_furniture_) add_tok(L"\u5bb6\u5177\u96f6\u4ef6");
+                    if (tb_mg_shop_other_ && !tb_mg_shop_blacklist_.empty()) {
+                        if (!bl.empty()) bl += ";";
+                        bl += tb_mg_shop_blacklist_;
+                    }
+                    mj::Value p = mj::Value::object();
+                    mj::Value names = mj::Value::array();
+                    names.push(val);
+                    p.set("task_names", names);
+                    if (!bl.empty()) p.set("event_shop_blacklist", bl);
+                    dispatch_tool("Custom", p, "\u6d3b\u52a8\u5546\u5e97");
                 } else {
                     mj::Value p = mj::Value::object();
-                    const char* tname = tb_mg_kind_ == 0 ? "SS@Store@Begin"
-                                      : tb_mg_kind_ == 1 ? "MiniGame@MaterialSynthesis@Begin"
-                                      : tb_mg_kind_ == 2 ? "MiniGame@AutoRaisePotential@Begin"
-                                                         : "MiniGame@SecretFront@Begin";
-                    p.set("task_names", tname);
-                    if (tb_mg_kind_ == 0 && !tb_mg_shop_blacklist_.empty()) {
-                        p.set("event_shop_blacklist", tb_mg_shop_blacklist_);
-                    }
-                    if (tb_mg_kind_ == 2) {
-                        p.set("use_normal_token", tb_mg_use_normal_token_);
-                    }
+                    mj::Value names = mj::Value::array();
+                    names.push(val);
+                    p.set("task_names", names);
                     dispatch_tool("Custom", p, "\u5c0f\u6e38\u620f");
+                }
+            }
+        }
+
+        // 右侧：选中条目的选项与提示
+        int mx = list_card.right + 14;
+        int mw = body.right - mx - 12;
+        int my = body.top + 14;
+        int lx = mx, rx2 = mx + 84, rr = mx + mw;
+        if (sel) {
+            gui_.text_clipped({ lx, my, rr, my + 22 }, sel->display, gui_.theme.text, gui_.font_bold);
+            my += 28;
+            const std::string& v = sel->value;
+            if (v == "Reclamation") {
+                gui_.text(lx, my + 4, L"\u6f14\u7b97\u4e3b\u9898", gui_.theme.dim, gui_.font_small);
+                int th = gui_.option_strip("tb-mg-ra-theme", { rx2, my, rr, my + 26 },
+                                           { L"\u6c99\u6d32\u9057\u95fb (Tales)", L"\u6c99\u4e2d\u4e4b\u706b (Fire)" }, tb_ra_theme_);
+                if (th >= 0) tb_ra_theme_ = th;
+                my += 34;
+                gui_.text(lx, my + 4, L"\u8fd0\u884c\u6a21\u5f0f", gui_.theme.dim, gui_.font_small);
+                int md = gui_.option_strip("tb-mg-ra-mode", { rx2, my, rr, my + 26 },
+                                           { L"\u65e0\u5b58\u6863", L"\u8bfb\u6863" }, tb_ra_mode_);
+                if (md >= 0) tb_ra_mode_ = md;
+                my += 34;
+                gui_.text(lx, my + 4, L"\u5236\u4f5c\u5de5\u5177", gui_.theme.dim, gui_.font_small);
+                gui_.text_input("tb-mg-ra-tools", { rx2, my, rr, my + 26 }, tb_ra_tools_,
+                                L"\u5206\u53f7\u5206\u9694\uff0c\u7559\u7a7a\u4e0d\u5236\u4f5c");
+                my += 34;
+                gui_.text(lx, my + 4, L"\u5236\u4f5c\u8f6e\u6570", gui_.theme.dim, gui_.font_small);
+                gui_.number_input("tb-mg-ra-batch", { rx2, my, rx2 + 110, my + 26 }, L"", tb_ra_batches_, 1, 1, 999);
+                int ih = gui_.option_strip("tb-mg-ra-inc", { rx2 + 120, my, rr, my + 26 },
+                                           { L"\u8fde\u70b9", L"\u957f\u6309" }, tb_ra_inc_);
+                if (ih >= 0) tb_ra_inc_ = ih;
+                my += 34;
+                CheckState cs = tb_ra_clear_store_ ? CheckState::On : CheckState::Off;
+                if (gui_.checkbox3("tb-mg-ra-clr", { lx, my, rr, my + 24 },
+                                   L"\u4efb\u52a1\u5b8c\u6210\u540e\u8d2d\u4e70\u5546\u5e97", cs)) {
+                    tb_ra_clear_store_ = (cs == CheckState::On);
+                }
+                my += 30;
+            } else if (v == "StrongholdProtocol@Farm@Begin") {
+                bool badge = tb_mg_sp_mode_ == 0;
+                gui_.text(lx, my + 4, L"\u536b\u620d\u534f\u8bae\u4e3b\u9898", gui_.theme.dim, gui_.font_small);
+                int se = gui_.option_strip("tb-mg-sp-season", { rx2, my, rx2 + 200, my + 26 },
+                                           { L"\u76df\u7ea6", L"\u89c4\u7a0b" }, tb_mg_sp_season_);
+                if (se >= 0) tb_mg_sp_season_ = se;
+                my += 34;
+                gui_.text(lx, my + 4, L"\u6a21\u5f0f", gui_.theme.dim, gui_.font_small);
+                int mo = gui_.option_strip("tb-mg-sp-mode", { rx2, my, rr, my + 26 },
+                                           { L"\u5237\u89d2\u6807\uff08\u5b8c\u6574\u901a\u5173\uff09", L"\u5237\u5206\uff08\u653e\u751f\u901f\u901a\uff09" },
+                                           tb_mg_sp_mode_);
+                if (mo >= 0) tb_mg_sp_mode_ = mo;
+                my += 34;
+                if (tb_mg_sp_mode_ == 0 && tb_mg_sp_season_ == 1) {
+                    gui_.text(lx, my + 4, L"\u89d2\u6807\u76ee\u6807", gui_.theme.dim, gui_.font_small);
+                    int tg = gui_.option_strip("tb-mg-sp-target", { rx2, my, rr, my + 26 },
+                                               { L"\u91d1\u8272\u89d2\u6807\uff08\u901a\u5173 3 \u6b21\uff09", L"\u5f69\u8272\u89d2\u6807\uff08\u901a\u5173 6 \u6b21\uff09" },
+                                               tb_mg_sp_target_);
+                    if (tg >= 0) tb_mg_sp_target_ = tg;
+                    my += 34;
+                    gui_.text(lx, my + 4, L"\u901a\u5173\u5c40\u6570", gui_.theme.dim, gui_.font_small);
+                    gui_.number_input("tb-mg-sp-runs", { rx2, my, rx2 + 120, my + 26 }, L"", tb_mg_sp_runs_, 1, 1, 999);
+                    my += 34;
+                } else if (tb_mg_sp_season_ == 0) {
+                    gui_.text_clipped({ lx, my, rr, my + 22 }, L"\u8be5\u8d5b\u5b63\u672a\u5f00\u653e\uff0c\u65e0\u6cd5\u4f7f\u7528",
+                                      gui_.theme.warn, gui_.font_small);
+                    my += 24;
+                }
+            } else if (v == "MiniGame@SecretFront") {
+                gui_.text(lx, my + 4, L"\u7ed3\u5c40", gui_.theme.dim, gui_.font_small);
+                int en = gui_.option_strip("tb-mg-sf-end", { rx2, my, rx2 + 200, my + 26 },
+                                           { L"A", L"B", L"C", L"D", L"E" }, tb_mg_secret_ending_);
+                if (en >= 0) tb_mg_secret_ending_ = en;
+                my += 34;
+                gui_.text(lx, my + 4, L"\u4f18\u5148\u7cfb\u5217\u4e8b\u4ef6", gui_.theme.dim, gui_.font_small);
+                static const wchar_t* kEv[] = { L"\u4e0d\u9009", L"\u652f\u63f4\u4f5c\u6218\u5e73\u53f0", L"\u6e38\u4fa0", L"\u8be1\u5f71\u8ff7\u8e2a" };
+                static const char* kEvVal[] = { "", "\u652f\u63f4\u4f5c\u6218\u5e73\u53f0", "\u6e38\u4fa0", "\u8be1\u5f71\u8ff7\u8e2a" };
+                int cur_ev = 0;
+                for (int i = 0; i < 4; ++i) if (tb_mg_secret_event_ == kEvVal[i]) cur_ev = i;
+                int ev = gui_.option_strip("tb-mg-sf-ev", { rx2, my, rr, my + 26 },
+                                           { kEv[0], kEv[1], kEv[2], kEv[3] }, cur_ev);
+                if (ev >= 0) tb_mg_secret_event_ = kEvVal[ev];
+                my += 34;
+            } else if (v == "MiniGame@AutoRaisePotential@Begin") {
+                CheckState ts = tb_mg_use_normal_token_ ? CheckState::On : CheckState::Off;
+                if (gui_.checkbox3("tb-mg-tok", { lx, my, rr, my + 24 },
+                                   L"\u4e2d\u575a\u4fe1\u7269\u4e0d\u8db3\u65f6\u4f7f\u7528\u666e\u901a\u4fe1\u7269", ts)) {
+                    tb_mg_use_normal_token_ = (ts == CheckState::On);
+                }
+                my += 32;
+            } else if (v == "SS@Store@Begin") {
+                gui_.text(lx, my + 2, L"\u52fe\u9009\u7684\u5546\u54c1\u5c06\u52a0\u5165\u9ed1\u540d\u5355", gui_.theme.dim, gui_.font_small);
+                my += 22;
+                auto item_chk = [&](const char* cid, const wchar_t* label, bool& flag, int col) {
+                    RECT r{ lx + col * 150, my, lx + col * 150 + 146, my + 22 };
+                    CheckState st = flag ? CheckState::On : CheckState::Off;
+                    if (gui_.checkbox3(cid, r, label, st)) flag = (st == CheckState::On);
+                };
+                item_chk("tb-mg-sh-1", L"\u6570\u636e\u589e\u8865\u4eea", tb_mg_shop_instrument_, 0);
+                item_chk("tb-mg-sh-2", L"\u6570\u636e\u589e\u8865\u6761", tb_mg_shop_stick_, 1);
+                my += 26;
+                item_chk("tb-mg-sh-3", L"\u9f99\u95e8\u5e01", tb_mg_shop_lmd_, 0);
+                item_chk("tb-mg-sh-4", L"\u5bb6\u5177\u96f6\u4ef6", tb_mg_shop_furniture_, 1);
+                my += 26;
+                {
+                    CheckState st = tb_mg_shop_other_ ? CheckState::On : CheckState::Off;
+                    if (gui_.checkbox3("tb-mg-sh-5", { lx, my, lx + 180, my + 22 },
+                                       L"\u5176\u4ed6\u81ea\u5b9a\u4e49\u5546\u54c1", st)) {
+                        tb_mg_shop_other_ = (st == CheckState::On);
+                    }
+                    my += 26;
+                }
+                if (tb_mg_shop_other_) {
+                    gui_.text(lx, my + 4, L"\u9ed1\u540d\u5355", gui_.theme.dim, gui_.font_small);
+                    gui_.text_input("tb-mg-bl", { lx + 70, my, rr, my + 24 }, tb_mg_shop_blacklist_,
+                                    L"\u5206\u53f7\u5206\u9694");
+                    my += 30;
+                }
+            } else if (v == "MiniGame@MaterialSynthesis@Begin") {
+                gui_.text_clipped({ lx, my, rr, my + 22 },
+                                  L"\u81ea\u52a8\u8ba1\u7b97\u5de5\u5382\u5408\u6210\u914d\u65b9\u5e76\u6279\u91cf\u5408\u6210\u6750\u6599",
+                                  gui_.theme.dim, gui_.font_small);
+                my += 24;
+            }
+            // 说明文字（按宽度逐字换行）
+            if (sel && !sel->tip.empty()) {
+                my += 6;
+                int max_y = body.bottom - 14;
+                const int maxw = (std::max)(60, rr - lx);
+                std::wstring cur;
+                int used = 0;
+                int lines = 0;
+                for (wchar_t ch : sel->tip) {
+                    if (ch == L'\n') {
+                        if (my <= max_y) gui_.text_clipped({ lx, my, rr, my + 18 }, cur, gui_.theme.dim, gui_.font_small);
+                        cur.clear(); used = 0; my += 20; if (++lines > 14) break;
+                        continue;
+                    }
+                    int cw = gui_.text_size(std::wstring(1, ch), gui_.font_small).cx;
+                    if (used + cw > maxw && !cur.empty()) {
+                        if (my <= max_y) gui_.text_clipped({ lx, my, rr, my + 18 }, cur, gui_.theme.dim, gui_.font_small);
+                        cur.clear(); used = 0; my += 20; if (++lines > 14) break;
+                    }
+                    cur += ch; used += cw;
+                }
+                if (!cur.empty() && my <= max_y && lines <= 14)
+                    gui_.text_clipped({ lx, my, rr, my + 18 }, cur, gui_.theme.dim, gui_.font_small);
+            }
+        }
+    } else {
+        // 视频识别（原「小游戏 & 视频识别」中的视频识别，单独成页）
+        int y0 = body.top + 14;
+        int lx = body.left + 18, rr = body.right - 18;
+        gui_.text(lx, y0 + 4, L"\u5f55\u5c4f\u89c6\u9891", gui_.theme.dim, gui_.font_small);
+        gui_.text_input("tb-vid-path", { lx + 86, y0, rr - 72, y0 + 26 }, tb_video_path_,
+                        L"\u9009\u62e9 .mp4 / .mkv \u6218\u6597\u89c6\u9891\u8fdb\u884c\u8bc6\u522b");
+        if (gui_.button("tb-vid-pick", { rr - 66, y0, rr, y0 + 26 }, L"\u6d4f\u89c8", 0)) {
+            defer_ui([this] {
+                std::string p = browse_file_dialog(L"\u9009\u62e9\u6218\u6597\u89c6\u9891",
+                                                   L"Video\0*.mp4;*.mkv;*.avi\0All Files\0*.*\0");
+                if (!p.empty()) tb_video_path_ = p;
+            });
+        }
+        y0 += 36;
+        if (!busy) {
+            if (gui_.button("tb-mg-run", { lx, y0, lx + 130, y0 + 32 }, L"\u25b6 \u5f00\u59cb\u6267\u884c", 1, !id.empty())) {
+                if (tb_video_path_.empty()) {
+                    set_notice("\u8bf7\u5148\u9009\u62e9\u89c6\u9891\u6587\u4ef6");
+                } else {
+                    mj::Value p = mj::Value::object();
+                    p.set("filename", tb_video_path_);
+                    dispatch_tool("VideoRecognition", p, "\u89c6\u9891\u8bc6\u522b");
                 }
             }
         } else {
