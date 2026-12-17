@@ -53,6 +53,7 @@ public:
     void debug_open_ctx_menu(const std::string& task);
     void debug_open_new_exec();
     void debug_open_new_emu();
+    void debug_open_edit_schedule(bool smart_agent);
     void debug_open_emu_preview(const std::string& id) { start_emu_preview(id); }
     static std::string task_type_name(const std::string& key);
     std::vector<std::string> debug_task_keys(const std::string& id);
@@ -211,6 +212,7 @@ private:
     int edit_sched_exec_idx_ = 0;
     std::vector<std::string> edit_sched_exec_ids_;
     bool edit_sched_enabled_ = true;
+    bool edit_sched_agent_ = false;
     std::string edit_sched_times_ = "04:00";
     bool edit_sched_wd_[7] = { true, true, true, true, true, true, true };
     bool edit_sched_force_ = false;
