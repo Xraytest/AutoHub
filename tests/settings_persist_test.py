@@ -20,6 +20,49 @@ CASES = [
      "update_auto_maa": True, "update_auto_maaend": False},
 ]
 
+# 定时页布局样式（ui.sched_layout）：缺省/非法值回退双列，用户选择原样回读
+LAYOUT_CASES = [
+    (None, "double"),
+    ({"last_page": "schedules", "last_exec_id": "", "sched_layout": "single"}, "single"),
+    ({"last_page": "schedules", "last_exec_id": "", "sched_layout": "double"}, "double"),
+    ({"sched_layout": "bogus"}, "double"),
+]
+
+
+def run_layout_case(i, ui, expected, exe, state):
+    data = {
+        "proxy": {"mode": "none", "host": "127.0.0.1", "port": 7890,
+                  "user": "", "pass": ""},
+        "mirrorchyan_cdk": "",
+        "llm": {"enabled": False, "base_url": "https://api.deepseek.com",
+                "api_key": "", "model": "deepseek-chat"},
+        "startup_update": {},
+    }
+    if ui is not None:
+        data["ui"] = ui
+    state.parent.mkdir(parents=True, exist_ok=True)
+    state.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        r = subprocess.run([str(exe), "--settings-dump"], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=60, cwd=exe.parent,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(f"  布局用例 {i}: FAIL（{e}）")
+        return False
+    if r.returncode != 0:
+        print(f"  布局用例 {i}: FAIL（退出码 {r.returncode}）: {r.stderr.strip()}")
+        return False
+    try:
+        got = json.loads(r.stdout).get("ui", {}).get("sched_layout")
+    except Exception as e:
+        print(f"  布局用例 {i}: FAIL（JSON 解析失败: {e}）")
+        return False
+    ok = got == expected
+    print(f"  布局用例 {i}: {'PASS' if ok else 'FAIL'}")
+    if not ok:
+        print(f"    ui.sched_layout: 期望 {expected} 实际 {got}")
+    return ok
+
 
 def run_case(i, su, exe, state):
     data = {
@@ -73,6 +116,8 @@ def main():
         shutil.copyfile(source, exe)
         state = sandbox / "MaaHubData" / "state" / "settings.json"
         results = [run_case(i, su, exe, state) for i, su in enumerate(CASES, 1)]
+        results += [run_layout_case(i, ui, exp, exe, state)
+                    for i, (ui, exp) in enumerate(LAYOUT_CASES, 1)]
     all_ok = all(results)
     print("\n" + ("ALL PASS" if all_ok else "FAILED"))
     return 0 if all_ok else 1

@@ -4,6 +4,7 @@
 #include "../util.hpp"
 
 #include <windows.h>
+#include <atomic>
 #include <random>
 #include <algorithm>
 
@@ -387,6 +388,27 @@ public:
         }
 
         std::vector<std::string> seen;
+        // 官方预置分组：interface.json 的 group 列表（界面顺序 + 语言包中文标签）。
+        // 任务自己的 group 数组指向这里；UI 按此顺序分类展示。
+        groups_ = mj::Value::array();
+        std::map<std::string, std::pair<std::string, int>> group_info;
+        if (auto* gs = interface_.find("group"); gs && gs->is_array()) {
+            int gi = 0;
+            for (auto& g : gs->items()) {
+                if (!g.is_object()) continue;
+                std::string gn = g.get_str("name", "");
+                if (gn.empty()) continue;
+                std::string gl = zh_ref(g.get_str("label", ""));
+                if (gl.empty()) gl = gn;
+                group_info[gn] = { gl, gi };
+                mj::Value gv = mj::Value::object();
+                gv.set("name", gn);
+                gv.set("label", gl);
+                gv.set("order", gi++);
+                gv.set("default_expand", g.get_bool("default_expand", true));
+                groups_.push(gv);
+            }
+        }
         for (auto& d : docs) {
             const std::string& rel = d.first;
             bool is_preset = rel.find("preset") != std::string::npos;
@@ -412,6 +434,22 @@ public:
                 // entry 是真正 post 给核心的 pipeline 节点名，展示名直接 post 会秒失败（#33）
                 tv.set("entry", mj::Value(rt.entry));
                 tv.set("params", task_option_specs(t, all_opts));
+                std::string gname, glabel;
+                int gorder = 100000;
+                if (auto* ga = t.find("group"); ga && ga->is_array() && !ga->items().empty()
+                    && ga->items()[0].is_string()) {
+                    gname = ga->items()[0].as_string();
+                    auto git = group_info.find(gname);
+                    if (git != group_info.end()) {
+                        glabel = git->second.first;
+                        gorder = git->second.second;
+                    } else {
+                        glabel = gname;
+                    }
+                }
+                tv.set("group", mj::Value(gname));
+                tv.set("group_label", mj::Value(glabel));
+                tv.set("group_order", (int64_t)gorder);
                 out.push_back(std::move(tv));
             }
         }
@@ -1506,6 +1544,22 @@ public:
             last_win_probe_ = now;
         }
         if (tasker_ && pending_task_ > 0 && st_.run == "running") {
+            // ISS-106：MaaFramework 先发 Tasker.Task.Succeeded/Failed，再等 post_inactive()
+            // 收尾；收尾卡住时 MaaTaskerStatus 会一直停在 2000。事件只在回调线程记下
+            // 结果（不加锁，避免与持有 st_mtx_ 的 status() 互锁），在这里统一落终态。
+            const int64_t ev_task = event_terminal_task_.load(std::memory_order_acquire);
+            if (ev_task == pending_task_) {
+                const bool ok = event_terminal_ok_.load(std::memory_order_acquire) != 0;
+                const std::string result = "task_id=" + std::to_string(pending_task_)
+                    + (ok ? " event=Tasker.Task.Succeeded" : " event=Tasker.Task.Failed");
+                util::trace("maaend terminal " + result);
+                st_.run = ok ? "idle" : "failed";
+                if (!ok) st_.last_error = result;
+                pending_task_ = 0;
+                event_terminal_task_.store(0, std::memory_order_release);
+            }
+        }
+        if (tasker_ && pending_task_ > 0 && st_.run == "running") {
             const int code = fn_.MaaTaskerStatus(tasker_, pending_task_);
             if (code != 1000 && code != 2000) { // pending / running
                 const std::string result = "task_id=" + std::to_string(pending_task_) + " status=" + std::to_string(code);
@@ -1531,6 +1585,7 @@ public:
     }
 
     std::vector<mj::Value> task_catalog() const override { return catalog_; }
+    mj::Value task_groups() const override { return groups_; }
 
     std::vector<AdapterEvent> drain_events() override {
         std::lock_guard<std::mutex> lk(ev_mtx_);
@@ -1697,7 +1752,14 @@ private:
                 ev.details.set("_raw", mj::Value(raw));
             }
         }
-        // Terminal state comes from MaaTaskerStatus for the posted id, not an unscoped callback.
+        // Terminal state for the posted id comes from MaaTaskerStatus or from the
+        // task-scoped Tasker.Task.Succeeded/Failed event (applied in status(), ISS-106).
+        if ((message == "Tasker.Task.Succeeded" || message == "Tasker.Task.Failed")
+            && ev.task_id > 0) {
+            event_terminal_task_.store(ev.task_id, std::memory_order_release);
+            event_terminal_ok_.store(message == "Tasker.Task.Succeeded" ? 1 : 0,
+                                     std::memory_order_release);
+        }
         if (message == "Node.PipelineNode.Starting") check_and_refit_window();
         emit(std::move(ev));
     }
@@ -1717,6 +1779,9 @@ private:
     void* tasker_ = nullptr;
     bool loaded_ = false;
     mutable int64_t pending_task_ = 0;
+    // 最近一次 Tasker.Task.Succeeded/Failed 事件（task_id + 结果），由 status() 消费。
+    mutable std::atomic<int64_t> event_terminal_task_{0};
+    mutable std::atomic<int> event_terminal_ok_{0};
     void* res_ = nullptr;
     void* ctrl_ = nullptr;
     SinkT sink_ = nullptr;
@@ -1729,6 +1794,7 @@ private:
     Fn fn_;
     AgentFn afn_;
     std::vector<mj::Value> catalog_;
+    mj::Value groups_ = mj::Value::array();   // 官方预置分组（interface.json group，中文标签）
     mj::Value all_opts_ = mj::Value::object();          // 合并后的 option 定义表
     std::map<std::string, TaskRoute> routes_;           // 任务名 → entry 节点 + 默认 override
     std::map<std::string, PreTask> pretasks_;           // pretask 名 → agent 子进程调用方式

@@ -106,6 +106,7 @@ struct ExecutorEntry {
     // 运行时（不持久化）
     std::shared_ptr<WorkerClient> worker;
     mj::Value catalog = mj::Value::array();      // 目录缓存
+    mj::Value catalog_groups = mj::Value::array(); // 官方预置任务分组缓存
     double catalog_ts = 0;                       // 目录缓存时间戳
     mj::Value status_cache = mj::Value::object();// 状态缓存
     double status_ts = 0;                        // 状态缓存时间戳
@@ -437,6 +438,7 @@ public:
                 next.core_id = latest.id;
                 next.config = build_worker_config(next);
                 next.catalog = mj::Value::array();
+                next.catalog_groups = mj::Value::array();
                 next.catalog_ts = 0;
                 std::string err;
                 if (persist_executors_locked(staged, err)) it->second = std::move(next);
@@ -618,6 +620,29 @@ public:
                 it->second.catalog = r;
                 it->second.catalog_ts = util::now_sec();
             }
+            return r;
+        }
+        return mj::Value::array();
+    }
+
+    // 官方预置任务分组（MaaEnd 的 interface.json group）：同样按目录 TTL 缓存
+    mj::Value executor_task_groups(const std::string& id, double ttl_sec = 30.0) {
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            auto it = executors_.find(id);
+            if (it != executors_.end() && it->second.catalog_groups.is_array()
+                && !it->second.catalog_groups.items().empty()
+                && util::now_sec() - it->second.catalog_ts < ttl_sec) {
+                return it->second.catalog_groups;
+            }
+        }
+        auto w = worker_of(id);
+        if (!w) return mj::Value::array();
+        mj::Value r;
+        if (w->call("task_groups", mj::Value::object(), 15000, r) && r.is_array()) {
+            std::lock_guard<std::mutex> lk(mtx_);
+            auto it = executors_.find(id);
+            if (it != executors_.end()) it->second.catalog_groups = r;
             return r;
         }
         return mj::Value::array();
@@ -1181,6 +1206,7 @@ public:
             }
             // 任务目录（后台线程查询，UI 只读快照，绝不阻塞渲染）
             j.set("catalog", executor_catalog(id, 0));
+            j.set("task_groups", executor_task_groups(id, 0));
             execs.push(std::move(j));
         }
         v.set("executors", std::move(execs));
@@ -1302,7 +1328,7 @@ public:
     // 规范任务序（MAA 原生语义）：StartUp 恒第一（先拉起游戏），中段按官方日常链
     // Recruit→Infrast→Fight→Mall→Award 全序排列（与用户 TaskQueue 常见顺序一致），
     // CloseDown 恒最后；未识别任务保持相对次序、排在中段之后。
-    // maaend 的 CloseGamePC 同理排最后（先跑游戏内任务再关游戏）。
+    // maaend 的关游任务（CloseGamePC / 安卓端 CloseGame）同理排最后（先跑游戏内任务再关游戏）。
     // 背景：task-lists.json 由 std::set 字典序落盘（app_window save_task_list），
     // 不重排会变成 Award->Fight->...->StartUp，首任务找不到游戏直接失败；
     // 只提 StartUp/压 CloseDown 又会让 Award 抢在 Fight 前，与官方语义不符。
@@ -1326,17 +1352,29 @@ public:
             return tasks;
         }
         if (kind == "maaend") {
-            const std::string last = "CloseGamePC";
-            auto it = std::find_if(tasks.begin(), tasks.end(), [&](const std::string& t) {
-                return task_base_name(t) == last;
-            });
-            if (it != tasks.end() && it != tasks.end() - 1) {  // 存在且不在末位 -> 移到末尾
-                std::string moved = *it;
-                tasks.erase(it);
-                tasks.push_back(std::move(moved));
+            auto is_close = [](const std::string& t) {
+                const std::string base = task_base_name(t);
+                return base == "CloseGamePC" || base == "CloseGame";
+            };
+            if (!tasks.empty() && !is_close(tasks.back())) {
+                auto it = std::find_if(tasks.begin(), tasks.end(), is_close);
+                if (it != tasks.end()) {  // 存在且不在末位 -> 移到末尾
+                    std::string moved = *it;
+                    tasks.erase(it);
+                    tasks.push_back(std::move(moved));
+                }
             }
         }
         return tasks;
+    }
+
+    // 「完成后关游」追加的任务名。MAA 用 CloseDown；MaaEnd 在 ADB 托管模拟器上必须用
+    // 安卓端 CloseGame（CloseGamePC 是主机端动作，只会去结束主机 Endfield.exe 进程），
+    // 未绑模拟器的 Win32 执行器才用 CloseGamePC。
+    static std::string close_game_task_for(const ExecutorEntry& e) {
+        if (e.kind == "maa") return "CloseDown";
+        if (e.config.get_path_str("connect.mode", "") == "adb") return "CloseGame";
+        return "CloseGamePC";
     }
 
     std::string run_task_sequence(const std::string& exec_id,
@@ -1348,6 +1386,8 @@ public:
             SeqGuard(Hub* hub, std::string exec) : h(hub), id(std::move(exec)) {
                 std::lock_guard<std::mutex> lk(h->tp_mtx_);
                 owns = h->seq_running_.insert(id).second;
+                // 新序列开始即清掉上一次「停止」留下的信号，否则整串会在第一步前被当作 stopped。
+                if (owns) h->exec_stop_flags_.erase(id);
             }
             ~SeqGuard() {
                 if (owns) {
@@ -1468,6 +1508,9 @@ public:
         {
             std::lock_guard<std::mutex> lk(tp_mtx_);
             if (!seq_running_.insert(exec_id).second) return false;
+            // 调度/启动序列同样以新一次派发为准：清掉旧的停止信号（force_start 先停后跑时，
+            // 旧序列已退出才走到这里）。
+            exec_stop_flags_.erase(exec_id);
             ++active_seq_count_;
         }
         auto done_flag = std::make_shared<std::atomic<bool>>(false);
@@ -1483,6 +1526,7 @@ public:
             {
                 std::lock_guard<std::mutex> lk(tp_mtx_);
                 seq_running_.erase(exec_id);
+                exec_stop_flags_.erase(exec_id);
                 if (active_seq_count_ > 0) --active_seq_count_;
             }
             seq_cv_.notify_all();
@@ -1595,13 +1639,18 @@ public:
         bool updated = false;
         for (auto& ex : arr) {
             if (ex.get_str("id", "") == id) {
-                std::string lrd = ex.get_str("last_run_date", "");
-                std::string lrt = ex.get_str("last_run_time", "");
-                mj::Value lrs = ex.find("last_run_slots") ? *ex.find("last_run_slots") : mj::Value();
+                // 换了执行器或时段就视为新计划，不沿用旧 last_run_*，
+                // 否则新目标同日到点会被 slot_already_ran 当作已跑而吞掉。
+                const bool same_plan = ex.get_str("exec_id", "") == entry_in.get_str("exec_id", "")
+                    && mj::Value::dump(ex.find("times") ? *ex.find("times") : mj::Value())
+                       == mj::Value::dump(entry_in.find("times") ? *entry_in.find("times") : mj::Value());
+                std::string lrd = same_plan ? ex.get_str("last_run_date", "") : "";
+                std::string lrt = same_plan ? ex.get_str("last_run_time", "") : "";
+                mj::Value lrs = (same_plan && ex.find("last_run_slots")) ? *ex.find("last_run_slots") : mj::Value();
                 ex = entry_in;
                 if (!lrd.empty() && ex.get_str("last_run_date", "").empty()) ex.set("last_run_date", lrd);
                 if (!lrt.empty() && ex.get_str("last_run_time", "").empty()) ex.set("last_run_time", lrt);
-                if (lrs.is_array() && !ex.has("last_run_slots")) ex.set("last_run_slots", lrs);
+                if (lrs.is_array() && !lrs.items().empty() && !ex.has("last_run_slots")) ex.set("last_run_slots", lrs);
                 updated = true;
                 break;
             }
@@ -1658,7 +1707,7 @@ public:
         std::vector<std::string> tasks = schedule_task_list_for(exec_id);
         if (tasks.empty()) return false;
         if (entry.get_bool("close_game_after", false)) {
-            std::string close_t = (e.kind == "maa") ? "CloseDown" : "CloseGamePC";
+            std::string close_t = close_game_task_for(e);
             if (std::none_of(tasks.begin(), tasks.end(), [&](const std::string& t) {
                     return task_base_name(t) == close_t;
                 })) tasks.push_back(close_t);
@@ -1666,7 +1715,7 @@ public:
         bool force = entry.get_bool("force_start", false);
         bool busy = !running_task_of(exec_id).empty() || is_seq_running(exec_id);
         if (busy && !force) return false;
-        if (!worker_of(exec_id)) spawn_worker(exec_id);
+        if (!ensure_worker(exec_id)) return false;
         if (busy && force) {
             request_stop_executor(exec_id);
             std::thread([this, exec_id, tasks = std::move(tasks)]() mutable {
@@ -1827,7 +1876,7 @@ public:
                 continue;
             }
             if (entry.get_bool("close_game_after", false)) {
-                std::string close_t = (e.kind == "maa") ? "CloseDown" : "CloseGamePC";
+                std::string close_t = close_game_task_for(e);
                 if (std::none_of(tasks.begin(), tasks.end(), [&](const std::string& t) {
                         return task_base_name(t) == close_t;
                     })) {
@@ -1836,49 +1885,53 @@ public:
             }
             if (!queued_execs.insert(exec_id).second) continue; // 同执行器同轮不重复入队
             if (stopping_) return 0;
-            if (!worker_of(exec_id)) spawn_worker(exec_id);
+            ensure_worker(exec_id);
             due.push_back({ i, entry.get_str("id", ""),
                             exec_id + "\x1f" + entry.get_str("source", ""),
                             matched_slot, /*skipped=*/false });
             fires.push_back({ exec_id, std::move(tasks), busy && force_start });
         }
-        if (fires.empty() || stopping_) return 0;
-
-        // 先标记当日+时段已触发再 fire：长任务期间 10 秒 tick 不会重复入队
-        {
-            std::lock_guard<std::mutex> lk(sched_mtx_);
-            mj::Value& live = schedules_["entries"];
-            if (live.is_array()) {
-                auto& arr = live.items();
-                for (auto& d : due) {
-                    if (d.idx >= arr.size()) continue;
-                    mj::Value& e2 = arr[d.idx];
-                    bool match = (!d.id.empty() && e2.get_str("id", "") == d.id)
-                              || (e2.get_str("exec_id", "") + "\x1f" + e2.get_str("source", "") == d.key);
-                    if (match) {
-                        e2.set("last_run_date", today);
-                        e2.set("last_run_time", d.slot);
-                        // 只保留今天的 slot 记录（每天重置，天然有界）
-                        mj::Value keep = mj::Value::array();
-                        if (auto* old = e2.find("last_run_slots"); old && old->is_array()) {
-                            for (auto& s : old->items()) {
-                                const std::string& sv = s.as_string();
-                                if (sv.rfind(today + "@", 0) == 0) keep.push(s);
+        if (stopping_) return 0;
+        if (!due.empty()) {
+            // 先标记当日+时段已触发/已作废再 fire：长任务期间 10 秒 tick 不会重复入队。
+            // 全部命中都是忙作废（fires 为空）时也要落盘 skipped_busy——Core 语义是
+            // 该分钟在第一次评估时就被一次性消费，同分钟后续 tick 不再重试。
+            {
+                std::lock_guard<std::mutex> lk(sched_mtx_);
+                mj::Value& live = schedules_["entries"];
+                if (live.is_array()) {
+                    auto& arr = live.items();
+                    for (auto& d : due) {
+                        if (d.idx >= arr.size()) continue;
+                        mj::Value& e2 = arr[d.idx];
+                        bool match = (!d.id.empty() && e2.get_str("id", "") == d.id)
+                                  || (e2.get_str("exec_id", "") + "\x1f" + e2.get_str("source", "") == d.key);
+                        if (match) {
+                            e2.set("last_run_date", today);
+                            e2.set("last_run_time", d.slot);
+                            // 只保留今天的 slot 记录（每天重置，天然有界）
+                            mj::Value keep = mj::Value::array();
+                            if (auto* old = e2.find("last_run_slots"); old && old->is_array()) {
+                                for (auto& s : old->items()) {
+                                    const std::string& sv = s.as_string();
+                                    if (sv.rfind(today + "@", 0) == 0) keep.push(s);
+                                }
                             }
+                            std::string sk = today + "@" + d.slot;
+                            if (std::none_of(keep.items().begin(), keep.items().end(),
+                                             [&](const mj::Value& v) { return v.as_string() == sk; })) {
+                                keep.push(mj::Value(sk));
+                            }
+                            e2.set("last_run_slots", std::move(keep));
+                            // skipped_busy：到点但忙（非强制）被作废；fired：已派发
+                            e2.set("last_run_status", d.skipped ? "skipped_busy" : "fired");
                         }
-                        std::string sk = today + "@" + d.slot;
-                        if (std::none_of(keep.items().begin(), keep.items().end(),
-                                         [&](const mj::Value& v) { return v.as_string() == sk; })) {
-                            keep.push(mj::Value(sk));
-                        }
-                        e2.set("last_run_slots", std::move(keep));
-                        // skipped_busy：到点但忙（非强制）被作废；fired：已派发
-                        e2.set("last_run_status", d.skipped ? "skipped_busy" : "fired");
                     }
                 }
             }
+            save_schedules();
         }
-        save_schedules();
+        if (fires.empty()) return 0;
 
         int fired = 0;
         for (auto& f : fires) {
@@ -2235,7 +2288,7 @@ private:
             }
             ExecutorEntry cur_exec;
             get_executor(step.exec_id, cur_exec);
-            if (!worker_of(step.exec_id)) ensure_worker(step.exec_id);
+            ensure_worker(step.exec_id);   // worker 已退出（指针还在）时同样重建
             auto w = worker_of(step.exec_id);
             if (!w) {
                 set_task_result(step.exec_id, step.task, "error");
@@ -2677,22 +2730,54 @@ private:
         return changed;
     }
 
-    // 调度派发用的任务序列：优先 task-lists.json[exec_id]（GUI 队列顺序）；
-    // 该执行器没有队列条目时回退到 task-checks.json 的勾选项，并按规范任务序排列。
+    // 调度派发用的任务序列：以 GUI 一键长草的勾选（task-checks.json）为权威，
+    // 与「Link Start!」的口径一致；任务先后沿用 task-lists.json 的队列顺序。
+    //   有队列条目：按队列顺序只保留已勾选项（移出队列的任务不会再被定时跑）。
+    //   无队列条目（旧版导入的执行器/未建队列）：用勾选列表本身。
+    //   无勾选记录（旧执行器）：原样使用 task-lists.json 队列。
+    //   结果按规范任务序排列；全空时返回空，由调度器记录跳过原因。
     std::vector<std::string> schedule_task_list_for(const std::string& exec_id,
                                                     const mj::Value* lists_cache = nullptr) const {
-        std::vector<std::string> tasks = load_exec_task_list(exec_id, lists_cache);
-        if (!tasks.empty()) return tasks;
+        mj::Value lists_local;
+        const mj::Value* lists = lists_cache;
+        if (!lists) {
+            std::string content;
+            if (util::read_file(util::data_sub("state") + "\\task-lists.json", content)
+                && mj::try_parse(content, lists_local) && lists_local.is_object())
+                lists = &lists_local;
+        }
+        bool has_queue = false;
+        std::vector<std::string> queue;
+        if (lists && lists->is_object()) {
+            if (auto* lst = lists->find(exec_id); lst && lst->is_array()) {
+                has_queue = true;
+                for (auto& t : lst->items())
+                    if (t.is_string() && !t.as_string().empty()) queue.push_back(t.as_string());
+            }
+        }
         std::string content;
         mj::Value checks;
         if (!util::read_file(util::data_sub("state") + "\\task-checks.json", content)
             || !mj::try_parse(content, checks) || !checks.is_object()) {
-            return tasks;
+            return queue;
         }
         auto* arr = checks.find(exec_id);
-        if (!arr || !arr->is_array()) return tasks;
-        for (auto& t : arr->items())
-            if (t.is_string() && !t.as_string().empty()) tasks.push_back(t.as_string());
+        if (!arr || !arr->is_array()) return queue;
+        std::vector<std::string> checked;
+        std::set<std::string> checked_set;
+        for (auto& t : arr->items()) {
+            if (!t.is_string()) continue;
+            const std::string name = t.as_string();
+            if (!name.empty() && checked_set.insert(name).second) checked.push_back(name);
+        }
+        std::vector<std::string> tasks;
+        if (has_queue) {
+            std::set<std::string> emitted;
+            for (const auto& t : queue)
+                if (checked_set.count(t) && emitted.insert(t).second) tasks.push_back(t);
+        } else {
+            tasks = checked;
+        }
         if (tasks.empty()) return tasks;
         ExecutorEntry e;
         const std::string kind = get_executor(exec_id, e) ? e.kind : "";

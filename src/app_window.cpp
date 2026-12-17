@@ -140,6 +140,57 @@ static std::vector<mj::Value> add_builtin_maa_tasks(const std::string& kind,
     return items;
 }
 
+// ＝＝终末地任务分类展示：按 core interface.json 的官方预置分组（顺序+中文标签）
+// 把任务排成「分组标题行 + 任务行」；无官方分组数据时回退平铺。
+struct TaskGroupRow {
+    bool header = false;
+    std::string group;     // 分组键（标题行用；"\x01other" = 未分组）
+    std::wstring title;    // 分组显示名
+    int count = 0;         // 组内任务数
+    int idx = -1;          // 原列表下标（任务行）
+};
+
+template <class SpecFn>
+static std::vector<TaskGroupRow> build_task_group_rows(
+        const std::vector<int>& idxs, SpecFn spec, const std::vector<mj::Value>& groups,
+        const std::set<std::string>& collapsed, bool hide_empty) {
+    std::vector<TaskGroupRow> rows;
+    if (groups.empty()) {
+        for (int idx : idxs) rows.push_back(TaskGroupRow{ false, "", L"", 0, idx });
+        return rows;
+    }
+    auto group_of = [&](int i) -> std::string {
+        const mj::Value& s = spec(i);
+        if (auto* g = s.find("group"); g && g->is_string()) return g->as_string();
+        return "";
+    };
+    std::map<std::string, std::vector<int>> by_group;
+    for (int idx : idxs) by_group[group_of(idx)].push_back(idx);
+    std::set<std::string> known;
+    auto emit = [&](const std::string& key, const std::wstring& title) {
+        auto it = by_group.find(key);
+        const int cnt = it == by_group.end() ? 0 : (int)it->second.size();
+        if (cnt == 0 && hide_empty) return;
+        rows.push_back(TaskGroupRow{ true, key, title, cnt, -1 });
+        if (collapsed.count(key) || it == by_group.end()) return;
+        for (int idx : it->second) rows.push_back(TaskGroupRow{ false, "", L"", 0, idx });
+    };
+    for (auto& g : groups) {
+        const std::string key = g.get_str("name", "");
+        if (key.empty() || !known.insert(key).second) continue;
+        std::string lbl = g.get_str("label", "");
+        emit(key, gui::widen(lbl.empty() ? key : lbl));
+    }
+    std::vector<int> rest;
+    for (int idx : idxs)
+        if (!known.count(group_of(idx))) rest.push_back(idx);
+    if (!rest.empty()) {
+        by_group["\x01other"] = rest;
+        emit("\x01other", L"未分组");
+    }
+    return rows;
+}
+
 static void sync_auto_start_registry(bool enable) {
     HKEY hk = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER,
@@ -1680,31 +1731,68 @@ void MaaHubWindow::draw_add_task_overlay(RECT area, const std::string& id,
             task_list_[id].insert(entry.first);
     }
     RECT list_r{ card.left + 16, card.top + 96, card.right - 16, card.bottom - 56 };
-    int row_h = 28;
-    int total = (int)all.size();
-    gui_.begin_scroll(list_r, total * row_h + 8,
-                      scroll_["addtask-list"]);
-    int y = list_r.top + 4 - (int)scroll_["addtask-list"];
-    for (int i = 0; i < total; ++i) {
-        std::string nm = all[i].get_str("name", "");
-        // 过滤
+    const int row_h = 28;
+    const int group_h = 26;
+    const bool grouped = kind == "maaend";
+    const std::vector<mj::Value> groups = grouped ? task_groups_of(id) : std::vector<mj::Value>{};
+    std::vector<int> idxs;
+    for (int i = 0; i < (int)all.size(); ++i) {
+        std::string nm = all[(size_t)i].get_str("name", "");
         if (!add_task_filter_.empty()) {
             std::wstring dn = display_name(kind, nm);
             std::string dn8 = util::wide_to_utf8(dn);
             if (dn8.find(add_task_filter_) == std::string::npos
-                && nm.find(add_task_filter_) == std::string::npos) {
-                continue;
-            }
+                && nm.find(add_task_filter_) == std::string::npos) continue;
         }
-        if (y + row_h < list_r.top) { y += row_h; continue; }
+        idxs.push_back(i);
+    }
+    auto& collapsed_groups = task_group_collapsed_[id];
+    std::vector<TaskGroupRow> rows;
+    if (grouped) {
+        auto spec_of = [&](int i) -> const mj::Value& { return all[(size_t)i]; };
+        rows = build_task_group_rows(idxs, spec_of, groups, collapsed_groups,
+                                     /*hide_empty=*/!add_task_filter_.empty());
+    } else {
+        for (int idx : idxs) rows.push_back(TaskGroupRow{ false, "", L"", 0, idx });
+    }
+    auto orow_h = [&](const TaskGroupRow& r) { return r.header ? group_h : row_h; };
+    int total_h = 4;
+    for (auto& r : rows) total_h += orow_h(r);
+    gui_.begin_scroll(list_r, total_h + 8, scroll_["addtask-list"]);
+    int y = list_r.top + 4 - (int)scroll_["addtask-list"];
+    for (size_t ri = 0; ri < rows.size(); ++ri) {
+        const TaskGroupRow& row = rows[ri];
+        const int rh = orow_h(row);
+        if (y + rh < list_r.top) { y += rh; continue; }
         if (y > list_r.bottom) break;
+        if (row.header) {
+            // 官方预置分组标题行（可折叠）
+            RECT hr{ list_r.left, y, list_r.right, y + rh - 1 };
+            const bool hov = gui_.input().mouse.x >= hr.left && gui_.input().mouse.x < hr.right
+                          && gui_.input().mouse.y >= hr.top && gui_.input().mouse.y < hr.bottom;
+            const bool collapsed = collapsed_groups.count(row.group) > 0;
+            if (hov) gui_.round_rect(hr, gui_.theme.hover, gui_.theme.hover, 4);
+            gui_.icon_chevron({ hr.left + 4, y + (rh - 16) / 2, hr.left + 20, y + (rh + 16) / 2 },
+                              gui_.theme.dim, !collapsed);
+            gui_.text_clipped({ hr.left + 24, y + 5, hr.right - 44, y + rh - 3 }, row.title,
+                              gui_.theme.primary_dark, gui_.font_small);
+            gui_.text_clipped({ hr.right - 40, y + 5, hr.right - 8, y + rh - 3 },
+                              std::to_wstring(row.count), gui_.theme.dim, gui_.font_small);
+            if (hov && gui_.input().pressed) {
+                if (collapsed) collapsed_groups.erase(row.group);
+                else collapsed_groups.insert(row.group);
+            }
+            y += rh;
+            continue;
+        }
+        const std::string nm = all[(size_t)row.idx].get_str("name", "");
         bool shown = false;
         for (const auto& key : task_list_[id]) {
             if (task_type_name(key) == nm) { shown = true; break; }
         }
         CheckState st = shown ? CheckState::On : CheckState::Off;
-        RECT row{ list_r.left, y, list_r.right - 32, y + row_h - 4 };
-        bool visibility_changed = gui_.checkbox3(("atc-" + id + "-" + nm).c_str(), row,
+        RECT row_rect{ list_r.left, y, list_r.right - 32, y + row_h - 4 };
+        bool visibility_changed = gui_.checkbox3(("atc-" + id + "-" + nm).c_str(), row_rect,
                            display_name(kind, nm), st, nullptr, true, !busy);
         if (visibility_changed && st != CheckState::Once) {
             if (st == CheckState::On) {
@@ -1721,7 +1809,7 @@ void MaaHubWindow::draw_add_task_overlay(RECT area, const std::string& id,
         if (gui_.button(("atc-add-" + id + "-" + nm).c_str(), add_b, L"＋", 0, !busy)) {
             add_task_instance(id, nm);
         }
-        y += row_h;
+        y += rh;
     }
     gui_.end_scroll();
 
@@ -2646,7 +2734,9 @@ void MaaHubWindow::page_executor(RECT content) {
     std::vector<mj::Value> all_tasks = catalog_of(kind);
     // 首次打开 MaaEnd 实例：默认任务列表取官方核心预设「全套日常」(DailyFull)。
     // 只在 state/task-lists.json 里该实例还没有记录时初始化一次，之后完全交给用户。
-    if (kind == "maaend" && !task_ui_seeded_[id]) {
+    // 目录还没就绪（启动首帧的快速快照没有 catalog）时不能烧掉一次性标志，
+    // 否则 MaaEnd 永远没有默认队列，定时也会以「no task list」跳过。
+    if (kind == "maaend" && !task_ui_seeded_[id] && !all_tasks.empty()) {
         task_ui_seeded_[id] = true;
         if (task_list_.find(id) == task_list_.end()) {
             std::set<std::string> picked;
@@ -2818,9 +2908,30 @@ void MaaHubWindow::page_executor(RECT content) {
     int n = (int)tasks.size();
     // 官方 ItemContainer MinHeight=24.5；任务多时滚动，不压缩到难以点击。
     int item_h = 25;
+    const int group_h = 26;
+
+    // 终末地（MaaEnd）：按核心 interface.json 的官方预置分组分类展示（标题行 + 任务行，可折叠）；
+    // MAA 保持官方 1:1 的平铺任务列表。
+    const bool grouped_list = is_end;
+    std::vector<TaskGroupRow> task_rows;
+    auto& collapsed_groups = task_group_collapsed_[id];
+    if (grouped_list) {
+        std::vector<int> idxs;
+        idxs.reserve(n);
+        for (int i = 0; i < n; ++i) idxs.push_back(i);
+        auto spec_of = [&](int i) -> const mj::Value& { return task_entries[(size_t)i].second; };
+        task_rows = build_task_group_rows(idxs, spec_of, task_groups_of(id), collapsed_groups,
+                                          /*hide_empty=*/false);
+    } else {
+        for (int i = 0; i < n; ++i) task_rows.push_back(TaskGroupRow{ false, "", L"", 0, i });
+    }
+    auto row_h = [&](const TaskGroupRow& r) { return r.header ? group_h : item_h; };
+    int list_total_h = 4;
+    for (auto& r : task_rows) list_total_h += row_h(r);
 
     // ---- 拖拽排序状态机（官方左列可拖动调整顺序，4px 移动阈值避免误触勾选/按钮）----
-    if (!busy && gui_.input().pressed
+    // 分类视图按官方分组归位，不参与拖拽排序（MAA 平铺列表保持原行为）。
+    if (!grouped_list && !busy && gui_.input().pressed
         && gui_.input().mouse.x >= left_col.left + 20 && gui_.input().mouse.x < left_col.right - 66
         && gui_.input().mouse.y >= list_top && gui_.input().mouse.y < left_card.bottom - ADD_ROW_H) {
         int idx = (gui_.input().mouse.y - (list_top - (int)scroll_["tasks-" + id])) / item_h;
@@ -2829,7 +2940,7 @@ void MaaHubWindow::page_executor(RECT content) {
             drag_start_y_ = gui_.input().mouse.y;
         }
     }
-    if (busy) {
+    if (busy || grouped_list) {
         drag_pending_task_.clear();
         drag_task_.clear();
         drop_before_ = -1;
@@ -2865,6 +2976,8 @@ void MaaHubWindow::page_executor(RECT content) {
                 if (to > (int)task_order_[id].size()) to = (int)task_order_[id].size();
                 task_order_[id].insert(task_order_[id].begin() + to, nm);
                 save_task_order();
+                // 调度器按 task-lists.json 保序，拖拽后同步重写，避免定时顺序与界面不一致。
+                save_task_list();
             }
             drag_task_.clear();
             drag_pending_task_.clear();
@@ -2876,10 +2989,35 @@ void MaaHubWindow::page_executor(RECT content) {
     }
 
     gui_.begin_scroll({ left_col.left, list_top, left_col.right, left_card.bottom - ADD_ROW_H },
-                      n * item_h + 8, scroll_["tasks-" + id]);
+                      grouped_list ? list_total_h + 8 : n * item_h + 8, scroll_["tasks-" + id]);
     int y = list_top - (int)scroll_["tasks-" + id];
-    for (int ti = 0; ti < n; ++ti) {
-        auto& entry = task_entries[ti];
+    for (size_t ri = 0; ri < task_rows.size(); ++ri) {
+        const TaskGroupRow& row = task_rows[ri];
+        const int rh = row_h(row);
+        if (y + rh < list_top) { y += rh; continue; }
+        if (y > left_card.bottom - ADD_ROW_H) break;
+        if (row.header) {
+            // 官方分组标题行：折叠箭头 + 中文分组名 + 组内任务数
+            RECT hr{ left_col.left, y, left_col.right, y + rh - 1 };
+            const bool hov = gui_.input().mouse.x >= hr.left && gui_.input().mouse.x < hr.right
+                          && gui_.input().mouse.y >= hr.top && gui_.input().mouse.y < hr.bottom;
+            const bool collapsed = collapsed_groups.count(row.group) > 0;
+            if (hov) gui_.round_rect(hr, gui_.theme.hover, gui_.theme.hover, 4);
+            gui_.icon_chevron({ hr.left + 4, y + (rh - 16) / 2, hr.left + 20, y + (rh + 16) / 2 },
+                              gui_.theme.dim, !collapsed);
+            gui_.text_clipped({ hr.left + 24, y + 5, hr.right - 44, y + rh - 3 }, row.title,
+                              gui_.theme.primary_dark, gui_.font_small);
+            gui_.text_clipped({ hr.right - 40, y + 5, hr.right - 8, y + rh - 3 },
+                              std::to_wstring(row.count), gui_.theme.dim, gui_.font_small);
+            if (hov && gui_.input().pressed) {
+                if (collapsed) collapsed_groups.erase(row.group);
+                else collapsed_groups.insert(row.group);
+            }
+            y += rh;
+            continue;
+        }
+        const int ti = row.idx;
+        auto& entry = task_entries[(size_t)ti];
         const mj::Value& t = entry.second;
         std::string name = entry.first;
         std::string type = task_type_name(name);
@@ -2889,8 +3027,6 @@ void MaaHubWindow::page_executor(RECT content) {
             auto cit = task_checks_.find(id);
             ui.checked = cit == task_checks_.end() || cit->second.count(name) > 0;
         }
-        if (y + item_h < list_top) { y += item_h; continue; }
-        if (y > left_card.bottom - ADD_ROW_H) break;
         RECT item{ left_col.left, y, left_col.right, y + item_h - 1 };
         bool hov = gui_.input().mouse.x >= item.left && gui_.input().mouse.x < item.right
                 && gui_.input().mouse.y >= item.top && gui_.input().mouse.y < item.bottom;
@@ -2998,9 +3134,9 @@ void MaaHubWindow::page_executor(RECT content) {
             ctx_menu_task_ = name;
             ctx_menu_exec_ = id;
         }
-        y += item_h;
+        y += rh;
     }
-    if (!drag_task_.empty() && drop_before_ >= 0) {
+    if (!grouped_list && !drag_task_.empty() && drop_before_ >= 0) {
         int line_y = list_top - (int)scroll_["tasks-" + id] + drop_before_ * item_h - 1;
         if (line_y >= list_top && line_y <= left_card.bottom - ADD_ROW_H) {
             gui_.fill({ left_col.left + 2, line_y, left_col.right - 2, line_y + 2 },
@@ -4414,6 +4550,9 @@ void MaaHubWindow::open_edit_schedule(const mj::Value* entry, const std::string&
             }
         }
         edit_sched_exec_orphan_ = !eid.empty() && !exec_found;
+        // 孤儿条目初始不指向任何执行器：否则下拉框默认停在第一项（本机为 MaaEnd），
+        // 用户直接选这项时 ep == idx 被判成「没动过」，保存仍会被孤儿校验拦住。
+        if (edit_sched_exec_orphan_) edit_sched_exec_idx_ = -1;
         edit_sched_enabled_ = entry->get_bool("enabled", true);
         edit_sched_force_ = entry->get_bool("force_start", false);
         edit_sched_close_ = entry->get_bool("close_game_after", false);
@@ -4452,7 +4591,9 @@ void MaaHubWindow::open_edit_schedule(const mj::Value* entry, const std::string&
         edit_sched_force_ = false;
         edit_sched_close_ = false;
         edit_sched_config_ = "Default";
-        edit_sched_source_ = "MaaHub";
+        // 新建条目的 source 留空：保存时生成唯一的 MaaHub:<hex>（原先填常量 "MaaHub"，
+        // 使唯一后缀分支永远走不到，多条新计划会共用同一 source）。
+        edit_sched_source_.clear();
     }
     show_edit_sched_ = true;
 }
@@ -4483,7 +4624,8 @@ void MaaHubWindow::draw_edit_schedule_overlay() {
     if (edit_sched_exec_idx_ >= (int)exec_labels.size()) edit_sched_exec_idx_ = 0;
 
     gui_.text(lx, y + 4, L"\u6267\u884c\u5668", gui_.theme.dim, gui_.font_small);
-    int ep = gui_.combo("edsch-exec", { rx, y, rw, y + 24 }, exec_labels, edit_sched_exec_idx_);
+    int ep = gui_.combo("edsch-exec", { rx, y, rw, y + 24 }, exec_labels, edit_sched_exec_idx_,
+                        L"请选择执行器");
     if (ep >= 0 && ep != edit_sched_exec_idx_) {
         edit_sched_exec_idx_ = ep;
         edit_sched_exec_touched_ = true;
@@ -4703,6 +4845,8 @@ void MaaHubWindow::page_schedules(RECT content) {
         std::lock_guard<std::mutex> lk(snap_mtx_);
         snap = snap_;
     }
+    // 定时页布局样式：默认双列；用户切换后持久化在 settings.json 的 ui.sched_layout。
+    const std::string sched_layout = hub_->settings().get().sched_layout;
 
     RECT bar{ content.left, content.top, content.right, content.top + 42 };
     gui_.panel(bar);
@@ -4711,9 +4855,28 @@ void MaaHubWindow::page_schedules(RECT content) {
         open_edit_schedule(nullptr, selected_exec_);
     }
     bx += 112;
-    int fh = gui_.option_strip("sched-filter", { bx, bar.top + 7, (std::min)((int)bar.right - 10, bx + 240), bar.top + 34 },
+    // 右侧样式选择：选双列就必然双列（不看窗口宽度与组数），修改立即落盘。
+    const int layout_idx = sched_layout == "single" ? 1 : 0;
+    const int style_w = 104;
+    const int style_x = (int)bar.right - 10 - style_w;
+    const int style_label_w = gui_.text_size(L"布局", gui_.font_small).cx;
+    const int style_label_x = style_x - style_label_w - 8;
+    const bool show_style = style_label_x - 8 > bx;
+    int filter_right = (std::min)((int)bar.right - 10, bx + 240);
+    if (show_style) filter_right = (std::min)(filter_right, style_label_x - 8);
+    int fh = gui_.option_strip("sched-filter", { bx, bar.top + 7, filter_right, bar.top + 34 },
                                { L"全部", L"已启用", L"MAA", L"End" }, sched_filter_);
     if (fh >= 0) sched_filter_ = fh;
+    if (show_style) {
+        gui_.text(style_label_x, bar.top + 13, L"布局", gui_.theme.dim, gui_.font_small);
+        int lh = gui_.option_strip("sched-layout",
+                                   { style_x, bar.top + 7, style_x + style_w, bar.top + 34 },
+                                   { L"双列", L"单列" }, layout_idx);
+        if (lh >= 0 && lh != layout_idx) {
+            const std::string val = lh == 1 ? "single" : "double";
+            hub_->settings().update([&](AppSettings& s) { s.sched_layout = val; });
+        }
+    }
 
     int y = bar.bottom + 6;
     // 原面板标题里的说明保留为一行小字（沿用次级文字色，不新增样式）
@@ -4861,9 +5024,9 @@ void MaaHubWindow::page_schedules(RECT content) {
     // 右侧预留滚动条宽度，避免卡片右缘被滚动条压住
     const int view_right = (int)content.right - 10;
     const int avail = view_right - (int)content.left;
-    // 两列的底线：一张卡至少留出 375px，按钮与时间列才不会挤成一团
-    const bool wide = avail >= 760 && shown.size() > 1;   // 再窄就退回单列
-    const int cols_n = wide ? 2 : 1;
+    // 布局样式由页面右上角「布局 双列/单列」决定（默认双列，持久化）：
+    // 双列必然两列（不受窗口宽度/组数影响，单组时卡片占左列半宽）；单列恒为一列。
+    const int cols_n = (sched_layout == "single") ? 1 : 2;
     const int card_w = (avail - gap * (cols_n - 1)) / cols_n;
 
     std::vector<int> heights;
@@ -6275,6 +6438,17 @@ std::vector<mj::Value> MaaHubWindow::catalog_of(const std::string& kind) const {
         }
     }
     return add_builtin_maa_tasks(kind, {});
+}
+
+std::vector<mj::Value> MaaHubWindow::task_groups_of(const std::string& id) const {
+    std::lock_guard<std::mutex> lk(snap_mtx_);
+    if (auto* e = snap_.find("executors"); e && e->is_array()) {
+        for (auto& x : e->items()) {
+            if (x.get_str("id", "") != id) continue;
+            if (auto* g = x.find("task_groups"); g && g->is_array()) return g->items();
+        }
+    }
+    return {};
 }
 
 // catalog → task_list_ 过滤 → 按 task_order_ 重排（与左列显示一致）

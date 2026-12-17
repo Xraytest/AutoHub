@@ -41,6 +41,8 @@ struct AppSettings {
     std::string github_token;                    // GitHub API Token（提高限额）
     // 界面主题（官方 GuiSettings）：light | dark | system
     std::string theme = "light";
+    // 定时计划页布局样式：double = 双列（默认，选双列即恒为双列）| single = 单列
+    std::string sched_layout = "double";
     // 上次浏览页面与选中执行器记忆
     std::string last_page = "executor";
     std::string last_exec_id;
@@ -80,6 +82,7 @@ struct AppSettings {
         mj::Value ui = mj::Value::object();
         ui.set("last_page", last_page);
         ui.set("last_exec_id", last_exec_id);
+        ui.set("sched_layout", sched_layout);
         v.set("ui", std::move(ui));
         return v;
     }
@@ -118,6 +121,8 @@ struct AppSettings {
         if (auto* ui = v.find("ui")) {
             s.last_page = ui->get_str("last_page", "executor");
             s.last_exec_id = ui->get_str("last_exec_id", "");
+            // 只认 single；缺省和异常值都回到默认双列
+            s.sched_layout = ui->get_str("sched_layout", "double") == "single" ? "single" : "double";
         }
         return s;
     }

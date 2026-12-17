@@ -65,6 +65,8 @@ public:
     virtual bool is_running() = 0;
     virtual AppStatus status() const = 0;
     virtual std::vector<mj::Value> task_catalog() const = 0;
+    // 官方预置任务分组（按界面顺序，[{name,label,order,default_expand}]）；无分组返回空数组
+    virtual mj::Value task_groups() const { return mj::Value::array(); }
 
     // 无头诊断：只构造 {"entry":..., "override":{...}}，不 post。
     // MaaEnd 的任务名到 pipeline 节点要靠这层映射，没连设备也能先在本地核对构造结果；

@@ -15,8 +15,8 @@
 //    { "version": "1.0", "instances": [ { "name", "tasks": [ { "taskName", "enabled",
 //      "enabledByController": { "Win32-Front": bool }, "optionValues": { ... } } ],
 //      "schedulePolicies": {...}|[...], "preActions": {...}|[...] } ] }
-//    注：schedulePolicies / preActions 实际导出为单个对象（老版本为数组），两者都兼容；
-//    schedulePolicies 提取进报告的 "schedules"（enabled:false 也记录），见下。
+//    注：schedulePolicies 实际导出为对象数组（老版本为单个对象），两者都兼容；
+//    array 中每条策略各生成一条定时计划（source 追加策略 id/序号），enabled:false 也记录。
 //    参数按核心键原样写入（MaaEnd 适配器在无路由时把用户参数整体透传）：
 //      select   -> caseName 字符串
 //      switch   -> value 布尔
@@ -38,7 +38,7 @@
 // 来源两处：
 //   MAA gui.json 的 Global.Timer.TimerN{,Config,Hour,Min} -> 每个启用的定时器一条
 //     （enabled:false 也记录，字符串 "True"/"2" 经 to_bool/to_int 归一）；
-//   MaaEnd 的 schedulePolicies 对象 -> { enabled, weekdays, times }（enabled:false 也记录）。
+//   MaaEnd 的 schedulePolicies 对象/数组 -> { enabled, weekdays, times }，每条策略一条（enabled:false 也记录）。
 // MAA 定时器只指定"几点跑配置 N"，任务序列由 Hub 自身 state\task-lists.json 决定；
 // Hub 调度器到期时对该执行器跑任务列表（hub.hpp scheduler）。
 #pragma once
@@ -365,13 +365,16 @@ inline void import_maaend(const mj::Value& root, Hub& hub, mj::Value& rep, Ctx& 
         for (auto& lb : reused.items()) rep["executors_reused"].push(lb);
         if (exec.empty()) continue;
 
-        // schedulePolicies / preActions 实际是单个对象（老版本为数组），两者都兼容
+        // schedulePolicies 实际导出为对象数组（[{id,name,enabled,weekdays,times}]），
+        // 老版本是单个对象；两者都兼容，数组里的每条策略各生成一条定时计划。
         if (auto* sp = inst.find("schedulePolicies"); sp) {
-            const mj::Value* pol = nullptr;
-            if (sp->is_object()) pol = sp;
-            else if (sp->is_array() && !sp->items().empty() && sp->items()[0].is_object())
-                pol = &sp->items()[0];
-            if (pol) {
+            std::vector<const mj::Value*> pols;
+            if (sp->is_object()) pols.push_back(sp);
+            else if (sp->is_array())
+                for (auto& x : sp->items())
+                    if (x.is_object()) pols.push_back(&x);
+            for (size_t pi = 0; pi < pols.size(); ++pi) {
+                const mj::Value* pol = pols[pi];
                 ++c.schedule_policies;
                 mj::Value e = mj::Value::object();
                 e.set("exec_id", exec);
@@ -388,9 +391,17 @@ inline void import_maaend(const mj::Value& root, Hub& hub, mj::Value& rep, Ctx& 
                     for (auto& x : t->items()) tm.push(scalar_text(x));
                 e.set("weekdays", wd);
                 e.set("times", tm);
-                e.set("source", c.install_tag.empty()
-                                    ? std::string("schedulePolicies")
-                                    : (c.install_tag + ":schedulePolicies"));
+                std::string source = c.install_tag.empty()
+                                         ? std::string("schedulePolicies")
+                                         : (c.install_tag + ":schedulePolicies");
+                // 多条策略必须各有唯一 source（merge_schedules 按 exec_id+source 去重）；
+                // 单对象老格式保持原 source 不变。
+                if (pols.size() > 1 || sp->is_array()) {
+                    std::string pid = pol->get_str("id", "");
+                    if (pid.empty()) pid = std::to_string(pi);
+                    source += ":" + pid;
+                }
+                e.set("source", source);
                 c.schedules.push(e);
             }
         }

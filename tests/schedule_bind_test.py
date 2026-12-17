@@ -100,6 +100,55 @@ def main():
         rc, out, err = run(exe, ["--cli", "sched-tasks", "exec-e1"])
         check("无任务列表返回空", "tasks=0" in out, out.strip().splitlines()[-1] if out.strip() else err.strip())
 
+        # 勾选是权威：队列只提供顺序，未勾选项不进入定时序列。
+        executors["executors"].append(
+            {"id": "exec-m3", "kind": "maa", "label": "MAA 混合队列", "account_id": "",
+             "core_id": "core-m", "enabled": True, "created_at": 4})
+        executors["executors"].append(
+            {"id": "exec-m4", "kind": "maa", "label": "MAA 全不勾选", "account_id": "",
+             "core_id": "core-m", "enabled": True, "created_at": 5})
+        (state / "executors.json").write_text(json.dumps(executors, ensure_ascii=False), encoding="utf-8")
+        checks = json.loads((state / "task-checks.json").read_text(encoding="utf-8"))
+        checks["exec-m3"] = ["StartUp", "Fight", "Recruit", "Infrast", "Mall", "Award"]
+        checks["exec-m4"] = []
+        checks["exec-e1"] = [
+            "AutoEcoFarm", "AutoSell", "AutoStockpile", "CloseGamePC", "CreditShoppingN2",
+            "DailyRewards", "DeliveryJobs", "DijiangRewards", "EnvironmentMonitoring",
+            "GiftOperator", "ProtocolSpace", "ResourceRecycleStation", "SeizeDeliveryJobs",
+            "SellProduct", "VisitFriends",
+        ]
+        (state / "task-checks.json").write_text(json.dumps(checks, ensure_ascii=False), encoding="utf-8")
+        lists = json.loads((state / "task-lists.json").read_text(encoding="utf-8"))
+        lists["exec-m3"] = ["StartUp", "Fight", "Recruit", "Infrast", "Mall", "Award", "CloseDown"]
+        lists["exec-e1"] = [
+            "SellProduct", "SeizeDeliveryJobs", "DeliveryJobs", "AutoStockpile", "AutoSell",
+            "EnvironmentMonitoring", "ResourceRecycleStation", "AutoEcoFarm", "ProtocolSpace",
+            "DijiangRewards", "VisitFriends", "GiftOperator", "DailyRewards",
+            "TrialOfSwordmancy", "CreditShoppingN2", "CloseGamePC",
+        ]
+        (state / "task-lists.json").write_text(json.dumps(lists, ensure_ascii=False), encoding="utf-8")
+
+        rc, out, err = run(exe, ["--cli", "sched-tasks", "exec-m3"])
+        lines = [l.strip() for l in out.splitlines() if l.startswith("  ")]
+        expect = ["StartUp", "Recruit", "Infrast", "Fight", "Mall", "Award"]
+        check("队列+勾选：未勾选的 CloseDown 不入列且按规范序",
+              rc == 0 and lines == expect, ",".join(lines))
+
+        rc, out, err = run(exe, ["--cli", "sched-tasks", "exec-e1"])
+        lines = [l.strip() for l in out.splitlines() if l.startswith("  ")]
+        expect = ["SellProduct", "SeizeDeliveryJobs", "DeliveryJobs", "AutoStockpile", "AutoSell",
+                  "EnvironmentMonitoring", "ResourceRecycleStation", "AutoEcoFarm", "ProtocolSpace",
+                  "DijiangRewards", "VisitFriends", "GiftOperator", "DailyRewards",
+                  "CreditShoppingN2", "CloseGamePC"]
+        check("MaaEnd 定时序列按勾选过滤（未勾选的 TrialOfSwordmancy 不入列）",
+              rc == 0 and lines == expect, ",".join(lines))
+        check("队列+勾选：CloseGamePC 保持末位", lines and lines[-1] == "CloseGamePC",
+              lines[-1] if lines else "")
+
+        rc, out, err = run(exe, ["--cli", "sched-tasks", "exec-m4"])
+        check("勾选为空时定时序列为空", "tasks=0" in out,
+              out.strip().splitlines()[-1] if out.strip() else err.strip())
+
     print("\n" + ("ALL PASS" if not fails else f"FAILED: {len(fails)}"))
     return 0 if not fails else 1
 
