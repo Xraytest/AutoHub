@@ -250,10 +250,13 @@ public:
         if (!state(s, err)) return false;
         if (s != "poweroff" && s != "unregistered") { err = "VM not powered off: " + s; return false; }
         const auto port = number(addr.size() > 10 ? addr.substr(10) : "", 65535);
-        if (listener_on(port, true) != 0) { err = "ADB port occupied or unavailable: " + addr; return false; }
+        const DWORD holder = listener_on(port, true);
+        if (holder == MAXDWORD) { err = "Cannot query ADB port ownership: " + addr; return false; }
+        if (holder != 0) { err = "ADB port occupied or unavailable: " + addr; return false; }
         if (s == "poweroff" && !run(manage, "unregistervm " + uuid, err)) return false;
         if (!state(s, err)) return false;
-        if (s != "unregistered" || listener_on(port, true) != 0) {
+        const DWORD after = listener_on(port, true);
+        if (s != "unregistered" || after == MAXDWORD || after != 0) {
             err = "Could not verify unregistered VM and free ADB port"; return false;
         }
         return true;
@@ -303,20 +306,24 @@ public:
         return a != std::string::npos && strtoul(log.c_str() + a + 12, nullptr, 10) == pid;
     }
     // Cross-process guard: a CLI and a scheduled connection must not start/rollback the same VM concurrently.
+    // wait_ms == 0 keeps the non-blocking try-lock used by best-effort refresh paths.
     struct VmLock {
         HANDLE handle;
         bool acquired;
-        explicit VmLock(const std::string& id) : handle(CreateMutexW(nullptr, FALSE,
+        explicit VmLock(const std::string& id, DWORD wait_ms = 0) : handle(CreateMutexW(nullptr, FALSE,
             util::utf8_to_wide("Global\\MaaHub.Core." + id).c_str())), acquired(false) {
-            DWORD wait = handle ? WaitForSingleObject(handle, 0) : WAIT_FAILED;
+            DWORD wait = handle ? WaitForSingleObject(handle, wait_ms) : WAIT_FAILED;
             acquired = wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED;
         }
         VmLock(const VmLock&) = delete;
         VmLock& operator=(const VmLock&) = delete;
         ~VmLock() { if (acquired) ReleaseMutex(handle); if (handle) CloseHandle(handle); }
     };
+    static bool transitional_state(const std::string& s) {
+        return s == "starting" || s == "stopping" || s == "saving" || s == "restoring";
+    }
     bool stop(std::string& err, bool remove_registration = true) const {
-        VmLock lock(uuid);
+        VmLock lock(uuid, 15000);
         if (!lock.acquired) { err = "VM operation in progress"; return false; }
         MumuCore current;
         if (!current.select(vm_index, true) || current.uuid != uuid || current.config != config) {
@@ -325,21 +332,46 @@ public:
         std::string s;
         if (!state(s, err)) return false;
         if (s == "unregistered") return true;
-        if (s == "running") {
-            if (!run(manage, "controlvm " + uuid + " poweroff", err)) return false;
-        } else if (s != "poweroff" && s != "aborted") { err = "refusing to stop VM in state " + s; return false; }
+        if (s != "poweroff" && s != "aborted") {
+            // poweroff covers running, paused, saved and transitional VMs alike.
+            std::string out;
+            if (!run(manage, "controlvm " + uuid + " poweroff", out)) {
+                std::string now;
+                if (state(now, err) && now != "poweroff" && now != "aborted") { err = out; return false; }
+            }
+            // controlvm returns before the VM settles; unregistervm needs a powered-off VM.
+            const ULONGLONG until = GetTickCount64() + 15000;
+            for (;;) {
+                if (!state(s, err)) return false;
+                if (s == "poweroff" || s == "aborted") break;
+                if (GetTickCount64() >= until) { err = "VM did not stop: " + s; return false; }
+                Sleep(250);
+            }
+        }
         return !remove_registration || run(manage, "unregistervm " + uuid, err);
     }
     bool start(int seconds, std::string& err, bool allow_start = true) const {
-        VmLock lock(uuid);
+        VmLock lock(uuid, 15000);
         if (!lock.acquired) { err = "VM operation in progress"; return false; }
         MumuCore current;
         if (!current.select(vm_index) || current.uuid != uuid || current.config != config || current.addr != addr ||
             current.instance != instance) { err = "VM identity changed before start"; return false; }
         std::string s, out;
         if (!state(s, err)) return false;
+        // A VM still finishing a previous transition is not a launch error: let it settle briefly.
+        if (transitional_state(s)) {
+            const ULONGLONG until = GetTickCount64() + 20000;
+            while (transitional_state(s) && GetTickCount64() < until) {
+                Sleep(250);
+                if (!state(s, err)) return false;
+            }
+        }
         if (s != "running" && !allow_start) { err = "Core restart cooldown"; return false; }
-        if (s != "running" && listener()) { err = "ADB port occupied or unavailable: " + addr; return false; }
+        if (s != "running") {
+            const DWORD holder = listener();
+            if (holder == MAXDWORD) { err = "Cannot query ADB port ownership: " + addr; return false; }
+            if (holder != 0) { err = "ADB port occupied or unavailable: " + addr; return false; }
+        }
         const bool added = s == "unregistered";
         bool started = false;
         BootDisplay display;
@@ -350,7 +382,7 @@ public:
             for (;;) {
                 if (!state(current, out)) { err += "; cannot verify cleanup target: " + out; return false; }
                 if (current == "unregistered") return false;
-                if (current != "starting" && current != "stopping" && current != "restoring") break;
+                if (!transitional_state(current)) break;
                 if (GetTickCount64() >= until) break;
                 Sleep(250);
             }
@@ -375,11 +407,22 @@ public:
         } else if (s != "running") { err = "cannot start VM: " + s; return rollback(); }
         const auto end = GetTickCount64() + seconds * 1000ULL;
         const std::string device = "-s " + addr + " shell ";
+        ULONGLONG last_reset = 0;
         while (GetTickCount64() < end) {
-            DWORD pid = listener();
-            if (!pid) { Sleep(500); continue; }
+            const DWORD pid = listener();
+            if (!pid || pid == MAXDWORD) { Sleep(500); continue; }   // query failure is retryable, not a foreign owner
             if (!owns(pid)) { err = "ADB listener belongs to a different process"; return rollback(); }
-            run(adb, "connect " + addr, out, 2500);
+            // An existing transport stuck in 'offline' ignores `adb connect`; drop it and reconnect (rate-limited).
+            std::string st;
+            if (!(run(adb, "-s " + addr + " get-state", st, 1500) && st == "device")) {
+                if (GetTickCount64() - last_reset >= 3000) {
+                    last_reset = GetTickCount64();
+                    run(adb, "disconnect " + addr, st, 1500);
+                    run(adb, "connect " + addr, out, 2500);
+                }
+                Sleep(800);
+                continue;
+            }
             if (run(adb, device + "getprop sys.boot_completed", out, 2500) && out == "1" &&
                 run(adb, device + "service check SurfaceFlinger", out, 2500) && out == "Service SurfaceFlinger: found" &&
                 run(adb, device + "service check activity", out, 2500) && out == "Service activity: found" &&

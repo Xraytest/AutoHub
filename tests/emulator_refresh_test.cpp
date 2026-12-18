@@ -47,10 +47,11 @@ int main() {
         return item.state == "running" && item.adb_online && item.last_error.empty();
     };
     CHECK(probe(missing));
-    CHECK(core.calls.size() == 2 && core.calls[0] == "connect 127.0.0.1:16484" &&
-          core.calls[1] == "-s 127.0.0.1:16484 get-state");
+    CHECK(core.calls.size() == 3 && core.calls[0] == "disconnect 127.0.0.1:16484" &&
+          core.calls[1] == "connect 127.0.0.1:16484" &&
+          core.calls[2] == "-s 127.0.0.1:16484 get-state");
     CHECK(probe(online) && core.calls.empty());
-    CHECK(probe(offline) && core.calls.size() == 2);
+    CHECK(probe(offline) && core.calls.size() == 3);
     CHECK(!probe(missing, "starting") && core.calls.empty() && !item.adb_online);
     CHECK(!probe(missing, "running", false) && core.calls.empty());
     CHECK(!probe(unauthorized) && core.calls.empty());
@@ -71,10 +72,10 @@ int main() {
     CHECK(!probe(missing) && !item.adb_online);
     core.replace_listener = false;
     core.connect_ok = false;
-    CHECK(!probe(missing) && core.calls.size() == 1);
+    CHECK(!probe(missing) && core.calls.size() == 2);
     core.connect_ok = true;
     core.state_ok = false;
-    CHECK(!probe(missing) && core.calls.size() == 2);
+    CHECK(!probe(missing) && core.calls.size() == 3);
     core.state_ok = true;
     core.state = "offline";
     CHECK(!probe(missing) && item.state == "starting" && !item.last_error.empty());

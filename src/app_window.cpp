@@ -3568,8 +3568,8 @@ void MaaHubWindow::page_executors(RECT content) {
         gui_.text(panel.left + 16, ry + 6, L"尚未创建执行器", gui_.theme.dim, gui_.font_small);
     }
     for (const auto& ex : execs) {
-        if (ry + row_h < ty) { ry += row_h; continue; }
-        if (!gui_.row_fully_visible(ry, row_h)) break;
+        if (ry + row_h <= ty) { ry += row_h; continue; }
+        if (ry >= panel.bottom - 10) break;
 
         std::string id = ex.get_str("id", "");
         std::string kind = ex.get_str("kind", "");
@@ -6978,8 +6978,8 @@ void MaaHubWindow::page_planner(RECT content) {
                       (int)plans.size() * row_h + 10, scroll_["plans"]);
     int ry = ty + 4 - (int)scroll_["plans"];
     for (auto& p : plans) {
-        if (ry + row_h < ty) { ry += row_h; continue; }
-        if (!gui_.row_fully_visible(ry, row_h)) break;   // 按裁剪区底剔除，别裁半行
+        if (ry + row_h <= ty) { ry += row_h; continue; }
+        if (ry >= hpanel.bottom - 10) break;
         gui_.text(cols[0], ry + 4, gui::widen(util::fmt_time((double)p.get_int("ts", 0))), gui_.theme.dim, gui_.font_small);
         gui_.text(cols[1], ry + 4, gui::widen(p.get_str("planner", "")), gui_.theme.text, gui_.font_small);
         {
@@ -7011,9 +7011,11 @@ void MaaHubWindow::page_events(RECT content) {
                       (int)evs.size() * row_h + 10, scroll_["ev"]);
     int ry = panel.top + 44 - (int)scroll_["ev"];
     if (evs.empty()) gui_.text(panel.left + 16, ry + 8, L"暂无事件", gui_.theme.dim, gui_.font_small);
+    const int ev_clip_bottom = panel.bottom - 10;
     for (auto& e : evs) {
-        if (ry + row_h < panel.top + 40) { ry += row_h; continue; }
-        if (!gui_.row_fully_visible(ry, row_h)) break;   // 按裁剪区底剔除，别裁半行
+        // 只剔除完全在裁剪区外的行；半行交给 ETO_CLIPPED 裁掉，否则一滚动整页会变空
+        if (ry + row_h <= panel.top + 40) { ry += row_h; continue; }
+        if (ry >= ev_clip_bottom) break;
         std::string cat = e.get_str("category", "");
         COLORREF c = cat == "error" ? gui_.theme.err :
                      cat == "connection" ? gui_.theme.warn : gui_.theme.dim;

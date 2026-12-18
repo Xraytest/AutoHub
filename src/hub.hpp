@@ -482,6 +482,7 @@ public:
                 };
                 EmulatorInstance inst;
                 if (!emulators_ || !emulators_->get(cur.emulator_id, inst)) {
+                    util::trace("[emu] " + id + " not found: " + cur.emulator_id);
                     log_emu("托管模拟器不存在: " + cur.emulator_id);
                     return false;
                 }
@@ -489,16 +490,26 @@ public:
                     cur.config.get_path_str("connect.mode", "") != "adb" ||
                     cur.config.get_path_str("adb.address", "") != inst.adb_serial() ||
                     cur.config.get_path_str("adb.adb_path", "") != emulators_->adb_path()) {
+                    util::trace("[emu] " + id + " binding config stale: emu=" + cur.emulator_id
+                                + " mode=" + cur.config.get_path_str("connect.mode", "")
+                                + " addr=" + cur.config.get_path_str("adb.address", "")
+                                + " want=" + inst.adb_serial());
                     log_emu("托管模拟器连接配置已失效，请重新绑定: " + cur.emulator_id);
                     return false;
                 }
                 log_emu("正在检查托管模拟器: " + inst.name + " (" + inst.adb_serial() + ")");
                 const auto wait_s = cur.config.get_path_int("connect.emulator_wait_sec", 120);
                 std::string err;
-                if (!emulators_->start(cur.emulator_id, err, (int)std::clamp<int64_t>(wait_s, 30, 300))) {
+                const double emu_t0 = util::now_sec();
+                const bool emu_ok = emulators_->start(cur.emulator_id, err, (int)std::clamp<int64_t>(wait_s, 30, 300));
+                const int emu_ms = (int)((util::now_sec() - emu_t0) * 1000.0);
+                if (!emu_ok) {
+                    // 拉起失败必须落 trace：此前只写内存事件，事后无从追查原因
+                    util::trace("[emu] " + id + " ensure failed " + std::to_string(emu_ms) + "ms: " + err);
                     log_emu("托管模拟器未就绪: " + err);
                     return false;
                 }
+                if (emu_ms >= 2000) util::trace("[emu] " + id + " ensure ok " + std::to_string(emu_ms) + "ms");
                 log_emu("托管模拟器已就绪: " + inst.adb_serial());
             }
             std::string mode = cur.config.get_path_str("connect.mode", "win32");
@@ -523,21 +534,26 @@ public:
         mj::Value r;
         // 连接超时 60s（原 180s 太长：期间 backend 线程被独占，
         // 用户其他点击全部排队，表现为界面"死机"）。
-        // 启用自动拉起模拟器时追加启动等待预算，否则 worker 还在等、hub 已判失败。
+        // 启用自动拉起模拟器或托管模拟器时追加启动等待预算，否则 worker 还在等、hub 已判失败。
         int64_t timeout_ms = 60000;
         {
             bool emu = false;
             if (const mj::Value* v = cur.config.find_path("connect.emulator_launch")) {
                 emu = (v->is_bool() && v->as_bool()) || (v->is_int() && v->as_int(0) != 0);
             }
-            if (emu) {
+            if (emu || !cur.emulator_id.empty()) {
                 int64_t wait_s = cur.config.get_path_int("connect.emulator_wait_sec", 90);
                 if (wait_s < 10) wait_s = 10;
                 if (wait_s > 300) wait_s = 300;
                 timeout_ms = 60000 + wait_s * 1000;
             }
         }
-        return w->call("connect", mj::Value::object(), (int)timeout_ms, r);
+        const bool connected = w->call("connect", mj::Value::object(), (int)timeout_ms, r);
+        if (!connected) {
+            const std::string why = r.get_str("last_error", "");
+            util::trace("[exec] connect failed " + id + ": " + (why.empty() ? std::string("no detail") : why));
+        }
+        return connected;
     }
 
     void disconnect_executor(const std::string& id) {

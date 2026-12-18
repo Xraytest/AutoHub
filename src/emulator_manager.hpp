@@ -166,8 +166,10 @@ void refresh_adb(EmulatorInstance& item, const Core& core, const std::string& st
         if (!devices.listed || (it != devices.states.end() && it->second != "offline")) return;
         typename Core::VmLock vm(core.uuid);
         if (!vm.acquired || !claim(pid) || core.listener() != pid || !core.owns(pid)) return;
+        // A transport stuck in 'offline' ignores `adb connect`; drop it first, then reconnect.
         // adb connect can exit successfully even when the connection failed.
         std::string out;
+        core.run(core.adb, "disconnect " + core.addr, out, 600);
         if (!core.run(core.adb, "connect " + core.addr, out, 600) ||
             !core.run(core.adb, "-s " + core.addr + " get-state", out, 400) ||
             out != "device" || core.listener() != pid || !core.owns(pid)) return;
@@ -244,7 +246,7 @@ public:
 
     bool deploy(std::string& err) {
         err.clear();
-        auto tx = registry_lock();
+        auto tx = registry_lock(15000);   // wait out a short concurrent operation instead of erroring at once
         if (!tx.acquired) return fail(err, "模拟器管理操作正在进行");
         return mumu_provision::deploy(err);
     }
@@ -257,7 +259,7 @@ public:
         if (label.empty() || std::any_of(label.begin(), label.end(), [](unsigned char ch) {
                 return ch < 32 || ch == 127;
             })) return fail(err, "实例名称无效");
-        auto tx = registry_lock();
+        auto tx = registry_lock(15000);
         if (!tx.acquired) return fail(err, "模拟器管理操作正在进行");
         std::vector<EmulatorInstance> rows;
         {
@@ -384,7 +386,7 @@ public:
 
     bool remove(const std::string& id, std::string& err) {
         err.clear();
-        auto tx = registry_lock();
+        auto tx = registry_lock(15000);
         if (!tx.acquired) return fail(err, "模拟器管理操作正在进行");
         std::lock_guard<std::mutex> guard(mtx_);
         EmulatorInstance row;
@@ -392,7 +394,7 @@ public:
         if (row.vm_uuid.empty()) return fail(err, "旧登记未绑定 VM UUID，不能安全删除");
         MumuCore core;
         if (!open_vm(row, core, true, err)) return false;
-        MumuCore::VmLock vm(core.uuid);
+        MumuCore::VmLock vm(core.uuid, 10000);
         if (!vm.acquired) return fail(err, "模拟器正在执行其他操作");
         std::string status;
         if (!open_vm(row, core, true, err) || !core.state(status, err)) return false;
@@ -461,6 +463,8 @@ public:
                     tried = adb_retry_[item.index].claim(pid, GetTickCount64());
                     return tried;
                 });
+            } else if (MumuCore::transitional_state(status)) {
+                item.state = "starting";   // busy transition (stopping/saving/restoring), not an error
             } else {
                 item.state = "error";
                 item.last_error = "MuMu VM state: " + status;
@@ -478,7 +482,7 @@ public:
     }
 
     void load() {
-        auto tx = registry_lock();
+        auto tx = registry_lock(5000);   // brief wait: never leave instances_ empty on a startup collision
         if (!tx.acquired) return;
         std::lock_guard<std::mutex> lk(mtx_);
         std::string err;
@@ -487,7 +491,7 @@ public:
 
 private:
     // One per host: VMM VM names and host ADB ports are shared across data roots.
-    static MumuCore::VmLock registry_lock() { return MumuCore::VmLock("emulator-registry-v1"); }
+    static MumuCore::VmLock registry_lock(DWORD wait_ms = 0) { return MumuCore::VmLock("emulator-registry-v1", wait_ms); }
     static bool fail(std::string& err, const std::string& message) { err = message; return false; }
     static bool same_vm(const EmulatorInstance& a, const EmulatorInstance& b) {
         return a.id == b.id && a.index == b.index && a.port == b.port && a.vm_uuid == b.vm_uuid;
@@ -722,7 +726,7 @@ private:
         MumuCore core;
         std::unique_ptr<MumuCore::VmLock> vm;
         {
-            auto tx = registry_lock();
+            auto tx = registry_lock(15000);
             if (!tx.acquired) return fail(err, "模拟器管理操作正在进行");
             EmulatorInstance row;
             {
@@ -733,7 +737,7 @@ private:
                 if (err.empty()) err = "MuMu Core 未部署";
                 return false;
             }
-            vm = std::make_unique<MumuCore::VmLock>(core.uuid);
+            vm = std::make_unique<MumuCore::VmLock>(core.uuid, 15000);
             if (!vm->acquired) return fail(err, "模拟器正在执行其他操作");
         }
         const bool ok = action(core, err);
