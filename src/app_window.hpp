@@ -5,6 +5,7 @@
 #include <atomic>
 #include "util.hpp"   // ProcHandle / util 辅助
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <set>
 #include <memory>
@@ -376,6 +377,8 @@ private:
     std::vector<mj::Value> catalog_of(const std::string& kind) const;
     // 执行器的官方预置任务分组（MaaEnd interface.json group；MAA 为空）
     std::vector<mj::Value> task_groups_of(const std::string& id) const;
+    mj::Value snapshot_fields(std::initializer_list<const char*> keys) const;
+    mj::Value snapshot_exec_data(const std::string& id) const;
     // 取 executor 的 catalog 并按 task_order_（用户拖拽顺序）重排；
     // action_run_from / action_run_checked 共用同一排序口径（与左列显示一致）。
     std::vector<mj::Value> ordered_catalog_items(const std::string& id);
@@ -502,6 +505,19 @@ private:
     std::map<std::string, std::vector<mj::Value>> log_history_;
     std::set<std::string> log_seen_;
     std::set<std::string> log_follow_tail_;
+    // 日志列行缓存：格式化与折行只对新增事件做一次，避免每帧重解析/重量宽。
+    // 仅 UI 线程读写（log_history_ 本身仍由 log_mtx_ 保护）。
+    struct LogRow { std::wstring time, text; COLORREF col = 0; int height = 26; };
+    struct LogRowsCache {
+        bool valid = false;
+        int maxw = -1;
+        COLORREF theme_bg = 0;
+        int64_t cleared_ts = 0;
+        size_t processed = 0;      // 已处理的历史事件条数
+        std::string last_id;       // 第 processed 条事件的 id，用于确认前缀未变
+        std::vector<LogRow> rows;
+    };
+    std::map<std::string, LogRowsCache> log_rows_cache_;
     // 右键「等待并停止」：等到本次 StageDrops 或 10 分钟上限。
     std::string wait_stop_exec_;
     double wait_stop_started_ = 0.0;

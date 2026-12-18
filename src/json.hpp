@@ -26,6 +26,13 @@ public:
     Value(const std::string& s) : type_(Str), s_(s) {}
     Value(std::string&& s) : type_(Str), s_(std::move(s)) {}
 
+    // 显式 noexcept 移动语义：msvc 的 std::map 移动构造未标 noexcept，默认隐式移动
+    // 构造会被判为 potentially-throwing，vector<Value> 扩容时退化为整棵树的深拷贝。
+    Value(const Value&) = default;
+    Value& operator=(const Value&) = default;
+    Value(Value&&) noexcept = default;
+    Value& operator=(Value&&) noexcept = default;
+
     static Value array() { Value v; v.type_ = Array; return v; }
     static Value object() { Value v; v.type_ = Object; return v; }
 

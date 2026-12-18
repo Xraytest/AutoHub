@@ -316,6 +316,9 @@ public:
             st_.ctrl_hwnd = 0;
             st_.run = "idle";
             chain_err_ = false;
+            offline_abort_ = false;
+            offline_abort_reason_.clear();
+            last_subtask_error_.clear();
         }
         if (old) {
             fn_.AsstStop(old);
@@ -364,6 +367,9 @@ public:
             st_.run = "running";
             st_.last_error.clear();
             chain_err_ = false;
+            offline_abort_ = false;
+            offline_abort_reason_.clear();
+            last_subtask_error_.clear();
         }
         out = tid;
         return true;
@@ -377,6 +383,8 @@ public:
             std::lock_guard<std::mutex> lk(st_mtx_);
             st_.run = "idle";
             chain_err_ = false;
+            offline_abort_ = false;
+            offline_abort_reason_.clear();
         }
         return ok;
     }
@@ -387,7 +395,14 @@ public:
     }
 
     AppStatus status() const override {
-        bool ctrl_alive = handle_ && fn_.AsstConnected && (fn_.AsstConnected(handle_) != 0);
+        // 未连接时不调用 AsstConnected：MaaCore 会对未初始化 controller 反复写
+        // “m_controller is not inited” ERR 日志（快照 0.4s 轮询会刷屏）。
+        bool conn_live = false;
+        {
+            std::lock_guard<std::mutex> lk(st_mtx_);
+            conn_live = (st_.conn == "connected");
+        }
+        bool ctrl_alive = handle_ && conn_live && fn_.AsstConnected && (fn_.AsstConnected(handle_) != 0);
         double now = util::now_sec();
         bool need_probe = false;
         {
@@ -408,6 +423,7 @@ public:
             if (win_alive && wi.hwnd) win_title = util::window_title(wi.hwnd);
         }
         std::lock_guard<std::mutex> lk(st_mtx_);
+        st_.offline_abort = offline_abort_;
         if (need_probe) {
             cached_win_running_ = win_alive;
             cached_win_title_ = win_title;
@@ -496,6 +512,44 @@ private:
 
     CallbackT make_callback() { return &MaaAdapter::trampoline; }
 
+public:
+    // 识别 MaaCore 在“资源载入异常/离线确认”弹窗上的中止特征：这类中止 MaaCore
+    // 仍会发 TaskChainCompleted，只能按子任务详情区分，不能当作成功完成。
+    // 正常完成时 StartUp 也会出现 “exec times exceeded”（task=StartUp），而正常停止
+    // （如理智不足的 Fight）的 action=Stop 并不匹配 OfflineConfirm.png，均不误判。
+    static std::string offline_confirm_abort_reason(const std::string& what,
+                                                    const mj::Value& details) {
+        const mj::Value* inner = details.find("details");
+        if (!inner || !inner->is_object()) return "";
+        const std::string itask = inner->get_str("task", "");
+        if (what == "SubTaskStart") {
+            const std::string action = inner->get_str("action", "");
+            const mj::Value* res = inner->find("result");
+            const std::string tmpl = (res && res->is_object()) ? res->get_str("template", "") : "";
+            if (action == "Stop" && tmpl == "OfflineConfirm.png")
+                return "资源载入异常弹窗（OfflineConfirm）中止了任务";
+        }
+        if (what == "ExceededLimit" || what == "SubTaskExtraInfo") {
+            const std::string w = details.get_str("what", "");
+            if ((what == "ExceededLimit" || w == "ExceededLimit") &&
+                itask.rfind("OfflineConfirm", 0) == 0)
+                return "资源载入异常弹窗重试超限（OfflineConfirmImpl），未能回到主界面";
+        }
+        return "";
+    }
+
+    static std::string subtask_error_summary(const std::string& raw,
+                                             const mj::Value& details) {
+        const mj::Value* inner = details.find("details");
+        std::string sub = details.get_str("subtask", "");
+        std::string cls = details.get_str("class", "");
+        if (sub.empty() && inner && inner->is_object()) sub = inner->get_str("subtask", "");
+        if (!sub.empty()) return sub + (cls.empty() ? "" : " (" + cls + ")");
+        std::string s = raw.substr(0, 240);
+        return s.empty() ? std::string("SubTaskError") : s;
+    }
+
+private:
     void on_callback(int msg, const std::string& raw) {
         if (!accepting_events_.load(std::memory_order_acquire)) return;
         static const std::map<int, std::pair<const char*, const char*>> kMsg = {
@@ -542,15 +596,38 @@ private:
             ev.what = fallback_what;
         }
         // 运行状态维护
+        const std::string offline_why = offline_confirm_abort_reason(ev.what, ev.details);
+        const std::string sub_err = ev.what == "SubTaskError"
+            ? subtask_error_summary(raw, ev.details) : std::string();
         std::lock_guard<std::mutex> lk(st_mtx_);
-        if (ev.what == "TaskChainStart") st_.run = "running";
+        if (ev.what == "TaskChainStart") {
+            offline_abort_ = false;
+            offline_abort_reason_.clear();
+            last_subtask_error_.clear();
+            st_.run = "running";
+        }
+        if (!offline_why.empty()) {
+            offline_abort_ = true;
+            offline_abort_reason_ = offline_why;
+        }
+        if (!sub_err.empty()) last_subtask_error_ = sub_err;
         if (ev.what == "TaskChainError") {
             chain_err_ = true;
             st_.run = "failed";
-            st_.last_error = raw.substr(0, 400);
+            const std::string chain = ev.task;
+            const std::string detail = last_subtask_error_.empty() ? raw.substr(0, 400)
+                                                                   : last_subtask_error_;
+            st_.last_error = chain.empty() ? detail : (chain + ": " + detail);
         }
-        if (ev.what == "TaskChainCompleted") st_.run = chain_err_ ? "failed" : "idle";
-        if (ev.what == "AllTasksCompleted") st_.run = chain_err_ ? "failed" : "idle";
+        if (ev.what == "TaskChainCompleted" || ev.what == "AllTasksCompleted") {
+            if (offline_abort_) {
+                st_.run = "failed";
+                st_.last_error = offline_abort_reason_.empty()
+                    ? std::string("资源载入异常弹窗导致任务中止") : offline_abort_reason_;
+            } else {
+                st_.run = chain_err_ ? "failed" : "idle";
+            }
+        }
         emit(std::move(ev));
     }
 
@@ -673,6 +750,10 @@ private:
     mutable std::string cached_win_title_;
     // MAA 报错链后紧跟 AllTasksCompleted，不锁住失败就会被冲成 idle，整串误报 done
     bool chain_err_ = false;
+    // 资源载入异常/OfflineConfirm 弹窗中止（MaaCore 仍发 TaskChainCompleted）需单独判失败
+    bool offline_abort_ = false;
+    std::string offline_abort_reason_;
+    std::string last_subtask_error_;
     mutable std::mutex st_mtx_;
     mutable std::mutex op_mtx_;
     std::atomic<bool> accepting_events_{ true };

@@ -92,6 +92,142 @@ inline const std::map<std::string, std::string>& data_keys() {
     return k;
 }
 
+// 事件负载收缩：MaaCore 的 OperBoxInfo 等业务回调会在一次任务中重复几十次、
+// 每次都带 80~96KB 的 details（如逐次增长的 all_opers 全量列表）。完整业务数据
+// 只需保留在 data_ 的最新一份里；事件环形缓冲、快照与界面日志只保留显示/识别
+// 所需的小字段，避免每 500ms 快照与每帧日志重绘反复深拷贝、反复解析大 JSON。
+inline constexpr size_t kHubEventRawMax = 2048;
+
+inline bool compact_event_json_value(const mj::Value& in, mj::Value& out,
+                                     int depth, size_t& budget) {
+    if (budget == 0) return false;
+    --budget;
+    if (in.is_object()) {
+        if (depth > 3 || in.members().size() > 24) return false;
+        mj::Value o = mj::Value::object();
+        for (const auto& kv : in.members()) {
+            if (budget == 0) break;
+            mj::Value cv;
+            if (compact_event_json_value(kv.second, cv, depth + 1, budget))
+                o.set(kv.first, std::move(cv));
+        }
+        out = std::move(o);
+        return true;
+    }
+    if (in.is_array()) {
+        if (depth > 3 || in.items().size() > 16) return false;
+        mj::Value a = mj::Value::array();
+        for (const auto& item : in.items()) {
+            if (budget == 0) break;
+            mj::Value cv;
+            if (compact_event_json_value(item, cv, depth + 1, budget)) a.push(std::move(cv));
+        }
+        out = std::move(a);
+        return true;
+    }
+    if (in.is_string()) {
+        const std::string& s = in.as_string();
+        constexpr size_t kMaxStr = 160;
+        if (s.size() > kMaxStr) {
+            size_t cut = kMaxStr;
+            while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0) == 0x80) --cut;
+            out = mj::Value(s.substr(0, cut) + "...");
+        } else {
+            out = in;
+        }
+        return true;
+    }
+    out = in;
+    return true;
+}
+
+inline std::string truncate_utf8_bytes(const std::string& s, size_t max_bytes) {
+    if (s.size() <= max_bytes) return s;
+    size_t cut = max_bytes;
+    while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0) == 0x80) --cut;
+    return s.substr(0, cut) + "...";
+}
+
+// raw 超限时：MAA 回调是 JSON，界面格式化要按字段读取，保留同结构的紧凑 JSON
+// （去掉大数组/长串）；MaaEnd 等日志直接展示 raw，改为 UTF-8 安全截断文本。
+inline void slim_event_payload(const std::string& app, const mj::Value& details,
+                               const std::string& raw, mj::Value& out_details,
+                               std::string& out_raw) {
+    if (raw.size() <= kHubEventRawMax) {
+        out_details = details;
+        out_raw = raw;
+        return;
+    }
+    mj::Value compact;
+    size_t budget = 256;
+    const bool has_obj = details.is_object() &&
+                         compact_event_json_value(details, compact, 0, budget);
+    out_details = has_obj ? compact : mj::Value::object();
+    if (!has_obj) out_details.set("_truncated", true);
+    if (app == "maa" && has_obj) {
+        std::string dumped = mj::Value::dump(compact);
+        if (!dumped.empty() && dumped.size() <= kHubEventRawMax) {
+            out_raw = std::move(dumped);
+            return;
+        }
+    }
+    out_raw = truncate_utf8_bytes(raw, app == "maa" ? kHubEventRawMax : 1024);
+}
+
+// 业务数据事件取舍：Depot/OperBox 只收完成事件，且拒绝空结果覆盖已有有效数据。
+// 12-18 12:00 失败运行里，卡在“资源载入异常”弹窗的 Depot/OperBox 仍发了 done=true 的
+// 空结果（data:"{}" / own_opers:[]），曾把 08:00 成功运行的有效数据覆盖掉。
+inline std::string trim_ascii_copy(const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (unsigned char)s[a] <= ' ') ++a;
+    while (b > a && (unsigned char)s[b - 1] <= ' ') --b;
+    return s.substr(a, b - a);
+}
+
+inline const mj::Value* data_event_inner(const mj::Value& ev_details) {
+    if (auto* d = ev_details.find("details"); d && d->is_object()) return d;
+    return &ev_details;
+}
+
+inline bool depot_data_meaningful(const mj::Value& ev_details) {
+    const mj::Value* inner = data_event_inner(ev_details);
+    if (!inner || !inner->is_object()) return false;
+    auto* data = inner->find("data");
+    if (!data) return false;
+    if (data->is_string()) {
+        const std::string s = trim_ascii_copy(data->as_string());
+        return !s.empty() && s != "{}" && s != "[]" && s != "null";
+    }
+    if (data->is_object()) return !data->members().empty();
+    if (data->is_array()) return !data->items().empty();
+    return false;
+}
+
+inline size_t operbox_own_count(const mj::Value& ev_details) {
+    const mj::Value* inner = data_event_inner(ev_details);
+    if (!inner || !inner->is_object()) return 0;
+    auto* own = inner->find("own_opers");
+    return (own && own->is_array()) ? own->items().size() : 0;
+}
+
+inline bool should_accept_data_event(const std::string& what, const mj::Value& ev_details,
+                                     const mj::Value* existing) {
+    if (what != "DepotInfo" && what != "OperBoxInfo") return true;
+    const mj::Value* inner = data_event_inner(ev_details);
+    if (auto* done = inner && inner->is_object() ? inner->find("done") : nullptr;
+        done && (done->is_bool() || done->is_number()) && !done->as_bool()) {
+        return false;  // 中间进度事件不覆盖/不落盘，只收最终结果
+    }
+    if (what == "DepotInfo") {
+        if (!depot_data_meaningful(ev_details))
+            return !(existing && depot_data_meaningful(*existing));
+        return true;
+    }
+    if (operbox_own_count(ev_details) == 0)
+        return !(existing && operbox_own_count(*existing) > 0);
+    return true;
+}
+
 struct ExecutorEntry {
     std::string id;
     std::string kind;          // maa | maaend
@@ -1265,6 +1401,7 @@ public:
         v.set("emulator_runtime", emulators_->runtime_status().to_json());
         v.set("plans", plans(50));
         mj::Value evs = mj::Value::array();
+        evs.items().reserve(200);
         for (auto& e : recent_events(200)) evs.push(e->to_json());
         v.set("events", std::move(evs));
         mj::Value data = mj::Value::object();
@@ -1294,8 +1431,13 @@ public:
         he->what = ev.what;
         he->task = ev.task;
         he->task_id = ev.task_id;
-        he->details = ev.details;
-        he->raw = ev.raw;
+        // 超限负载只保留紧凑副本；完整 details 仍按 data_keys 最新一份存入 data_（见下）。
+        if (ev.raw.size() > kHubEventRawMax)
+            slim_event_payload(ev.app, ev.details, ev.raw, he->details, he->raw);
+        else {
+            he->details = ev.details;
+            he->raw = ev.raw;
+        }
         {
             std::lock_guard<std::mutex> lk(ev_mtx_);
             events_.push_back(he);
@@ -1303,11 +1445,21 @@ public:
         }
         auto it = data_keys().find(ev.what);
         if (it != data_keys().end()) {
+            bool stored = false;
             {
                 std::lock_guard<std::mutex> lk(data_mtx_);
-                data_[exec_id][it->second] = ev.details;
+                mj::Value& slot = data_[exec_id];
+                const mj::Value* existing = slot.is_object() ? slot.find(it->second) : nullptr;
+                if (should_accept_data_event(ev.what, ev.details, existing)) {
+                    slot[it->second] = ev.details;
+                    stored = true;
+                }
             }
-            schedule_save();
+            if (stored) {
+                // Depot/OperBox 最终结果立即落盘，避免节流窗口吞掉尾写；其余保持节流。
+                if (ev.what == "DepotInfo" || ev.what == "OperBoxInfo") save_state();
+                else schedule_save();
+            }
         }
         if (!e.id.empty()) update_smart_from_event(exec_id, e.kind, ev.what, ev.details);
     }
@@ -1542,7 +1694,8 @@ public:
 
     // 异步派发单执行器任务串（调度器与「启动后直接运行」共用），
     // 不阻塞 scheduler_loop 的 10s tick，也不让多执行器互相延迟。
-    bool dispatch_sequence(const std::string& exec_id, std::vector<std::string> tasks) {
+    bool dispatch_sequence(const std::string& exec_id, std::vector<std::string> tasks,
+                           std::string schedule_id = std::string()) {
         if (stopping_ || exec_id.empty() || tasks.empty()) return false;
         {
             std::lock_guard<std::mutex> lk(tp_mtx_);
@@ -1553,15 +1706,18 @@ public:
             ++active_seq_count_;
         }
         auto done_flag = std::make_shared<std::atomic<bool>>(false);
-        std::thread thr([this, exec_id, tasks = std::move(tasks), done_flag]() mutable {
+        std::thread thr([this, exec_id, tasks = std::move(tasks), schedule_id = std::move(schedule_id),
+                         done_flag]() mutable {
+            std::string st = "failed";
             try {
-                std::string st = run_task_sequence(exec_id, std::move(tasks));
+                st = run_task_sequence(exec_id, std::move(tasks));
                 util::trace("[sched] " + exec_id + " -> " + st);
             } catch (const std::exception& e) {
                 util::trace("[sched] async seq exception: " + std::string(e.what()));
             } catch (...) {
                 util::trace("[sched] async seq unknown exception");
             }
+            if (!schedule_id.empty() && !stopping_) mark_schedule_result(schedule_id, st);
             {
                 std::lock_guard<std::mutex> lk(tp_mtx_);
                 seq_running_.erase(exec_id);
@@ -1801,6 +1957,21 @@ public:
             return true;
         }
         return dispatch_sequence(exec_id, std::move(tasks));
+    }
+
+    // 记录某次定时触发的最终结果（done/partial/failed/connect-failed/stopped）。
+    // 派发时先写 fired 防重入；序列结束后在此覆盖为真实结果，界面才能区分成败。
+    void mark_schedule_result(const std::string& schedule_id, const std::string& status) {
+        if (schedule_id.empty() || status.empty()) return;
+        std::lock_guard<std::mutex> lk(sched_mtx_);
+        mj::Value& live = schedules_["entries"];
+        if (!live.is_array()) return;
+        for (auto& e : live.items()) {
+            if (e.get_str("id", "") != schedule_id) continue;
+            e.set("last_run_status", status);
+            save_schedules_locked();
+            return;
+        }
     }
 
     // schedules.json 只读快照（CLI sched-list / GUI 展示用）
@@ -2067,7 +2238,7 @@ public:
 
         struct Fire { std::string exec_id; std::vector<std::string> tasks; bool force_stop = false;
                       bool is_smart = false; std::string smart_trigger; std::string smart_reason;
-                      std::string smart_kind; };
+                      std::string smart_kind; std::string schedule_id; };
         struct Due { size_t idx; std::string id; std::string key; std::string slot; bool skipped = false;
                      bool is_smart = false; std::string smart_reason; };
         std::vector<Fire> fires;
@@ -2107,7 +2278,6 @@ public:
                 }
                 if (!queued_execs.insert(exec_id).second) continue;
                 if (stopping_) return 0;
-                ensure_worker(exec_id);
                 char sbuf[8];
                 snprintf(sbuf, sizeof(sbuf), "%02d:%02d", (int)st.wHour, (int)st.wMinute);
                 util::trace("[sched] smart " + exec_id + " trigger=" + sd.trigger
@@ -2116,7 +2286,7 @@ public:
                                 exec_id + "\x1f" + entry.get_str("source", ""),
                                 sbuf, false, true, sd.reason });
                 fires.push_back({ exec_id, std::move(stasks), false, true,
-                                  sd.trigger, sd.reason, skind });
+                                  sd.trigger, sd.reason, skind, entry.get_str("id", "") });
                 continue;
             }
 
@@ -2162,11 +2332,11 @@ public:
             }
             if (!queued_execs.insert(exec_id).second) continue; // 同执行器同轮不重复入队
             if (stopping_) return 0;
-            ensure_worker(exec_id);
             due.push_back({ i, entry.get_str("id", ""),
                             exec_id + "\x1f" + entry.get_str("source", ""),
                             matched_slot, /*skipped=*/false });
-            fires.push_back({ exec_id, std::move(tasks), busy && force_start });
+            fires.push_back({ exec_id, std::move(tasks), busy && force_start,
+                              false, "", "", "", entry.get_str("id", "") });
         }
         if (stopping_) return 0;
 
@@ -2244,12 +2414,16 @@ public:
             if (f.force_stop) {
                 request_stop_executor(f.exec_id);
                 if (async_exec) {
-                    std::thread([this, exec_id = f.exec_id, tasks = std::move(f.tasks)]() mutable {
+                    std::thread([this, exec_id = f.exec_id, tasks = std::move(f.tasks),
+                                 sched_id = f.schedule_id]() mutable {
                         for (int k = 0; k < 40 && !stopping_; ++k) {
                             if (running_task_of(exec_id).empty() && !is_seq_running(exec_id)) break;
                             Sleep(150);
                         }
-                        if (!stopping_) dispatch_sequence(exec_id, std::move(tasks));
+                        if (!stopping_) {
+                            if (!dispatch_sequence(exec_id, std::move(tasks), sched_id))
+                                mark_schedule_result(sched_id, "dispatch_failed");
+                        }
                     }).detach();
                     ++fired;
                     continue;
@@ -2260,12 +2434,14 @@ public:
                 }
             }
             if (async_exec) {
-                if (dispatch_sequence(f.exec_id, std::move(f.tasks))) ++fired;
+                if (dispatch_sequence(f.exec_id, std::move(f.tasks), f.schedule_id)) ++fired;
+                else mark_schedule_result(f.schedule_id, "dispatch_failed");
             } else {
                 if (f.is_smart) util::trace("[sched] smart dispatch " + f.exec_id
                                             + " trigger=" + f.smart_trigger + " reason=" + f.smart_reason);
                 std::string status = run_task_sequence(f.exec_id, f.tasks);
                 util::trace("[sched] " + f.exec_id + " -> " + status);
+                mark_schedule_result(f.schedule_id, status);
                 ++fired;
             }
         }
@@ -2489,6 +2665,16 @@ private:
         std::string ld = mj::Value::dump(r);
         if (ld.size() > 300) ld = ld.substr(0, 300);
         util::trace("spawn_worker id=" + id + " load_ok=" + (loaded ? "1" : "0") + " reply=" + ld);
+        if (!loaded) {
+            // 核心加载失败的半成品 worker 视为不存在，下一次 ensure_worker 可重试，
+            // 否则 alive()==true 会让之后所有定时都直接 connect-failed。
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                auto it = executors_.find(id);
+                if (it != executors_.end() && it->second.worker == w) it->second.worker.reset();
+            }
+            w->shutdown();
+        }
     }
 
     bool is_exec_stopped(const std::string& exec_id) const {
@@ -2689,6 +2875,7 @@ private:
                 std::string run_state, run_error;
                 bool lost = false;
                 bool agent_lost = false;
+                bool offline_abort = false;
                 while (!stop_flag_ && !stopping_ && !is_exec_stopped(step.exec_id)) {
                     Sleep(500);
                     mj::Value s2;
@@ -2704,6 +2891,7 @@ private:
                     }
                     run_state = s2.get_str("run", "unknown");
                     run_error = s2.get_str("last_error", "");
+                    offline_abort = s2.get_bool("offline_abort", false);
                     const int agents_alive = (int)s2.get_int("agents_alive", 0);
                     const int agents_total = (int)s2.get_int("agents_total", 0);
                     if (agents_total > 0 && agents_alive < agents_total) {
@@ -2740,6 +2928,14 @@ private:
                     break;
                 }
                 if (lost) {
+                    fatal = true;
+                    break;
+                }
+                // 资源载入异常/OfflineConfirm 弹窗中止：游戏侧已不可用，后续步骤与
+                // 重试都不会有意义，整串立即以 failed 结束（不再记 ok/继续跑剩余任务）。
+                if (offline_abort) {
+                    step_err = step.task + ": " + (run_error.empty()
+                        ? std::string("资源载入异常弹窗导致任务中止") : run_error);
                     fatal = true;
                     break;
                 }

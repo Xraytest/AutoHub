@@ -332,19 +332,24 @@ public:
 
     // ------------------------------------------------------------ 文本自适应
     // 按像素宽度截断并补省略号。UTF-16 代理对安全：不会把 emoji 劈成半个。
+    // 二分最长可容纳前缀（每次只量前缀+省略号），避免从尾部逐字符删除导致的 O(n²)
+    // 量宽：大段 JSON raw 进入日志/事件页时，逐字回退曾在单行上耗时数秒到数十秒。
     std::wstring ellipsize(const std::wstring& s, int avail, HFONT f) {
         if (avail <= 0) return L"";
         if (text_size(s, f).cx <= avail) return s;
         const std::wstring mark = L"\u2026";
-        std::wstring t = s;
-        while (t.size() > 1) {
-            t.pop_back();
-            // 不要把代理对劈开（丢掉尾部的高位代理）
-            while (!t.empty() && (t.back() & 0xFC00) == 0xD800) t.pop_back();
-            if (t.empty()) break;
-            if (text_size(t + mark, f).cx <= avail) return t + mark;
+        size_t lo = 0, hi = s.size();
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo + 1) / 2;
+            if (text_size(s.substr(0, mid) + mark, f).cx <= avail) lo = mid;
+            else hi = mid - 1;
         }
-        return mark;
+        // 不把代理对劈成半个：若切点落在高/低代理之间，回退一个 UTF-16 单元。
+        if (lo > 0 && lo < s.size() && (s[lo - 1] & 0xFC00) == 0xD800 &&
+            (s[lo] & 0xFC00) == 0xDC00) {
+            --lo;
+        }
+        return lo > 0 ? s.substr(0, lo) + mark : mark;
     }
 
     // 把标签塞进 avail 像素：先试 14px，再退 12px，最后 12px + 省略号。

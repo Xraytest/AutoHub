@@ -2524,24 +2524,37 @@ void MaaHubWindow::draw_log_column(RECT area, const std::string& id, const std::
     int maxw = right - content_x - 3;
     if (maxw < 40) maxw = 40;
 
-    // 逐字按可用宽度折行（官方面对窄列时 Wrap 而不是裁切），超过 3 行加省略号
+    // 按可用宽度折行（官方面对窄列时 Wrap 而不是裁切），超过 max_rows 行加省略号。
+    // 先整串量宽，放得下（绝大多数行）一次 GDI 调用即可；放不下再二分找切点，
+    // 避免原逐字 SelectObject/GetTextExtentPoint32W 在 2000 行历史上耗掉数百毫秒。
     auto wrap = [&](const std::wstring& s, int max_rows) {
         std::vector<std::wstring> rows;
-        std::wstring cur;
-        int used = 0;
-        for (wchar_t ch : s) {
-            int cw = gui_.text_size(std::wstring(1, ch), gui_.font_small).cx;
-            if (used + cw > maxw && !cur.empty()) {
-                rows.push_back(cur);
-                cur.clear();
-                used = 0;
-                if ((int)rows.size() >= max_rows) { rows.back() += L"\u2026"; return rows; }
-            }
-            cur += ch;
-            used += cw;
+        if (s.empty() || max_rows <= 0) return rows;
+        if (gui_.text_size(s, gui_.font_small).cx <= maxw) {
+            rows.push_back(s);
+            return rows;
         }
-        if (!cur.empty()) rows.push_back(cur);
-        if ((int)rows.size() > max_rows) { rows.resize(max_rows); rows.back() += L"\u2026"; }
+        auto width = [&](size_t pos, size_t len) {
+            return gui_.text_size(s.substr(pos, len), gui_.font_small).cx;
+        };
+        size_t pos = 0;
+        while (pos < s.size()) {
+            size_t lo = pos + 1, hi = s.size(), best = pos;
+            while (lo <= hi) {
+                size_t mid = lo + (hi - lo) / 2;
+                if (width(pos, mid - pos) <= maxw) { best = mid; lo = mid + 1; }
+                else { if (mid == pos + 1) break; hi = mid - 1; }
+            }
+            // 原逐字算法：单字符超宽且当前行为空时仍把该字符放进一行。
+            if (best <= pos) best = pos + 1;
+            if (best >= s.size()) { rows.push_back(s.substr(pos)); break; }
+            if ((int)rows.size() + 1 >= max_rows) {
+                rows.push_back(s.substr(pos, best - pos) + L"\u2026");
+                break;
+            }
+            rows.push_back(s.substr(pos, best - pos));
+            pos = best;
+        }
         return rows;
     };
 
@@ -2769,63 +2782,109 @@ void MaaHubWindow::draw_log_column(RECT area, const std::string& id, const std::
 
     int64_t cleared_ts = is_maa ? maa_log_cleared_ts_[id] : 0;
 
-    struct Row { std::wstring time, text; COLORREF col; int height = 26; };
-    std::vector<Row> src;
-    std::vector<mj::Value> events;
+    auto build_row = [&](const mj::Value& e, LogRow& r) -> bool {
+        int64_t ts = e.get_int("ts", 0);
+        if (cleared_ts > 0 && ts > 0 && ts <= cleared_ts) return false;
+        r.time = L"--:--:--";
+        if (ts > 0) {
+            time_t tt = (time_t)ts;
+            struct tm tmv;
+            if (localtime_s(&tmv, &tt) == 0) {
+                wchar_t buf[16];
+                swprintf(buf, 16, L"%02d:%02d:%02d",
+                         tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+                r.time = buf;
+            }
+        }
+        if (is_maa) {
+            std::string formatted;
+            if (!format_maa_event(e, formatted, r.col)) return false;
+            r.text = gui::widen(formatted);
+        } else {
+            std::string what = e.get_str("what", "");
+            std::string raw = e.get_str("raw", "");
+            std::string task = e.get_str("task", "");
+            std::string body = raw.empty()
+                ? (what + (task.empty() ? "" : (" / " + task))) : raw;
+            r.text = gui::widen(body.empty() ? what : body);
+            std::string cat = e.get_str("category", "");
+            r.col = cat == "error" ? gui_.theme.err
+                  : (cat == "warning" || cat == "connection") ? gui_.theme.warn
+                                                              : gui_.theme.text;
+        }
+        std::vector<std::wstring> lines = wrap(r.text, 3);
+        r.height = 10 + 16 * (int)lines.size();
+        if (r.height < 26) r.height = 26;
+        r.text.clear();
+        for (auto& line : lines) {
+            if (!r.text.empty()) r.text += L"\n";
+            r.text += line;
+        }
+        return true;
+    };
+    // 历史非空时复用行缓存（只格式化/折行新增事件）；窗口宽度、主题、清空时间戳
+    // 变化或历史被截断/清空时整段重建。首帧/离屏尚无历史时仍用快照事件回退。
+    LogRowsCache& cache = log_rows_cache_[id];
+    std::vector<LogRow> fallback_rows;
+    const std::vector<LogRow>* rows = nullptr;
+    bool from_history = false;
     {
         std::lock_guard<std::mutex> lk(log_mtx_);
         auto hit = log_history_.find(id);
-        if (hit != log_history_.end()) events = hit->second;
-    }
-    if (events.empty()) {
-        // 首帧/离屏渲染尚未并入历史时的回退。
-        std::lock_guard<std::mutex> lk(snap_mtx_);
-        if (auto* ev = snap_.find("events"); ev && ev->is_array()) {
-            for (auto& e : ev->items())
-                if (e.get_str("exec_id", "") == id) events.push_back(e);
+        const std::vector<mj::Value>* hist = hit != log_history_.end() ? &hit->second : nullptr;
+        const size_t n = hist ? hist->size() : 0;
+        const bool layout_ok = cache.valid && cache.maxw == maxw
+                            && cache.theme_bg == gui_.theme.bg && cache.cleared_ts == cleared_ts;
+        bool prefix_ok = layout_ok && n >= cache.processed;
+        if (prefix_ok && cache.processed > 0) {
+            prefix_ok = (*hist)[cache.processed - 1].get_str("id", "") == cache.last_id;
         }
+        if (!prefix_ok) {
+            cache = LogRowsCache{};
+            cache.valid = true;
+            cache.maxw = maxw;
+            cache.theme_bg = gui_.theme.bg;
+            cache.cleared_ts = cleared_ts;
+            if (hist && n > 0) {
+                cache.rows.reserve(n);
+                for (const auto& e : *hist) {
+                    LogRow r;
+                    if (build_row(e, r)) cache.rows.push_back(std::move(r));
+                }
+                cache.processed = n;
+                cache.last_id = hist->back().get_str("id", "");
+            }
+        } else if (n > cache.processed) {
+            cache.rows.reserve(cache.rows.size() + (n - cache.processed));
+            for (size_t i = cache.processed; i < n; ++i) {
+                LogRow r;
+                if (build_row((*hist)[i], r)) cache.rows.push_back(std::move(r));
+            }
+            cache.processed = n;
+            cache.last_id = hist->back().get_str("id", "");
+        }
+        from_history = n > 0;
     }
-    for (auto& e : events) {
-        int64_t ts = e.get_int("ts", 0);
-                if (cleared_ts > 0 && ts > 0 && ts <= cleared_ts) continue;
-                Row r;
-                r.time = L"--:--:--";
-                if (ts > 0) {
-                    time_t tt = (time_t)ts;
-                    struct tm tmv;
-                    if (localtime_s(&tmv, &tt) == 0) {
-                        wchar_t buf[16];
-                        swprintf(buf, 16, L"%02d:%02d:%02d",
-                                 tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
-                        r.time = buf;
-                    }
-                }
-                if (is_maa) {
-                    std::string formatted;
-                    if (!format_maa_event(e, formatted, r.col)) continue;
-                    r.text = gui::widen(formatted);
-                } else {
-                    std::string what = e.get_str("what", "");
-                    std::string raw = e.get_str("raw", "");
-                    std::string task = e.get_str("task", "");
-                    std::string body = raw.empty()
-                        ? (what + (task.empty() ? "" : (" / " + task))) : raw;
-                    r.text = gui::widen(body.empty() ? what : body);
-                    std::string cat = e.get_str("category", "");
-                    r.col = cat == "error" ? gui_.theme.err
-                          : (cat == "warning" || cat == "connection") ? gui_.theme.warn
-                                                                      : gui_.theme.text;
-                }
-                std::vector<std::wstring> lines = wrap(r.text, 3);
-                r.height = 10 + 16 * (int)lines.size();
-                if (r.height < 26) r.height = 26;
-                r.text.clear();
-                for (auto& line : lines) {
-                    if (!r.text.empty()) r.text += L"\n";
-                    r.text += line;
-                }
-                src.push_back(std::move(r));
+    if (from_history) {
+        rows = &cache.rows;
+    } else {
+        // 首帧/离屏渲染尚未并入历史时的回退。
+        std::vector<mj::Value> events;
+        {
+            std::lock_guard<std::mutex> lk(snap_mtx_);
+            if (auto* ev = snap_.find("events"); ev && ev->is_array()) {
+                for (auto& e : ev->items())
+                    if (e.get_str("exec_id", "") == id) events.push_back(e);
+            }
+        }
+        fallback_rows.reserve(events.size());
+        for (const auto& e : events) {
+            LogRow r;
+            if (build_row(e, r)) fallback_rows.push_back(std::move(r));
+        }
+        rows = &fallback_rows;
     }
+    const std::vector<LogRow>& src = *rows;
     if (src.empty()) {
         gui_.text(x + 4, feed_top + 4, L"\u6682\u65e0\u65e5\u5fd7",
                   gui_.theme.faint, gui_.font_small);
@@ -2833,7 +2892,7 @@ void MaaHubWindow::draw_log_column(RECT area, const std::string& id, const std::
     }
 
     int total_h = 8;
-    for (auto& row : src) total_h += row.height + 3;
+    for (const auto& row : src) total_h += row.height + 3;
     float& sy = scroll_["log-" + id];
     bool follow = log_follow_tail_.count(id) != 0 || log_follow_tail_.insert(id).second;
     if (gui_.hovered(area) && gui_.input().wheel) follow = false;
@@ -3662,11 +3721,7 @@ void MaaHubWindow::page_executor(RECT content) {
 
 // ================================================================ 执行器管理
 void MaaHubWindow::page_executors(RECT content) {
-    mj::Value snap;
-    {
-        std::lock_guard<std::mutex> lk(snap_mtx_);
-        snap = snap_;
-    }
+    mj::Value snap = snapshot_fields({ "emulators", "executors" });
 
     RECT form{ content.left, content.top, content.right, content.top + 52 };
     gui_.panel(form);
@@ -5730,11 +5785,7 @@ static std::wstring mg_stronghold_tip(const std::string& core_path, int season, 
 }
 
 void MaaHubWindow::page_toolbox(RECT content) {
-    mj::Value snap;
-    {
-        std::lock_guard<std::mutex> lk(snap_mtx_);
-        snap = snap_;
-    }
+    mj::Value snap = snapshot_fields({ "events" });
     mj::Value ex;
     std::string id;
     if (find_executor(selected_exec_, ex) && ex.get_str("kind", "") == "maa") {
@@ -5781,12 +5832,7 @@ void MaaHubWindow::page_toolbox(RECT content) {
         }, msg);
     };
 
-    mj::Value exec_data = mj::Value::object();
-    if (!id.empty()) {
-        if (auto* d = snap.find("data"); d && d->is_object()) {
-            if (auto* ed = d->find(id); ed && ed->is_object()) exec_data = *ed;
-        }
-    }
+    mj::Value exec_data = id.empty() ? mj::Value::object() : snapshot_exec_data(id);
     bool busy = is_exec_busy(id, ex);
 
     RECT body{ content.left, y, content.right, content.bottom };
@@ -5875,23 +5921,62 @@ void MaaHubWindow::page_toolbox(RECT content) {
             if (tb_depot_sub_ == 0) {
                 if (auto* dd = d->find("details"); dd && dd->is_object()) {
                     for (auto& kv : dd->members()) {
-                        lines.push_back(gui::widen(kv.first + ": " + mj::Value::dump(kv.second)));
+                        std::string val = mj::Value::dump(kv.second);
+                        if (val.size() > 512) val = val.substr(0, 512) + "...";
+                        lines.push_back(gui::widen(kv.first + ": " + val));
+                    }
+                } else if (!d->members().empty() && d->find("details") == nullptr) {
+                    // 兼容直接存内层 details 的旧数据形态。
+                    for (auto& kv : d->members()) {
+                        std::string val = mj::Value::dump(kv.second);
+                        if (val.size() > 512) val = val.substr(0, 512) + "...";
+                        lines.push_back(gui::widen(kv.first + ": " + val));
                     }
                 }
             } else {
-                if (auto* ops = d->find("all_opers"); ops && ops->is_array()) {
-                    lines.push_back(L"\u5df2\u8bc6\u522b\u5e72\u5458\u603b\u6570\uff1a" + std::to_wstring(ops->items().size()));
+                // OperBoxInfo 回调把识别结果放在 details 里（all_opers 只有基础字段，
+                // 拥有干员的精英/等级/潜能在 details.own_opers）；兼容旧的内层直存形态。
+                const mj::Value* inner = d;
+                if (auto* dd = d->find("details"); dd && dd->is_object()) inner = dd;
+                const mj::Value* ops = inner->find("all_opers");
+                if (!ops) ops = d->find("all_opers");
+                if (ops && ops->is_array()) {
+                    std::map<std::string, const mj::Value*> own_by_id;
+                    if (auto* own = inner->find("own_opers"); own && own->is_array()) {
+                        for (const auto& op : own->items()) {
+                            std::string oid = op.get_str("id", "");
+                            if (!oid.empty() && !own_by_id.count(oid)) own_by_id[oid] = &op;
+                        }
+                    }
+                    lines.push_back(L"已识别干员总数：" + std::to_wstring(ops->items().size()));
                     for (const auto& op : ops->items()) {
-                        std::string nm = op.get_str("name", op.get_str("id", ""));
-                        int own = op.get_bool("own", false) ? 1 : 0;
-                        int el = (int)op.get_int("elite", 0);
-                        int lv = (int)op.get_int("level", 1);
-                        int pot = (int)op.get_int("potential", 0);
-                        lines.push_back(gui::widen(nm + (own ? ("  E" + std::to_string(el) + " Lv." + std::to_string(lv) + " P" + std::to_string(pot)) : "  (\u672a\u62e5\u6709)")));
+                        std::string id = op.get_str("id", "");
+                        std::string nm = op.get_str("name", id);
+                        bool own = op.get_bool("own", false);
+                        const mj::Value* detail = &op;
+                        if (own) {
+                            auto it = own_by_id.find(id);
+                            if (it != own_by_id.end()) detail = it->second;
+                        }
+                        if (own && !nm.empty() && nm == id) nm = detail->get_str("name", nm);
+                        if (own) {
+                            int el = (int)detail->get_int("elite", op.get_int("elite", 0));
+                            int lv = (int)detail->get_int("level", op.get_int("level", 1));
+                            int pot = (int)detail->get_int("potential", op.get_int("potential", 0));
+                            lines.push_back(gui::widen(nm + "  E" + std::to_string(el) + " Lv."
+                                + std::to_string(lv) + " P" + std::to_string(pot)));
+                        } else {
+                            lines.push_back(gui::widen(nm + "  (未拥有)"));
+                        }
                     }
                 }
             }
-            if (lines.empty()) lines.push_back(gui::widen(mj::Value::dump_pretty(*d)));
+            if (lines.empty()) {
+                // 兜底只显示有界摘要，绝不把整段识别 JSON 塞进单行。
+                std::string dump = mj::Value::dump_pretty(*d);
+                if (dump.size() > 1024) dump = dump.substr(0, 1024) + "...";
+                lines.push_back(gui::widen(dump));
+            }
         }
         if (lines.empty()) {
             lines.push_back(L"\u6682\u65e0\u8bc6\u522b\u6570\u636e\u3002\u8bf7\u70b9\u51fb\u4e0a\u65b9\u6309\u94ae\u6267\u884c\u4ed3\u5e93\u6216\u5e72\u5458\u8bc6\u522b\u3002");
@@ -7118,11 +7203,7 @@ static std::wstring sched_when_label(const SYSTEMTIME& t, const SYSTEMTIME& now)
 }
 
 void MaaHubWindow::page_schedules(RECT content) {
-    mj::Value snap;
-    {
-        std::lock_guard<std::mutex> lk(snap_mtx_);
-        snap = snap_;
-    }
+    mj::Value snap = snapshot_fields({ "executors", "schedules" });
     // 定时页布局样式：默认双列；用户切换后持久化在 settings.json 的 ui.sched_layout。
     const std::string sched_layout = hub_->settings().get().sched_layout;
 
@@ -7461,7 +7542,12 @@ void MaaHubWindow::page_schedules(RECT content) {
                                       fmt_weekdays(r.find("weekdays")), gui_.theme.dim, gui_.font_small);
                     if (r.get_bool("force_start", false)) meta_row += "强制 ";
                     if (r.get_bool("close_game_after", false)) meta_row += "关游 ";
-                    if (r.get_str("last_run_status", "") == "skipped_busy") meta_row += "跳过 ";
+                    const std::string last_st = r.get_str("last_run_status", "");
+                    if (last_st == "skipped_busy") meta_row += "跳过 ";
+                    else if (last_st == "partial") meta_row += "部分 ";
+                    else if (last_st == "failed" || last_st == "connect-failed" ||
+                             last_st == "dispatch_failed") meta_row += "失败 ";
+                    else if (last_st == "stopped") meta_row += "中止 ";
                     std::string lr = r.get_str("last_run_date", "");
                     if (!lr.empty()) {
                         std::string lrt = r.get_str("last_run_time", "");
@@ -7503,11 +7589,7 @@ void MaaHubWindow::page_schedules(RECT content) {
 }
 
 void MaaHubWindow::page_cores(RECT content) {
-    mj::Value snap;
-    {
-        std::lock_guard<std::mutex> lk(snap_mtx_);
-        snap = snap_;
-    }
+    mj::Value snap = snapshot_fields({ "cores", "executors" });
     RECT bar{ content.left, content.top, content.right, content.top + 84 };
     gui_.panel(bar);
     int bx = bar.left + 14;
@@ -7718,11 +7800,7 @@ void MaaHubWindow::page_cores(RECT content) {
 
 // ================================================================ 模拟器工厂页
 void MaaHubWindow::page_emulators(RECT content) {
-    mj::Value snap;
-    {
-        std::lock_guard<std::mutex> lk(snap_mtx_);
-        snap = snap_;
-    }
+    mj::Value snap = snapshot_fields({ "emulator_runtime", "emulators", "executors" });
 
     RECT bar{ content.left, content.top, content.right, content.top + 88 };
     gui_.panel(bar);
@@ -8570,11 +8648,7 @@ void MaaHubWindow::emu_touch_end(int x, int y) {
 
 // ================================================================ 规划页
 void MaaHubWindow::page_planner(RECT content) {
-    mj::Value snap;
-    {
-        std::lock_guard<std::mutex> lk(snap_mtx_);
-        snap = snap_;
-    }
+    mj::Value snap = snapshot_fields({ "plans" });
     RECT ir{ content.left, content.top, content.right - 348, content.top + 30 };
     gui_.text_input("goal-input", ir, goal_, L"输入目标，例如：清理所有执行器的今日日常");
     RECT pr{ content.right - 338, content.top, content.right - 170, content.top + 30 };
@@ -8691,22 +8765,19 @@ void MaaHubWindow::page_planner(RECT content) {
 
 // ================================================================ 事件页
 void MaaHubWindow::page_events(RECT content) {
-    mj::Value snap;
-    {
-        std::lock_guard<std::mutex> lk(snap_mtx_);
-        snap = snap_;
-    }
+    mj::Value snap = snapshot_fields({ "events" });
     RECT panel{ content.left, content.top, content.right, content.bottom };
     gui_.panel(panel, L"📡 实时事件（全部执行器）");
     int row_h = 26;
-    std::vector<mj::Value> evs;
-    if (auto* e = snap.find("events"); e && e->is_array()) evs = e->items();
+    static const std::vector<mj::Value> kNoEvents;
+    const std::vector<mj::Value>* evs = &kNoEvents;
+    if (auto* e = snap.find("events"); e && e->is_array()) evs = &e->items();
     gui_.begin_scroll({ panel.left + 10, panel.top + 40, panel.right - 10, panel.bottom - 10 },
-                      (int)evs.size() * row_h + 10, scroll_["ev"]);
+                      (int)evs->size() * row_h + 10, scroll_["ev"]);
     int ry = panel.top + 44 - (int)scroll_["ev"];
-    if (evs.empty()) gui_.text(panel.left + 16, ry + 8, L"暂无事件", gui_.theme.dim, gui_.font_small);
+    if (evs->empty()) gui_.text(panel.left + 16, ry + 8, L"暂无事件", gui_.theme.dim, gui_.font_small);
     const int ev_clip_bottom = panel.bottom - 10;
-    for (auto& e : evs) {
+    for (const auto& e : *evs) {
         // 只剔除完全在裁剪区外的行；半行交给 ETO_CLIPPED 裁掉，否则一滚动整页会变空
         if (ry + row_h <= panel.top + 40) { ry += row_h; continue; }
         if (ry >= ev_clip_bottom) break;
@@ -8718,8 +8789,14 @@ void MaaHubWindow::page_events(RECT content) {
         gui_.text(panel.left + 16, ry + 4, el, gui_.theme.primary, gui_.font_small);
         gui_.text(panel.left + 170, ry + 4, gui::widen(e.get_str("what", "")), c, gui_.font_small);
         {
+            // raw 只用于单行预览：先截到有界前缀，避免超长载荷拖慢布局/省略号量宽。
+            std::wstring raw_w = gui::widen(e.get_str("raw", ""));
+            if (raw_w.size() > 512) {
+                raw_w.resize(512);
+                if (!raw_w.empty() && (raw_w.back() & 0xFC00) == 0xD800) raw_w.pop_back();
+            }
             gui_.text_clipped({ panel.left + 420, ry + 4, panel.right - 16, ry + 24 },
-                              gui::widen(e.get_str("raw", "")), gui_.theme.dim, gui_.font_small);
+                              raw_w, gui_.theme.dim, gui_.font_small);
         }
         ry += row_h;
     }
@@ -8736,6 +8813,24 @@ bool MaaHubWindow::find_executor(const std::string& id, mj::Value& out) const {
         }
     }
     return false;
+}
+
+// 只拷贝页面实际用到的快照分区，避免把整份快照（含事件与重型 oper_box 数据）每帧深拷贝。
+mj::Value MaaHubWindow::snapshot_fields(std::initializer_list<const char*> keys) const {
+    mj::Value out = mj::Value::object();
+    std::lock_guard<std::mutex> lk(snap_mtx_);
+    for (const char* k : keys) {
+        if (auto* v = snap_.find(k)) out.set(k, *v);
+    }
+    return out;
+}
+
+mj::Value MaaHubWindow::snapshot_exec_data(const std::string& id) const {
+    std::lock_guard<std::mutex> lk(snap_mtx_);
+    if (auto* d = snap_.find("data"); d && d->is_object()) {
+        if (auto* ed = d->find(id); ed && ed->is_object()) return *ed;
+    }
+    return mj::Value::object();
 }
 
 
@@ -8873,8 +8968,16 @@ void MaaHubWindow::merge_log_history(const mj::Value& events) {
                + event.get_str("what", "") + "|" + event.get_str("raw", "");
         }
         if (!log_seen_.insert(id).second) continue;
+        // 只留日志列显示/格式化需要的字段（details 等大对象不重复存一份），
+        // 与 HubEvent 的负载收缩配合，避免每帧整段历史深拷贝与解析大 JSON。
+        mj::Value slim = mj::Value::object();
+        for (const char* k : { "id", "ts", "exec_id", "exec_label", "app",
+                               "source", "category", "what", "task", "task_id" }) {
+            if (const mj::Value* v = event.find(k)) slim.set(k, *v);
+        }
+        slim.set("raw", event.get_str("raw", ""));
         auto& history = log_history_[exec];
-        history.push_back(event);
+        history.push_back(std::move(slim));
         if (history.size() > 2000) history.erase(history.begin(), history.begin() + 500);
     }
     if (log_seen_.size() > 20000) {
@@ -8948,6 +9051,7 @@ void MaaHubWindow::refresh_snapshot() {
     }
     mj::Value s = hub_->snapshot();
     mj::Value events = mj::Value::array();
+    events.items().reserve(500);
     for (auto& event : hub_->recent_events(500)) events.push(event->to_json());
     merge_log_history(events);
     std::lock_guard<std::mutex> lk(snap_mtx_);
@@ -10001,11 +10105,7 @@ void MaaHubWindow::page_settings(RECT content) {
     // 快照还没到（后端线程未产出第一份 snapshot）时保持 settings_loaded_=false，
     // 下一帧重试——避免用空快照回填把默认值冲掉。
     if (!settings_loaded_) {
-        mj::Value snap;
-        {
-            std::lock_guard<std::mutex> lk(snap_mtx_);
-            snap = snap_;
-        }
+        mj::Value snap = snapshot_fields({ "settings" });
         if (auto* s = snap.find("settings")) {
             AppSettings st = AppSettings::from_json(*s);
             set_proxy_mode_ = st.proxy_mode == "http" ? 1 :

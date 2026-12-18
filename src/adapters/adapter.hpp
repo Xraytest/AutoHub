@@ -48,6 +48,7 @@ struct AppStatus {
     std::string game_title;
     int agents_alive = 0;
     int agents_total = 0;
+    bool offline_abort = false; // 资源载入异常/OfflineConfirm 弹窗导致任务链中止
 };
 
 class IAdapter {

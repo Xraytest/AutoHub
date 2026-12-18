@@ -66,6 +66,7 @@ static mj::Value status_to_json(const AppStatus& s, const mj::Value& cfg) {
     v.set("game_title", s.game_title);
     v.set("agents_alive", (int64_t)s.agents_alive);
     v.set("agents_total", (int64_t)s.agents_total);
+    v.set("offline_abort", s.offline_abort);
     if (!s.log_state.empty()) v.set("fw_log", s.log_state);
     return v;
 }
