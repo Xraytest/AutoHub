@@ -46,6 +46,12 @@ struct AppSettings {
     // 上次浏览页面与选中执行器记忆
     std::string last_page = "executor";
     std::string last_exec_id;
+    // 自动战斗（Copilot）官方持久化选项：一图流 Token/开关、使用编队、一图流辅助编队
+    std::string yituliu_token;
+    bool yituliu_enabled = false;
+    bool copilot_operbox_assist = false;
+    bool copilot_use_formation = false;
+    int copilot_formation_index = 1;
 
     mj::Value to_json() const {
         mj::Value v = mj::Value::object();
@@ -84,6 +90,13 @@ struct AppSettings {
         ui.set("last_exec_id", last_exec_id);
         ui.set("sched_layout", sched_layout);
         v.set("ui", std::move(ui));
+        mj::Value cp = mj::Value::object();
+        cp.set("yituliu_token", yituliu_token);
+        cp.set("yituliu_enabled", yituliu_enabled);
+        cp.set("operbox_assist", copilot_operbox_assist);
+        cp.set("use_formation", copilot_use_formation);
+        cp.set("formation_index", copilot_formation_index);
+        v.set("copilot", std::move(cp));
         return v;
     }
 
@@ -123,6 +136,14 @@ struct AppSettings {
             s.last_exec_id = ui->get_str("last_exec_id", "");
             // 只认 single；缺省和异常值都回到默认双列
             s.sched_layout = ui->get_str("sched_layout", "double") == "single" ? "single" : "double";
+        }
+        if (auto* cp = v.find("copilot")) {
+            s.yituliu_token = cp->get_str("yituliu_token", "");
+            s.yituliu_enabled = cp->get_bool("yituliu_enabled", false);
+            s.copilot_operbox_assist = cp->get_bool("operbox_assist", false);
+            s.copilot_use_formation = cp->get_bool("use_formation", false);
+            s.copilot_formation_index = (int)cp->get_int("formation_index", 1);
+            if (s.copilot_formation_index < 1 || s.copilot_formation_index > 4) s.copilot_formation_index = 1;
         }
         return s;
     }

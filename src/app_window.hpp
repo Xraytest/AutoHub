@@ -19,6 +19,7 @@
 #include "hub.hpp"
 #include "json.hpp"
 #include "stage_catalog.hpp"
+#include "pixel_paint.hpp"
 #include "util.hpp"
 #include "config_import.hpp"
 
@@ -168,6 +169,10 @@ private:
     bool resolve_copilot_params(const std::string& id, mj::Value& params,
                                 std::string& error) const;
     void action_fetch_copilot_code(const std::string& code_or_url);
+    void open_external_url(const std::string& url);
+    void copilot_sync_operbox(const std::string& exec_id);
+    void copilot_rate_web(int web_id, int rating);
+    void push_ui_log(const std::string& exec_id, const std::string& text, const char* category = "info");
 
     std::string copilot_path_;
     std::map<std::string, bool> copilot_opt_;
@@ -179,17 +184,42 @@ private:
     bool copilot_use_support_ = false;// 借助战开关（对齐 MAA：勾选后才选策略）
     std::string copilot_support_name_;
     bool copilot_use_list_ = false;   // 多作业模式
-    std::vector<std::string> cp_list_paths_;   // 多作业列表（文件路径，按添加顺序）
-    std::vector<std::string> cp_list_names_;   // 对应「任务名称」（空 = 用关卡名）
+    std::vector<std::string> cp_list_paths_;   // 作业列表（文件路径，按添加顺序）
+    std::vector<std::string> cp_list_names_;   // 对应「关卡名」覆盖（空 = 用 JSON 关卡名）
+    std::vector<bool> cp_list_checked_;        // 是否参与多作业执行（官方 IsChecked）
+    std::vector<bool> cp_list_raid_;           // 是否突袭（官方 IsRaid）
+    std::vector<bool> cp_list_nav_override_;   // 是否用名称覆盖导航名
     int cp_list_sel_ = -1;
-    // 追加自定义干员（name / skill 0..3 / module -1..5）
+    // 追加自定干员（官方 UserAdditional：name / skill 0..3 / module 0..4）
     std::string cp_add_name_in_;
     int cp_add_skill_in_ = 0;
-    int cp_add_module_in_ = 0;        // 索引 0..6 → 模组 -1,0,1,2,3,4,5
+    int cp_add_module_in_ = 0;        // 0=不使用模组 1=χ 2=γ 3=α 4=Δ
     bool cp_add_edit_ = false;
     std::vector<std::string> cp_add_name_;
     std::vector<int> cp_add_skill_;
     std::vector<int> cp_add_module_;
+    // 官方 Copilot 剩余功能
+    bool copilot_use_formation_ = false;   // 使用编队
+    int copilot_formation_index_ = 1;      // 编队 1..4
+    bool copilot_enable_operbox_ = false;  // 使用一图流数据辅助编队
+    bool copilot_loop_enabled_ = false;    // 循环次数开关（保全/其他活动单作业）
+    int copilot_web_id_ = 0;               // 来自 PRTS 的作业 ID（>0 显示评价）
+    bool copilot_rated_ = false;           // 本次已评价
+    std::string copilot_video_url_;        // 视频链接（doc.details 中 BV/av）
+    std::string copilot_map_url_;          // 自动战斗地图坐标
+    std::string copilot_fetched_for_;      // 自动拉取防重复（路径框内的代码）
+    bool copilot_prefs_loaded_ = false;    // 首次进入 Copilot 页从设置载入
+    bool cp_list_loaded_ = false;          // 首次进入 Copilot 页加载作业列表
+    // 一图流辅助编队（设置写在 Copilot 页内，持久化到 settings.json）
+    bool yituliu_enabled_ = false;         // 从一图流获取干员数据（官方 EnableOperBoxYituliuApi）
+    std::string yituliu_token_;            // 一图流 OpenAPI Token
+    bool operbox_usable_ = false;          // data/OperBoxData.json 可用（source=yituliu 且有 skills）
+    std::string operbox_sync_text_;        // 上次同步时间 MM/dd HH:mm:ss
+    bool operbox_syncing_ = false;
+    bool operbox_cfg_open_ = false;        // 展开一图流配置区
+    bool operbox_state_inited_ = false;
+    double operbox_state_checked_ = 0.0;
+    std::string operbox_sync_note_;        // 同步结果提示
     bool copilot_clip_auto_ = false;
     std::string copilot_last_clip_;
     std::string copilot_scan_dir_;
@@ -202,6 +232,8 @@ private:
     std::string copilot_type_bound_path_;
     CopilotFileEntry copilot_preview_;
     std::string fetched_copilot_path_;   // msg_mtx_ 保护：神秘代码拉取回传给 UI 线程
+    int fetched_copilot_web_id_ = 0;     // msg_mtx_ 保护：拉取到的 PRTS 作业 ID
+    std::vector<std::string> fetched_copilot_set_paths_;   // msg_mtx_ 保护：作业集拉取结果
 
     // ToolboxView（小工具）
     int toolbox_tab_ = 0;             // 0=公招 1=仓库与干员 2=生息演算 3=小游戏 4=视频识别
@@ -226,6 +258,31 @@ private:
     int tb_mg_sp_mode_ = 0;                // 0=刷角标 1=刷分
     int tb_mg_sp_target_ = 0;              // 0=金色角标(3) 1=彩色角标(6)
     int tb_mg_sp_runs_ = 60;               // 目标通关局数
+    // 小游戏·生息演算（官方 ReclamationUserControl 选项）
+    int tb_mg_ra_theme_ = 1;               // 0=Fire 1=Tales 2=RelaunchAnchor
+    int tb_mg_ra_mode_ = 1;                // 0=无存档 1=有存档 16=RA1 32=RA15 48=RA4
+    std::string tb_mg_ra_tools_;
+    int tb_mg_ra_inc_ = 0;                 // 0=连点 1=长按
+    int tb_mg_ra_batches_ = 16;
+    bool tb_mg_ra_clear_store_ = true;
+    // 小游戏·像素画自动填色
+    pixel_paint::Image pp_source_;
+    pixel_paint::Prepared pp_prepared_;
+    pixel_paint::Options pp_opts_;
+    pixel_paint::ConvertResult pp_result_;
+    bool pp_has_source_ = false;
+    bool pp_has_result_ = false;
+    std::string pp_status_;
+    HBITMAP pp_preview_bmp_ = nullptr;
+    bool pp_swipe_ = true;
+    int pp_grid_delay_ = 0;
+    bool pp_drag_active_ = false;
+    POINT pp_drag_start_{ 0, 0 };
+    float pp_drag_orig_x_ = 0, pp_drag_orig_y_ = 0, pp_drag_orig_w_ = 1, pp_drag_orig_h_ = 1;
+    std::string pp_pending_path_;          // 拖拽/剪贴板/文件选择后待载入
+    std::string pp_pending_text_;          // 剪贴板文字待渲染
+    bool pp_pending_clipboard_ = false;    // 待读取剪贴板图片/文件
+    int toolbox_log_w_ = 0;
     std::string tb_video_path_;
     int tb_depot_sub_ = 0;            // 0=仓库物品 1=干员Box
 

@@ -166,6 +166,83 @@ int main() {
         in2.set("filename", std::string(""));
         show("CP-PARALIST", "maa", "Copilot", in2);
     }
+    // --- 小游戏/自动战斗完整对齐新增参数形态（REQ-180 完全对齐）
+    {
+        mj::Value in = mj::Value::object();
+        mj::Value names = mj::Value::array(); names.push(std::string("SS@Store@Begin"));
+        in.set("task_names", std::move(names));
+        mj::Value params = mj::Value::object();
+        mj::Value es = mj::Value::object();
+        mj::Value bl = mj::Value::array(); bl.push(std::string("\u6570\u636e\u589e\u8865\u4eea")); bl.push(std::string("\u81ea\u5b9a\u4e49"));
+        es.set("blacklist", std::move(bl));
+        params.set("event_shop", std::move(es));
+        in.set("params", std::move(params));
+        show("CUS-ESHOP2", "maa", "Custom", in);
+
+        mj::Value pp = mj::Value::object();
+        mj::Value names2 = mj::Value::array(); names2.push(std::string("MiniGame@PixelPaint@Begin"));
+        pp.set("task_names", std::move(names2));
+        mj::Value params2 = mj::Value::object();
+        mj::Value ppo = mj::Value::object();
+        ppo.set("swipe", true);
+        ppo.set("grid_delay", (int64_t)0);
+        mj::Value groups = mj::Value::array();
+        mj::Value g = mj::Value::object();
+        g.set("color", (int64_t)0);
+        mj::Value pts = mj::Value::array();
+        mj::Value pt = mj::Value::array(); pt.push((int64_t)0); pt.push((int64_t)0);
+        pts.push(std::move(pt));
+        g.set("points", std::move(pts));
+        groups.push(std::move(g));
+        ppo.set("groups", std::move(groups));
+        params2.set("pixel_paint", std::move(ppo));
+        pp.set("params", std::move(params2));
+        show("CUS-PP", "maa", "Custom", pp);
+
+        mj::Value ra = mj::Value::object();
+        ra.set("theme", std::string("RelaunchAnchor"));
+        ra.set("mode", (int64_t)48);
+        ra.set("increment_mode", (int64_t)0);
+        ra.set("num_craft_batches", (int64_t)16);
+        mj::Value tools = mj::Value::array(); tools.push(std::string("\u8367\u5149\u68d2"));
+        ra.set("tools_to_craft", std::move(tools));
+        ra.set("clear_store", false);
+        show("RA-OFFICIAL", "maa", "Reclamation", ra);
+
+        mj::Value sp = mj::Value::object();
+        sp.set("mode", std::string("badge"));
+        sp.set("theme", std::string("Regulation"));
+        sp.set("target", (int64_t)3);
+        sp.set("runs", (int64_t)60);
+        sp.set("attempts", (int64_t)0);
+        show("STRONGHOLD", "maa", "StrongholdProtocol", sp);
+
+        mj::Value cp = mj::Value::object();
+        mj::Value cl = mj::Value::array();
+        mj::Value it = mj::Value::object();
+        it.set("id", (int64_t)0);
+        it.set("filename", std::string("a.json"));
+        it.set("is_raid", false);
+        cl.push(std::move(it));
+        cp.set("copilot_list", std::move(cl));
+        cp.set("filename", std::string(""));
+        cp.set("formation", true);
+        cp.set("formation_index", (int64_t)2);
+        cp.set("support_unit_usage", (int64_t)3);
+        cp.set("add_trust", true);
+        cp.set("ignore_requirements", true);
+        cp.set("loop_times", (int64_t)1);
+        cp.set("use_sanity_potion", true);
+        cp.set("operbox_data_path", std::string("D:\\data\\OperBoxData.json"));
+        mj::Value ua = mj::Value::array();
+        mj::Value u = mj::Value::object();
+        u.set("name", std::string("\u68d8\u523a"));
+        u.set("skill", (int64_t)3);
+        u.set("module", (int64_t)2);
+        ua.push(std::move(u));
+        cp.set("user_additional", std::move(ua));
+        show("CP-FULL", "maa", "Copilot", cp);
+    }
     printf("PROBE-DONE\n");
     return 0;
 }

@@ -690,6 +690,13 @@ public:
         return http_get(url, timeout_ms, settings, headers);
     }
 
+    // POST JSON：返回 true 表示请求完成并收到响应（任意状态码；与官方评价接口一致），false 表示网络异常。
+    static bool post_json(const std::string& url, const std::string& body, std::string& response,
+                          int timeout_ms = 15000, const AppSettings* settings = nullptr,
+                          const std::vector<std::pair<std::string, std::string>>& headers = {}) {
+        return http_post_impl(url, body, response, timeout_ms, settings, headers);
+    }
+
     static bool download_file(const std::string& url, const std::string& dest,
                               std::atomic<int>* progress = nullptr,
                               const AppSettings* settings = nullptr) {
@@ -1172,6 +1179,52 @@ private:
         while (WinHttpReadData(req, buf, sizeof(buf), &n) && n > 0) out.append(buf, n);
         WinHttpCloseHandle(req); WinHttpCloseHandle(conn); WinHttpCloseHandle(session);
         return out;
+    }
+
+    static bool http_post_impl(const std::string& url, const std::string& body, std::string& response,
+                               int timeout_ms, const AppSettings* settings,
+                               const std::vector<std::pair<std::string, std::string>>& headers) {
+        response.clear();
+        std::wstring host, path;
+        INTERNET_PORT port;
+        bool https;
+        parse_url(url, host, path, port, https);
+        HINTERNET session = open_session(timeout_ms, settings);
+        if (!session) return false;
+        HINTERNET conn = WinHttpConnect(session, host.c_str(), port, 0);
+        if (!conn) { WinHttpCloseHandle(session); return false; }
+        HINTERNET req = WinHttpOpenRequest(conn, L"POST", path.c_str(), nullptr,
+                                           WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                           https ? WINHTTP_FLAG_SECURE : 0);
+        if (!req) { WinHttpCloseHandle(conn); WinHttpCloseHandle(session); return false; }
+        DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+        WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect));
+        std::wstring header_block;
+        bool has_ct = false, has_accept = false;
+        for (auto& [hk, hv] : headers) {
+            std::string low = hk;
+            for (char& ch : low) if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+            if (low == "content-type") has_ct = true;
+            if (low == "accept") has_accept = true;
+            header_block += util::utf8_to_wide(hk) + L": " + util::utf8_to_wide(hv) + L"\r\n";
+        }
+        if (!has_ct) header_block += L"Content-Type: application/json\r\n";
+        if (!has_accept) header_block += L"Accept: application/json\r\n";
+        if (!WinHttpSendRequest(req, header_block.c_str(), (DWORD)-1L,
+                                (LPVOID)body.data(), (DWORD)body.size(),
+                                (DWORD)body.size(), 0)) {
+            WinHttpCloseHandle(req); WinHttpCloseHandle(conn); WinHttpCloseHandle(session);
+            return false;
+        }
+        if (!WinHttpReceiveResponse(req, nullptr)) {
+            WinHttpCloseHandle(req); WinHttpCloseHandle(conn); WinHttpCloseHandle(session);
+            return false;
+        }
+        char buf[16384];
+        DWORD n = 0;
+        while (WinHttpReadData(req, buf, sizeof(buf), &n) && n > 0) response.append(buf, n);
+        WinHttpCloseHandle(req); WinHttpCloseHandle(conn); WinHttpCloseHandle(session);
+        return true;
     }
 
     static bool http_download(const std::string& url, const std::string& dest,
