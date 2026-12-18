@@ -1788,7 +1788,7 @@ void MaaHubWindow::draw_add_task_overlay(RECT area, const std::string& id,
         for (auto& entry : ordered_task_entries(id, all))
             task_list_[id].insert(entry.first);
     }
-    RECT list_r{ card.left + 16, card.top + 96, card.right - 16, card.bottom - 56 };
+    RECT list_r{ card.left + 16, card.top + 96, card.right - 16, card.bottom - 16 };
     const int row_h = 28;
     const int group_h = 26;
     const bool grouped = kind == "maaend";
@@ -1870,36 +1870,6 @@ void MaaHubWindow::draw_add_task_overlay(RECT area, const std::string& id,
         y += rh;
     }
     gui_.end_scroll();
-
-    // 底部：全选 / 反选。批量操作只处理基础实例，绝不删除同类型副本。
-    int half2 = (card.right - card.left - 32) / 2;
-    RECT sel_all{ card.left + 16, card.bottom - 44, card.left + 16 + half2, card.bottom - 16 };
-    RECT sel_inv{ card.left + 16 + half2 + 4, card.bottom - 44, card.right - 16, card.bottom - 16 };
-    if (gui_.button("addtask-all", sel_all, L"全选", 0, !busy)) {
-        for (auto& t : all) {
-            std::string type = t.get_str("name", "");
-            bool found = false;
-            for (const auto& key : task_list_[id])
-                if (task_type_name(key) == type) { found = true; break; }
-            if (!found) task_list_[id].insert(type);
-        }
-        save_task_list();
-    }
-    if (gui_.button("addtask-inverse", sel_inv, L"反选", 0, !busy)) {
-        for (auto& t : all) {
-            std::string type = t.get_str("name", "");
-            std::vector<std::string> keys;
-            for (const auto& key : task_list_[id])
-                if (task_type_name(key) == type) keys.push_back(key);
-            if (keys.empty()) {
-                task_list_[id].insert(type);
-            } else if (keys.size() == 1 && keys.front() == type) {
-                // 有副本的类型整组跳过，避免反选把副本全部删掉。
-                task_list_[id].erase(type);
-            }
-        }
-        save_task_list();
-    }
 }
 
 // 持久化任务列表（state/task-lists.json）
