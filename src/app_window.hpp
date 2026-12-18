@@ -413,7 +413,7 @@ private:
     std::map<std::string, std::map<std::string, TaskUiState>> task_ui_;
     // 首次打开某执行器时按官方预设初始化勾选
     std::map<std::string, bool> task_ui_seeded_;
-    // 终末地任务列表/添加面板中折叠的官方分组（执行器 id → 折叠的分组名）
+    // 终末地「添加新任务」面板中折叠的官方分组（执行器 id → 折叠的分组名）
     std::map<std::string, std::set<std::string>> task_group_collapsed_;
     // 任务面板参数同步控制（r24 P0：不再每帧从 Hub 拷贝参数并写回 task-params.json）
     std::string panel_synced_key_;      // 上次同步的 "exec|task"

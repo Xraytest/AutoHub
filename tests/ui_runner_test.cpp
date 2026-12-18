@@ -113,10 +113,13 @@ int main() {
         mj::Value out_cu = hub::Hub::normalize_task_params("maa", "Custom", cu);
         assert(out_cu["task_names"].items().size() == 3);
         assert(out_cu["task_names"].items()[1].as_string() == "TaskB");
-        assert(out_cu.has("event_shop") && out_cu["event_shop"]["blacklist"].items().size() == 2);
-        assert(out_cu["event_shop"]["blacklist"].items()[0].as_string() == "X");
-        assert(out_cu["event_shop"]["blacklist"].items()[1].as_string() == "Y");
-        assert(out_cu.has("auto_raise_potential") && out_cu["auto_raise_potential"].get_bool("use_normal_token", false) == true);
+        assert(out_cu.has("params") && out_cu["params"].has("event_shop")
+               && out_cu["params"]["event_shop"]["blacklist"].items().size() == 2);
+        assert(out_cu["params"]["event_shop"]["blacklist"].items()[0].as_string() == "X");
+        assert(out_cu["params"]["event_shop"]["blacklist"].items()[1].as_string() == "Y");
+        assert(out_cu["params"].has("auto_raise_potential")
+               && out_cu["params"]["auto_raise_potential"].get_bool("use_normal_token", false) == true);
+        assert(!out_cu.has("event_shop") && !out_cu.has("auto_raise_potential"));
 
         mj::Value cp = mj::Value::object();
         cp.set("copilot_file", mj::Value("stage.json"));

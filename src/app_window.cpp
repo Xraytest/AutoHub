@@ -150,7 +150,7 @@ static std::vector<mj::Value> add_builtin_maa_tasks(const std::string& kind,
 }
 
 // ＝＝终末地任务分类展示：按 core interface.json 的官方预置分组（顺序+中文标签）
-// 把任务排成「分组标题行 + 任务行」；无官方分组数据时回退平铺。
+// 仅用于「添加新任务」面板：把任务排成「分组标题行 + 任务行」；无官方分组数据时回退平铺。
 struct TaskGroupRow {
     bool header = false;
     std::string group;     // 分组键（标题行用；"\x01other" = 未分组）
@@ -3127,30 +3127,9 @@ void MaaHubWindow::page_executor(RECT content) {
     int n = (int)tasks.size();
     // 官方 ItemContainer MinHeight=24.5；任务多时滚动，不压缩到难以点击。
     int item_h = 25;
-    const int group_h = 26;
-
-    // 终末地（MaaEnd）：按核心 interface.json 的官方预置分组分类展示（标题行 + 任务行，可折叠）；
-    // MAA 保持官方 1:1 的平铺任务列表。
-    const bool grouped_list = is_end;
-    std::vector<TaskGroupRow> task_rows;
-    auto& collapsed_groups = task_group_collapsed_[id];
-    if (grouped_list) {
-        std::vector<int> idxs;
-        idxs.reserve(n);
-        for (int i = 0; i < n; ++i) idxs.push_back(i);
-        auto spec_of = [&](int i) -> const mj::Value& { return task_entries[(size_t)i].second; };
-        task_rows = build_task_group_rows(idxs, spec_of, task_groups_of(id), collapsed_groups,
-                                          /*hide_empty=*/false);
-    } else {
-        for (int i = 0; i < n; ++i) task_rows.push_back(TaskGroupRow{ false, "", L"", 0, i });
-    }
-    auto row_h = [&](const TaskGroupRow& r) { return r.header ? group_h : item_h; };
-    int list_total_h = 4;
-    for (auto& r : task_rows) list_total_h += row_h(r);
 
     // ---- 拖拽排序状态机（官方左列可拖动调整顺序，4px 移动阈值避免误触勾选/按钮）----
-    // 分类视图按官方分组归位，不参与拖拽排序（MAA 平铺列表保持原行为）。
-    if (!grouped_list && !busy && gui_.input().pressed
+    if (!busy && gui_.input().pressed
         && gui_.input().mouse.x >= left_col.left + 20 && gui_.input().mouse.x < left_col.right - 66
         && gui_.input().mouse.y >= list_top && gui_.input().mouse.y < left_card.bottom - ADD_ROW_H) {
         int idx = (gui_.input().mouse.y - (list_top - (int)scroll_["tasks-" + id])) / item_h;
@@ -3159,7 +3138,7 @@ void MaaHubWindow::page_executor(RECT content) {
             drag_start_y_ = gui_.input().mouse.y;
         }
     }
-    if (busy || grouped_list) {
+    if (busy) {
         drag_pending_task_.clear();
         drag_task_.clear();
         drop_before_ = -1;
@@ -3208,34 +3187,9 @@ void MaaHubWindow::page_executor(RECT content) {
     }
 
     gui_.begin_scroll({ left_col.left, list_top, left_col.right, left_card.bottom - ADD_ROW_H },
-                      grouped_list ? list_total_h + 8 : n * item_h + 8, scroll_["tasks-" + id]);
+                      n * item_h + 8, scroll_["tasks-" + id]);
     int y = list_top - (int)scroll_["tasks-" + id];
-    for (size_t ri = 0; ri < task_rows.size(); ++ri) {
-        const TaskGroupRow& row = task_rows[ri];
-        const int rh = row_h(row);
-        if (y + rh < list_top) { y += rh; continue; }
-        if (y > left_card.bottom - ADD_ROW_H) break;
-        if (row.header) {
-            // 官方分组标题行：折叠箭头 + 中文分组名 + 组内任务数
-            RECT hr{ left_col.left, y, left_col.right, y + rh - 1 };
-            const bool hov = gui_.input().mouse.x >= hr.left && gui_.input().mouse.x < hr.right
-                          && gui_.input().mouse.y >= hr.top && gui_.input().mouse.y < hr.bottom;
-            const bool collapsed = collapsed_groups.count(row.group) > 0;
-            if (hov) gui_.round_rect(hr, gui_.theme.hover, gui_.theme.hover, 4);
-            gui_.icon_chevron({ hr.left + 4, y + (rh - 16) / 2, hr.left + 20, y + (rh + 16) / 2 },
-                              gui_.theme.dim, !collapsed);
-            gui_.text_clipped({ hr.left + 24, y + 5, hr.right - 44, y + rh - 3 }, row.title,
-                              gui_.theme.primary_dark, gui_.font_small);
-            gui_.text_clipped({ hr.right - 40, y + 5, hr.right - 8, y + rh - 3 },
-                              std::to_wstring(row.count), gui_.theme.dim, gui_.font_small);
-            if (hov && gui_.input().pressed) {
-                if (collapsed) collapsed_groups.erase(row.group);
-                else collapsed_groups.insert(row.group);
-            }
-            y += rh;
-            continue;
-        }
-        const int ti = row.idx;
+    for (int ti = 0; ti < n; ++ti) {
         auto& entry = task_entries[(size_t)ti];
         const mj::Value& t = entry.second;
         std::string name = entry.first;
@@ -3246,6 +3200,8 @@ void MaaHubWindow::page_executor(RECT content) {
             auto cit = task_checks_.find(id);
             ui.checked = cit == task_checks_.end() || cit->second.count(name) > 0;
         }
+        if (y + item_h < list_top) { y += item_h; continue; }
+        if (y > left_card.bottom - ADD_ROW_H) break;
         RECT item{ left_col.left, y, left_col.right, y + item_h - 1 };
         bool hov = gui_.input().mouse.x >= item.left && gui_.input().mouse.x < item.right
                 && gui_.input().mouse.y >= item.top && gui_.input().mouse.y < item.bottom;
@@ -3353,9 +3309,9 @@ void MaaHubWindow::page_executor(RECT content) {
             ctx_menu_task_ = name;
             ctx_menu_exec_ = id;
         }
-        y += rh;
+        y += item_h;
     }
-    if (!grouped_list && !drag_task_.empty() && drop_before_ >= 0) {
+    if (!drag_task_.empty() && drop_before_ >= 0) {
         int line_y = list_top - (int)scroll_["tasks-" + id] + drop_before_ * item_h - 1;
         if (line_y >= list_top && line_y <= left_card.bottom - ADD_ROW_H) {
             gui_.fill({ left_col.left + 2, line_y, left_col.right - 2, line_y + 2 },
