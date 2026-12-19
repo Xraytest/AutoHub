@@ -8184,6 +8184,36 @@ void MaaHubWindow::page_emulators(RECT content) {
                     L"新建实例", 1, management_idle)) {
         open_new_emu();
     }
+    bool has_legacy_disks = false;
+    if (auto* arr = snap.find("emulators"); arr && arr->is_array()) {
+        for (auto& em : arr->items()) {
+            if (!em.get_bool("is_base", false) && !em.get_bool("frozen", false) &&
+                em.get_str("base_image_id", "").empty()) { has_legacy_disks = true; break; }
+        }
+    }
+    if (gui_.button("emu-migrate-diff", { bx + 312, bar.top + 8, bx + 440, bar.top + 32 },
+                    L"迁移为差分盘", 0, management_idle && has_legacy_disks)) {
+        if (!post_action([this] {
+                std::string err;
+                int done = 0;
+                auto list = hub_->emulators().list();
+                for (const auto& inst : list) {
+                    if (inst.is_base || inst.frozen || !inst.base_image_id.empty()) continue;
+                    std::string e;
+                    if (!hub_->emulators().migrate_to_diff(inst.id, e)) { err = e; break; }
+                    ++done;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(msg_mtx_);
+                    emu_msg_ = err.empty() ? ("已迁移 " + std::to_string(done) + " 个模拟器为差分盘")
+                                           : ("迁移失败：" + err);
+                }
+                refresh_snapshot();
+            }, "迁移为差分盘")) {
+            std::lock_guard<std::mutex> lk(msg_mtx_);
+            emu_msg_ = "迁移失败：操作队列已满，请稍后重试";
+        }
+    }
 
     const std::wstring status = !management_idle ? gui::widen(management_pending)
         : !running_now.empty() ? L"正在处理：" + gui::widen(running_now)

@@ -202,6 +202,10 @@ def run_suite(sandbox, exe):
     check("unfreeze 清除基础镜像标记", rc_u == 0 and "UNFROZEN" in out_u and
           not row_u.get("is_base", False) and not row_u.get("frozen", False),
           (out_u + err_u).strip())
+    before_mig = emulators.read_bytes()
+    rejected("migrate 缺少参数", ("migrate",), 2, "emulators migrate")
+    rejected("无 VM 文件的旧实例迁移被安全拒绝", ("migrate", "emu-test1"), 1, "MIGRATE_FAILED")
+    check("迁移失败不改写登记", emulators.read_bytes() == before_mig)
     rc_auto, _, _ = cli("gpu", "emu-test1", "auto")
     check("GPU 恢复 auto 不影响后续删除测试", rc_auto == 0)
 
