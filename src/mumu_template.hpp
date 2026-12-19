@@ -9,8 +9,8 @@ inline constexpr char vm_xml[] = R"nemu(<?xml version="1.0"?>
     <MediaRegistry>
       <HardDisks>
         <HardDisk uuid="{@SYSTEM@}" location="@SYSTEM_PATH@" format="VDI" type="Readonly"/>
-        <HardDisk uuid="{@OTA@}" location="ota.vdi" format="VDI" type="Normal"/>
-        <HardDisk uuid="{@DATA@}" location="data.vdi" format="VDI" type="Normal"/>
+        @OTA_REGISTRY@
+        @DATA_REGISTRY@
       </HardDisks>
     </MediaRegistry>
     <ExtraData>

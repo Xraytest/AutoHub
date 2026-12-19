@@ -202,6 +202,105 @@ inline GUID vdi_uuid(const fs::path& path, const GUID* replacement = nullptr) {
     }
     return id;
 }
+struct VdiInfo {
+    uint32_t image_type = 0;
+    GUID uuid{};
+    GUID modify{};
+    GUID parent{};
+    GUID parent_modify{};
+};
+inline VdiInfo vdi_info(const fs::path& path) {
+    require_file(path);
+    std::ifstream disk(path, std::ios::binary | std::ios::in);
+    std::array<unsigned char, 456> h{};
+    if (!disk.read(reinterpret_cast<char*>(h.data()), h.size()) ||
+        le32(h.data() + 64) != 0xbeda107fu || le32(h.data() + 68) != 0x10001u ||
+        le32(h.data() + 72) < 384u)
+        fail("Invalid VDI header", path);
+    VdiInfo info;
+    info.image_type = le32(h.data() + 76);
+    std::memcpy(&info.uuid, h.data() + 392, sizeof(GUID));
+    std::memcpy(&info.modify, h.data() + 408, sizeof(GUID));
+    std::memcpy(&info.parent, h.data() + 424, sizeof(GUID));
+    std::memcpy(&info.parent_modify, h.data() + 440, sizeof(GUID));
+    return info;
+}
+inline const wchar_t* manage_exe() {
+    return LR"(C:\Program Files\MuMuVMMVbox\Hypervisor\MuMuVMMManage.exe)";
+}
+// 运行 VBoxManage 命令并按退出码判断（closemedium 成功时无任何输出，不能只看 stdout）。
+inline bool vmm_run(const std::wstring& args, std::string& out, DWORD timeout_ms) {
+    out.clear();
+    util::ProcHandle proc;
+    const auto temp = util::utf8_to_wide(util::runtime_temp_dir());
+    const auto env = util::make_env_block(L"", temp);
+    const std::wstring cmd = L"\"" + std::wstring(manage_exe()) + L"\" " + args;
+    if (env.empty() || !util::spawn_process(cmd, L"", env, proc, true)) return false;
+    if (proc.stdin_write) { CloseHandle(proc.stdin_write); proc.stdin_write = nullptr; }
+    std::string err;
+    auto read_all = [](HANDLE h, std::string& sink) {
+        char buf[1024];
+        DWORD n = 0;
+        while (h && ReadFile(h, buf, sizeof(buf), &n, nullptr) && n > 0) sink.append(buf, n);
+    };
+    std::thread t_out(read_all, proc.stdout_read, std::ref(out));
+    std::thread t_err(read_all, proc.stderr_read, std::ref(err));
+    DWORD code = 1;
+    if (WaitForSingleObject(proc.process, timeout_ms) == WAIT_TIMEOUT) TerminateProcess(proc.process, 1);
+    if (WaitForSingleObject(proc.process, 2000) == WAIT_OBJECT_0) GetExitCodeProcess(proc.process, &code);
+    t_out.join();
+    t_err.join();
+    proc.close();
+    if (!err.empty()) {
+        if (!out.empty()) out += "\n";
+        out += err;
+    }
+    return code == 0;
+}
+// 用 MuMu 自带 VBoxManage 创建 VDI 差异盘：父盘只读共享，子盘只保存增量块。
+inline void create_diff_disk(const fs::path& parent, const fs::path& child) {
+    require_file(parent);
+    if (attrs(child) != INVALID_FILE_ATTRIBUTES) fail("Refusing to overwrite", child);
+    const VdiInfo parent_info = vdi_info(parent);
+    if (parent_info.image_type != 1 && parent_info.image_type != 2)
+        fail("Base image disk is not standalone VDI", parent);
+    std::string out;
+    if (!vmm_run(L"createmedium disk --filename \"" + child.wstring() + L"\" --diffparent \"" +
+                 parent.wstring() + L"\" --format VDI", out, 120000))
+        fail("Could not create differencing disk: " + util::trim_ascii(out), child);
+    const VdiInfo child_info = vdi_info(child);
+    if (child_info.image_type != 4 ||
+        std::memcmp(&child_info.parent, &parent_info.uuid, sizeof(GUID)) != 0 ||
+        std::memcmp(&child_info.parent_modify, &parent_info.modify, sizeof(GUID)) != 0)
+        fail("Differencing disk parent mismatch", child);
+    // createmedium 把临时 staging 路径登记进 VBox 媒体表；改名后必须以同一 UUID 释放，
+    // 否则 registervm 会报“相同 UUID 磁盘已存在于 staging 路径”。closemedium 成功时无输出。
+    std::string detached;
+    if (!vmm_run(L"closemedium disk \"" + util::utf8_to_wide(uuid(child_info.uuid)) + L"\"",
+                 detached, 30000))
+        fail("Could not detach differencing disk from media registry: " + util::trim_ascii(detached), child);
+}
+inline std::string diff_registry_xml(const fs::path& parent_vdi, const fs::path& child_vdi) {
+    const VdiInfo parent_info = vdi_info(parent_vdi);
+    const VdiInfo child_info = vdi_info(child_vdi);
+    std::string parent_loc = parent_vdi.generic_u8string();
+    // xml_attr is declared below; escape minimal XML here.
+    std::string escaped;
+    for (char ch : parent_loc) {
+        switch (ch) {
+        case '&': escaped += "&amp;"; break;
+        case '<': escaped += "&lt;"; break;
+        case '>': escaped += "&gt;"; break;
+        case '"': escaped += "&quot;"; break;
+        case '\'': escaped += "&apos;"; break;
+        default: escaped += ch;
+        }
+    }
+    return std::string("<HardDisk uuid=\"{") + uuid(parent_info.uuid) + "}\" location=\"" + escaped +
+           "\" format=\"VDI\" type=\"Normal\">\n          <HardDisk uuid=\"{" +
+           uuid(child_info.uuid) + "}\" location=\"" + child_vdi.filename().u8string() +
+           "\" format=\"VDI\" type=\"Normal\"/>\n        </HardDisk>";
+}
 inline void runtime_check(const fs::path& r) {
     ancestors(r / L"vms");
     if (attrs(r / L"vms") == INVALID_FILE_ATTRIBUTES) fail("Missing VM directory", r / L"vms");
@@ -286,7 +385,7 @@ inline bool deploy(std::string& err) {
 
 // Precondition: the caller has successfully deployed the runtime under its registry lock.
 // This function creates a VM only; it never installs or repairs runtime files.
-// base_vm_dir 非空时从冻结基础镜像的 VM 目录复制 data.vdi/ota.vdi（克隆），否则从原厂模板创建。
+// base_vm_dir 非空时从冻结基础镜像生成 VDI 差异子盘（共享父盘游戏本体），否则从原厂模板创建。
 inline bool create(int index, int width, int height, std::string& err,
                    const std::string& base_vm_dir = {}) {
     using namespace detail;
@@ -300,7 +399,8 @@ inline bool create(int index, int width, int height, std::string& err,
         const auto dst = r / L"vms" / fs::u8path(name);
         ancestors(dst.parent_path());
         if (attrs(dst) != INVALID_FILE_ATTRIBUTES) fail("VM directory already exists", dst);
-        const auto vm = guid(), data = guid(), ota = guid(), mac_id = guid();
+        const auto vm = guid(), mac_id = guid();
+        GUID data{}, ota{};
         const auto port = std::to_string(16484 + index);
         const auto instance = "ginstance" + std::to_string((uint64_t(vm.Data1) << 32) |
             (uint64_t(vm.Data2) << 16) | uint64_t(vm.Data3));
@@ -312,26 +412,30 @@ inline bool create(int index, int width, int height, std::string& err,
             mac += hex[mac_id.Data4[i] & 15];
         }
         Stage s(dst);
+        std::string data_registry, ota_registry;
         if (base_vm_dir.empty()) {
             copy_writable_vdi(r / L"templates" / L"data.vdi", s, L"data.vdi");
             copy_writable_vdi(r / L"templates" / L"ota.vdi", s, L"ota.vdi");
             templates_check(s.path);
+            vdi_uuid(s.path / L"data.vdi", &data);
+            vdi_uuid(s.path / L"ota.vdi", &ota);
+            data_registry = "<HardDisk uuid=\"{" + uuid(data) + "}\" location=\"data.vdi\" format=\"VDI\" type=\"Normal\"/>";
+            ota_registry = "<HardDisk uuid=\"{" + uuid(ota) + "}\" location=\"ota.vdi\" format=\"VDI\" type=\"Normal\"/>";
         } else {
             const fs::path base_dir = fs::u8path(base_vm_dir);
-            require_file(base_dir / L"data.vdi");
-            require_file(base_dir / L"ota.vdi");
-            copy_writable_vdi(base_dir / L"data.vdi", s, L"data.vdi");
-            copy_writable_vdi(base_dir / L"ota.vdi", s, L"ota.vdi");
-            // 基础镜像盘必须是独立 VDI（vdi_uuid 校验 standalone/无 parent）；克隆不得共享可写盘。
-            vdi_uuid(s.path / L"data.vdi");
-            vdi_uuid(s.path / L"ota.vdi");
+            // 游戏本体/热更新只在冻结基础镜像的父盘；克隆实例仅生成差异盘保存账号与个人增量数据。
+            create_diff_disk(base_dir / L"data.vdi", s.path / L"data.vdi");
+            create_diff_disk(base_dir / L"ota.vdi", s.path / L"ota.vdi");
+            data = vdi_info(s.path / L"data.vdi").uuid;
+            ota = vdi_info(s.path / L"ota.vdi").uuid;
+            data_registry = diff_registry_xml(base_dir / L"data.vdi", s.path / L"data.vdi");
+            ota_registry = diff_registry_xml(base_dir / L"ota.vdi", s.path / L"ota.vdi");
         }
-        vdi_uuid(s.path / L"data.vdi", &data);
-        vdi_uuid(s.path / L"ota.vdi", &ota);
         auto system_path = (r / L"system.vdi").generic_u8string();
         const auto device_path = (r / L"device" / L"VaddressDevice.dll").u8string();
         const std::pair<std::string, std::string> values[] = {{"@VM@", uuid(vm)}, {"@SYSTEM@", uuid(vdi_uuid(r / L"system.vdi"))},
-            {"@DATA@", uuid(data)}, {"@OTA@", uuid(ota)}, {"@NAME@", name}, {"@INSTANCE@", instance},
+            {"@DATA@", uuid(data)}, {"@OTA@", uuid(ota)}, {"@DATA_REGISTRY@", data_registry},
+            {"@OTA_REGISTRY@", ota_registry}, {"@NAME@", name}, {"@INSTANCE@", instance},
             {"@MAC@", mac}, {"@PORT@", port}, {"@SYSTEM_PATH@", xml_attr(system_path)}, {"@DEVICE@", xml_attr(device_path)}};
         // Expand template once, so a literal token in a valid path is never recursively interpolated.
         const std::string xml(vm_xml);
