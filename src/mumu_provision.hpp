@@ -301,6 +301,9 @@ inline std::string diff_registry_xml(const fs::path& parent_vdi, const fs::path&
            uuid(child_info.uuid) + "}\" location=\"" + child_vdi.filename().u8string() +
            "\" format=\"VDI\" type=\"Normal\"/>\n        </HardDisk>";
 }
+inline std::string normal_disk_registry_xml(const GUID& disk_uuid) {
+    return "<HardDisk uuid=\"{" + uuid(disk_uuid) + "}\" location=\"data.vdi\" format=\"VDI\" type=\"Normal\"/>";
+}
 inline void runtime_check(const fs::path& r) {
     ancestors(r / L"vms");
     if (attrs(r / L"vms") == INVALID_FILE_ATTRIBUTES) fail("Missing VM directory", r / L"vms");
@@ -338,6 +341,65 @@ inline void write_text(const fs::path& p, const std::string& text) {
     out.write(text.data(), static_cast<std::streamsize>(text.size()));
     out.close();
     if (!out) fail("Could not write VM configuration", p);
+}
+// 生成指定磁盘布局的 VM 配置（创建与迁移共用）：index 决定 MaaHub-MuMu-<index> 名称和 ADB 端口。
+inline std::string render_vm_xml(int index, int width, int height, const GUID& vm, const GUID& mac_id,
+                                 const GUID& data, const GUID& ota, const std::string& data_registry,
+                                 const std::string& ota_registry) {
+    const auto r = root();
+    const std::string name = "MaaHub-MuMu-" + std::to_string(index);
+    const auto port = std::to_string(16484 + index);
+    const auto instance = "ginstance" + std::to_string((uint64_t(vm.Data1) << 32) |
+        (uint64_t(vm.Data2) << 16) | uint64_t(vm.Data3));
+    std::string mac = "02";
+    constexpr char hex[] = "0123456789ABCDEF";
+    for (int i = 3; i < 8; ++i) {
+        mac += hex[mac_id.Data4[i] >> 4];
+        mac += hex[mac_id.Data4[i] & 15];
+    }
+    auto system_path = (r / L"system.vdi").generic_u8string();
+    const auto device_path = (r / L"device" / L"VaddressDevice.dll").u8string();
+    const std::pair<std::string, std::string> values[] = {
+        {"@VM@", uuid(vm)}, {"@SYSTEM@", uuid(vdi_uuid(r / L"system.vdi"))},
+        {"@DATA@", uuid(data)}, {"@OTA@", uuid(ota)},
+        {"@DATA_REGISTRY@", data_registry}, {"@OTA_REGISTRY@", ota_registry},
+        {"@NAME@", name}, {"@INSTANCE@", instance}, {"@MAC@", mac}, {"@PORT@", port},
+        {"@SYSTEM_PATH@", xml_attr(system_path)}, {"@DEVICE@", xml_attr(device_path)}};
+    const std::string xml(vm_xml);
+    std::string config;
+    size_t pos = 0;
+    for (;;) {
+        const auto begin = xml.find('@', pos);
+        config.append(xml, pos, begin == std::string::npos ? begin : begin - pos);
+        if (begin == std::string::npos) break;
+        const auto end = xml.find('@', begin + 1);
+        if (end == std::string::npos) fail("Invalid MuMu template token");
+        const auto token = xml.substr(begin, end - begin + 1);
+        const auto it = std::find_if(std::begin(values), std::end(values), [&](const auto& entry) { return entry.first == token; });
+        if (it == std::end(values)) fail("Unknown MuMu template token");
+        config += it->second;
+        pos = end + 1;
+    }
+    return config;
+}
+inline void write_vm_files(const fs::path& dir, int index, int width, int height,
+                           const GUID& data, const GUID& ota, const std::string& data_registry,
+                           const std::string& ota_registry, GUID& out_vm_uuid, bool overwrite) {
+    const GUID vm = guid(), mac_id = guid();
+    out_vm_uuid = vm;
+    const std::string config = render_vm_xml(index, width, height, vm, mac_id, data, ota,
+                                             data_registry, ota_registry);
+    const std::string name = "MaaHub-MuMu-" + std::to_string(index);
+    const fs::path nemu = dir / fs::u8path(name + ".nemu");
+    const fs::path disp = dir / L"display-size.txt";
+    if (overwrite) {
+        if (!util::write_file(nemu.u8string(), config)) fail("Could not write VM configuration", nemu);
+        if (attrs(disp) == INVALID_FILE_ATTRIBUTES)
+            write_text(disp, std::to_string(width) + " " + std::to_string(height) + "\n");
+    } else {
+        write_text(nemu, config);
+        write_text(disp, std::to_string(width) + " " + std::to_string(height) + "\n");
+    }
 }
 } // namespace detail
 
@@ -399,18 +461,7 @@ inline bool create(int index, int width, int height, std::string& err,
         const auto dst = r / L"vms" / fs::u8path(name);
         ancestors(dst.parent_path());
         if (attrs(dst) != INVALID_FILE_ATTRIBUTES) fail("VM directory already exists", dst);
-        const auto vm = guid(), mac_id = guid();
-        GUID data{}, ota{};
-        const auto port = std::to_string(16484 + index);
-        const auto instance = "ginstance" + std::to_string((uint64_t(vm.Data1) << 32) |
-            (uint64_t(vm.Data2) << 16) | uint64_t(vm.Data3));
-        // Locally administered unicast, independent of VM and medium IDs.
-        std::string mac = "02";
-        constexpr char hex[] = "0123456789ABCDEF";
-        for (int i = 3; i < 8; ++i) {
-            mac += hex[mac_id.Data4[i] >> 4];
-            mac += hex[mac_id.Data4[i] & 15];
-        }
+        GUID data = guid(), ota = guid(), vm_uuid{};
         Stage s(dst);
         std::string data_registry, ota_registry;
         if (base_vm_dir.empty()) {
@@ -419,8 +470,8 @@ inline bool create(int index, int width, int height, std::string& err,
             templates_check(s.path);
             vdi_uuid(s.path / L"data.vdi", &data);
             vdi_uuid(s.path / L"ota.vdi", &ota);
-            data_registry = "<HardDisk uuid=\"{" + uuid(data) + "}\" location=\"data.vdi\" format=\"VDI\" type=\"Normal\"/>";
-            ota_registry = "<HardDisk uuid=\"{" + uuid(ota) + "}\" location=\"ota.vdi\" format=\"VDI\" type=\"Normal\"/>";
+            data_registry = normal_disk_registry_xml(data);
+            ota_registry = normal_disk_registry_xml(ota);
         } else {
             const fs::path base_dir = fs::u8path(base_vm_dir);
             // 游戏本体/热更新只在冻结基础镜像的父盘；克隆实例仅生成差异盘保存账号与个人增量数据。
@@ -431,31 +482,44 @@ inline bool create(int index, int width, int height, std::string& err,
             data_registry = diff_registry_xml(base_dir / L"data.vdi", s.path / L"data.vdi");
             ota_registry = diff_registry_xml(base_dir / L"ota.vdi", s.path / L"ota.vdi");
         }
-        auto system_path = (r / L"system.vdi").generic_u8string();
-        const auto device_path = (r / L"device" / L"VaddressDevice.dll").u8string();
-        const std::pair<std::string, std::string> values[] = {{"@VM@", uuid(vm)}, {"@SYSTEM@", uuid(vdi_uuid(r / L"system.vdi"))},
-            {"@DATA@", uuid(data)}, {"@OTA@", uuid(ota)}, {"@DATA_REGISTRY@", data_registry},
-            {"@OTA_REGISTRY@", ota_registry}, {"@NAME@", name}, {"@INSTANCE@", instance},
-            {"@MAC@", mac}, {"@PORT@", port}, {"@SYSTEM_PATH@", xml_attr(system_path)}, {"@DEVICE@", xml_attr(device_path)}};
-        // Expand template once, so a literal token in a valid path is never recursively interpolated.
-        const std::string xml(vm_xml);
-        std::string config;
-        size_t pos = 0;
-        for (;;) {
-            const auto begin = xml.find('@', pos);
-            config.append(xml, pos, begin == std::string::npos ? begin : begin - pos);
-            if (begin == std::string::npos) break;
-            const auto end = xml.find('@', begin + 1);
-            if (end == std::string::npos) fail("Invalid MuMu template token");
-            const auto token = xml.substr(begin, end - begin + 1);
-            const auto it = std::find_if(std::begin(values), std::end(values), [&](const auto& entry) { return entry.first == token; });
-            if (it == std::end(values)) fail("Unknown MuMu template token");
-            config += it->second;
-            pos = end + 1;
-        }
-        write_text(s.path / fs::u8path(name + ".nemu"), config);
-        write_text(s.path / L"display-size.txt", std::to_string(width) + " " + std::to_string(height) + "\n");
+        write_vm_files(s.path, index, width, height, data, ota, data_registry, ota_registry, vm_uuid, false);
         s.commit(dst);
+        return true;
+    } catch (const std::exception& e) { err = e.what(); return false; }
+}
+// ---- 迁移通道：为调用方生成差分盘/机器配置（不触碰 Vmm 之外的注册表） ----
+inline bool inspect_vdi(const std::string& path, uint32_t& type, GUID& disk_uuid, GUID& modify_uuid,
+                        std::string& err) {
+    err.clear();
+    try {
+        const detail::VdiInfo info = detail::vdi_info(std::filesystem::u8path(path));
+        type = info.image_type;
+        disk_uuid = info.uuid;
+        modify_uuid = info.modify;
+        return true;
+    } catch (const std::exception& e) { err = e.what(); return false; }
+}
+inline bool make_diff_disk(const std::string& parent, const std::string& child, std::string& err) {
+    err.clear();
+    try {
+        detail::create_diff_disk(std::filesystem::u8path(parent), std::filesystem::u8path(child));
+        return true;
+    } catch (const std::exception& e) { err = e.what(); return false; }
+}
+inline std::string normal_registry_xml(const GUID& disk_uuid) {
+    return detail::normal_disk_registry_xml(disk_uuid);
+}
+inline std::string diff_registry_xml(const std::string& parent, const std::string& child) {
+    return detail::diff_registry_xml(std::filesystem::u8path(parent), std::filesystem::u8path(child));
+}
+inline bool write_machine_files(const std::string& dir, int index, int width, int height,
+                                const GUID& data, const GUID& ota, const std::string& data_registry,
+                                const std::string& ota_registry, GUID& out_vm_uuid, bool overwrite,
+                                std::string& err) {
+    err.clear();
+    try {
+        detail::write_vm_files(std::filesystem::u8path(dir), index, width, height, data, ota,
+                               data_registry, ota_registry, out_vm_uuid, overwrite);
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
 }

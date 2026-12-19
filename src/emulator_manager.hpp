@@ -520,6 +520,205 @@ public:
         });
     }
 
+    // ---------------------------------------------------------------- 旧全量镜像 → 差分盘迁移通道
+    // 将现有独立全量 VDI 实例无损转换为“冻结基础镜像（只读父盘）+ 当前实例（差异子盘）”：
+    // 原 data.vdi/ota.vdi 原样移入新基础镜像槽位作为只读父盘，当前实例新建差异子盘并继续
+    // 使用原 id/名称/端口/绑定，只有这次迁移后产生的数据写入子盘。迁移前会自动停止实例，
+    // 迁移成功后若原本在运行则自动重启；任何一步失败都尝试完整回滚。
+    bool migrate_to_diff(const std::string& id, std::string& err) {
+        err.clear();
+        EmulatorInstance initial;
+        if (!get(id, initial)) return fail(err, "模拟器实例不存在: " + id);
+        if (initial.is_base || initial.frozen) return fail(err, "基础镜像或冻结实例不能迁移为差分盘");
+        if (!initial.base_image_id.empty()) return fail(err, "该实例已是基于基础镜像的差分盘");
+        bool was_running = false;
+        {
+            MumuCore core;
+            std::string status, why;
+            if (!open_vm(initial, core, false, why) || !core.state(status, why))
+                return fail(err, "无法读取实例状态: " + why);
+            if (status == "running" || status == "starting" || MumuCore::transitional_state(status)) {
+                was_running = true;
+                std::string serr;
+                if (!stop(id, serr)) return fail(err, "迁移前停止模拟器失败: " + serr);
+            } else if (status != "poweroff" && status != "unregistered" && status != "aborted") {
+                return fail(err, "实例状态不可迁移: " + status);
+            }
+        }
+        const std::string src_dir = vm_dir(initial.index);
+        const std::string data_path = src_dir + "\\data.vdi";
+        const std::string ota_path = src_dir + "\\ota.vdi";
+        uint32_t d_type = 0, o_type = 0;
+        GUID d_uuid{}, d_mod{}, o_uuid{}, o_mod{};
+        if (!mumu_provision::inspect_vdi(data_path, d_type, d_uuid, d_mod, err) ||
+            !mumu_provision::inspect_vdi(ota_path, o_type, o_uuid, o_mod, err)) return false;
+        if ((d_type != 1 && d_type != 2) || (o_type != 1 && o_type != 2))
+            return fail(err, "实例磁盘已是差分盘或不是可迁移的独立 VDI");
+        {
+            auto tx = registry_lock(15000);
+            if (!tx.acquired) return fail(err, "模拟器管理操作正在进行");
+            std::lock_guard<std::mutex> guard(mtx_);
+            EmulatorInstance row;
+            if (!current_locked(id, row, err)) return false;
+            if (row.is_base || row.frozen || !row.base_image_id.empty() ||
+                row.index != initial.index || row.port != initial.port || row.vm_uuid != initial.vm_uuid)
+                return fail(err, "模拟器登记已变化，请刷新后重试");
+            int base_index = -1;
+            for (int i = 0; i < kMaxInstances; ++i) {
+                if (std::any_of(instances_.begin(), instances_.end(), [&](const auto& x) { return x.index == i; })) continue;
+                if (util::dir_exists(vm_dir(i))) continue;
+                if (MumuCore::listener_on(kPortBase + i, true) != 0) continue;
+                base_index = i;
+                break;
+            }
+            if (base_index < 0) return fail(err, "没有可用槽位创建基础镜像");
+            std::string base_name = row.name + "·基础镜像";
+            for (int n = 2; std::any_of(instances_.begin(), instances_.end(), [&](const auto& x) {
+                     return MumuCore::same_name(x.name, base_name) || MumuCore::same_name(x.id, base_name);
+                 }); ++n) base_name = row.name + "·基础镜像" + std::to_string(n);
+            std::string base_id;
+            for (int tries = 0; tries < 8; ++tries) {
+                base_id = "emu-" + new_guid();
+                if (base_id.size() == 40 &&
+                    std::none_of(instances_.begin(), instances_.end(), [&](const auto& x) { return x.id == base_id; })) break;
+                base_id.clear();
+            }
+            if (base_id.empty()) return fail(err, "不能生成唯一的基础镜像标识");
+            const std::string base_dir = vm_dir(base_index);
+            const std::string base_data = base_dir + "\\data.vdi";
+            const std::string base_ota = base_dir + "\\ota.vdi";
+            const std::string src_nemu = src_dir + "\\" + MumuCore::vm_name(row.index) + ".nemu";
+            std::string old_nemu;
+            if (!util::read_file(src_nemu, old_nemu)) return fail(err, "无法读取实例 VM 配置");
+            bool created_base_dir = false, moved_data = false, moved_ota = false;
+            bool created_child_data = false, created_child_ota = false, wrote_src_cfg = false;
+            auto cleanup = [&]() {
+                if (created_child_data) DeleteFileW(util::utf8_to_wide(data_path).c_str());
+                if (created_child_ota) DeleteFileW(util::utf8_to_wide(ota_path).c_str());
+                if (moved_data) {
+                    SetFileAttributesW(util::utf8_to_wide(base_data).c_str(), FILE_ATTRIBUTE_NORMAL);
+                    MoveFileExW(util::utf8_to_wide(base_data).c_str(), util::utf8_to_wide(data_path).c_str(),
+                                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+                }
+                if (moved_ota) {
+                    SetFileAttributesW(util::utf8_to_wide(base_ota).c_str(), FILE_ATTRIBUTE_NORMAL);
+                    MoveFileExW(util::utf8_to_wide(base_ota).c_str(), util::utf8_to_wide(ota_path).c_str(),
+                                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+                }
+                if (wrote_src_cfg) util::write_file(src_nemu, old_nemu);
+                if (created_base_dir) {
+                    for (const auto& p : { base_dir + "\\" + MumuCore::vm_name(base_index) + ".nemu",
+                                           base_dir + "\\display-size.txt" })
+                        DeleteFileW(util::utf8_to_wide(p).c_str());
+                    RemoveDirectoryW(util::utf8_to_wide(base_dir).c_str());
+                }
+            };
+            try {
+                if (!CreateDirectoryW(util::utf8_to_wide(base_dir).c_str(), nullptr))
+                    throw std::runtime_error("Cannot create base image directory: " + base_dir);
+                created_base_dir = true;
+                for (const auto& p : { data_path, ota_path }) {
+                    const DWORD a = GetFileAttributesW(util::utf8_to_wide(p).c_str());
+                    if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_READONLY))
+                        SetFileAttributesW(util::utf8_to_wide(p).c_str(), a & ~FILE_ATTRIBUTE_READONLY);
+                }
+                if (!MoveFileExW(util::utf8_to_wide(data_path).c_str(), util::utf8_to_wide(base_data).c_str(),
+                                 MOVEFILE_WRITE_THROUGH))
+                    throw std::runtime_error("Cannot move data.vdi to base image");
+                moved_data = true;
+                if (!MoveFileExW(util::utf8_to_wide(ota_path).c_str(), util::utf8_to_wide(base_ota).c_str(),
+                                 MOVEFILE_WRITE_THROUGH))
+                    throw std::runtime_error("Cannot move ota.vdi to base image");
+                moved_ota = true;
+                GUID base_vm{};
+                std::string werr;
+                if (!mumu_provision::write_machine_files(
+                        base_dir, base_index, row.width, row.height, d_uuid, o_uuid,
+                        mumu_provision::normal_registry_xml(d_uuid),
+                        mumu_provision::normal_registry_xml(o_uuid), base_vm, false, werr))
+                    throw std::runtime_error("Cannot write base image config: " + werr);
+                if (!mumu_provision::make_diff_disk(base_data, data_path, werr))
+                    throw std::runtime_error("Cannot create data differencing disk: " + werr);
+                created_child_data = true;
+                if (!mumu_provision::make_diff_disk(base_ota, ota_path, werr))
+                    throw std::runtime_error("Cannot create ota differencing disk: " + werr);
+                created_child_ota = true;
+                uint32_t ct = 0; GUID cd{}, cdm{}, co{}, com{};
+                if (!mumu_provision::inspect_vdi(data_path, ct, cd, cdm, werr) ||
+                    !mumu_provision::inspect_vdi(ota_path, ct, co, com, werr))
+                    throw std::runtime_error("Cannot inspect differencing disks: " + werr);
+                GUID src_vm{};
+                if (!mumu_provision::write_machine_files(
+                        src_dir, row.index, row.width, row.height, cd, co,
+                        mumu_provision::diff_registry_xml(base_data, data_path),
+                        mumu_provision::diff_registry_xml(base_ota, ota_path), src_vm, true, werr))
+                    throw std::runtime_error("Cannot write instance config: " + werr);
+                wrote_src_cfg = true;
+                std::string aerr;
+                if (!set_base_disks_readonly(base_index, true, aerr)) throw std::runtime_error(aerr);
+                EmulatorInstance base;
+                base.id = base_id;
+                base.index = base_index;
+                base.port = kPortBase + base_index;
+                base.name = base_name;
+                base.vm_uuid = guid_text(base_vm);
+                base.game = row.game;
+                base.width = row.width;
+                base.height = row.height;
+                base.dpi = row.dpi;
+                base.cpu_cores = row.cpu_cores;
+                base.ram_mb = row.ram_mb;
+                base.disk_mb = row.disk_mb;
+                base.headless = true;
+                base.is_base = true;
+                base.frozen = true;
+                base.created_at = util::now_sec();
+                base.state = "stopped";
+                auto next = instances_;
+                for (auto& item : next) {
+                    if (item.id == row.id) {
+                        item.vm_uuid = guid_text(src_vm);
+                        item.base_image_id = base_id;
+                        break;
+                    }
+                }
+                next.push_back(std::move(base));
+                if (!persist(next, err)) {
+                    cleanup();
+                    return false;
+                }
+                instances_.swap(next);
+            } catch (const std::exception& e) {
+                cleanup();
+                return fail(err, std::string("迁移失败: ") + e.what());
+            }
+        }
+        if (was_running) {
+            std::string serr;
+            if (!start(id, serr, 120))
+                util::trace("[emu] " + id + " migrate restart failed: " + serr);
+        }
+        util::trace("[emu] " + id + " migrated to differencing disk");
+        return true;
+    }
+
+    // 迁移全部仍为全量独立盘的普通实例（基础镜像/冻结/已是差分盘的实例跳过）。
+    bool migrate_legacy(std::string& err) {
+        err.clear();
+        std::vector<std::string> ids;
+        for (const auto& x : list()) {
+            if (!x.is_base && !x.frozen && x.base_image_id.empty()) ids.push_back(x.id);
+        }
+        for (const auto& id : ids) {
+            std::string e;
+            if (!migrate_to_diff(id, e)) {
+                err = id + ": " + e;
+                return false;
+            }
+        }
+        return true;
+    }
+
     // ---------------------------------------------------------------- 打开游戏 + 启动失败自动重试
     // 「打开游戏」先确保 VM/ADB 就绪并发出 monkey 指令，然后由 poll_launches() 异步确认
     // 游戏进程保持运行（默认稳定观察 25s）。若启动阶段 VM 崩溃/ADB 掉线：自动重启并重试，
@@ -919,6 +1118,15 @@ private:
     }
     std::string vm_dir(int index) const { return core_root() + "\\vms\\" + MumuCore::vm_name(index); }
 
+    static std::string guid_text(const GUID& guid) {
+        char text[37];
+        std::snprintf(text, sizeof(text), "%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+            static_cast<unsigned long>(guid.Data1), unsigned(guid.Data2), unsigned(guid.Data3),
+            unsigned(guid.Data4[0]), unsigned(guid.Data4[1]), unsigned(guid.Data4[2]),
+            unsigned(guid.Data4[3]), unsigned(guid.Data4[4]), unsigned(guid.Data4[5]),
+            unsigned(guid.Data4[6]), unsigned(guid.Data4[7]));
+        return text;
+    }
     static std::string new_guid() {
         GUID guid{};
         wchar_t text[39]{};

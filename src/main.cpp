@@ -227,11 +227,11 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
     if (cmd == "emulators") {
         const auto sub = cli_arg(args, 1, "status");
         if (sub == "help" || sub == "--help" || sub == "-h") {
-            printf("usage: MaaHub --cli emulators status|list|deploy|create|start|stop|restart|open|delete|install-apk|bind|gpu|gpus|freeze|unfreeze\n"
+            printf("usage: MaaHub --cli emulators status|list|deploy|create|start|stop|restart|open|delete|install-apk|bind|gpu|gpus|freeze|unfreeze|migrate\n"
                    "  deploy\n  create <endfield|arknights|starrail> <name>\n  delete <id> --confirm\n  bind <executor> <emulator|none|->\n"
                    "  gpu <emulator> <auto|integrated|dedicated|<GPU名称>>\n  gpus [--json]\n"
                    "  open <emulator> [--wait 90]\n  freeze <emulator>（冻结为基础镜像并隐藏/解绑）\n  unfreeze <emulator>\n"
-                   "  status/list [--all] [--json]\n");
+                   "  status/list [--all] [--json]\n  migrate <emulator|--all>（旧全量磁盘迁移为基础镜像+差分盘）\n");
             return 0;
         }
         if (sub == "deploy" && args.size() != 2) {
@@ -265,6 +265,11 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
         if ((sub == "freeze" || sub == "unfreeze") && (args.size() != 3 ||
             util::trim_ascii(args[2]).empty() || args[2].rfind("--", 0) == 0)) {
             fprintf(stderr, "usage: MaaHub --cli emulators %s <emulator>\n", sub.c_str());
+            return 2;
+        }
+        if (sub == "migrate" && (args.size() != 3 || util::trim_ascii(args[2]).empty() ||
+            (args[2] != "--all" && args[2].rfind("--", 0) == 0))) {
+            fprintf(stderr, "usage: MaaHub --cli emulators migrate <emulator|--all>\n");
             return 2;
         }
     }
@@ -499,6 +504,38 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
             }
             printf("OPEN_TIMEOUT\n");
             return 1;
+        }
+        if (sub == "migrate") {
+            const std::string key = cli_arg(args, 2);
+            if (key == "--all") {
+                std::vector<std::string> ids;
+                for (const auto& inst : em.list())
+                    if (!inst.is_base && !inst.frozen && inst.base_image_id.empty()) ids.push_back(inst.id);
+                int done = 0;
+                for (const auto& id : ids) {
+                    std::string err;
+                    if (!em.migrate_to_diff(id, err)) {
+                        fprintf(stderr, "MIGRATE_FAILED %s: %s\n", id.c_str(), err.c_str());
+                        return 1;
+                    }
+                    ++done;
+                    printf("MIGRATED id=%s\n", id.c_str());
+                }
+                printf("MIGRATED_ALL count=%d\n", done);
+                return 0;
+            }
+            EmulatorInstance inst;
+            if (!em.find_by_key(key, inst)) {
+                printf("emulator not found: %s\n", key.c_str());
+                return 1;
+            }
+            std::string err;
+            if (!em.migrate_to_diff(inst.id, err)) {
+                fprintf(stderr, "MIGRATE_FAILED %s\n", err.c_str());
+                return 1;
+            }
+            printf("MIGRATED id=%s\n", inst.id.c_str());
+            return 0;
         }
         if (sub == "freeze" || sub == "unfreeze") {
             std::string key = cli_arg(args, 2);
