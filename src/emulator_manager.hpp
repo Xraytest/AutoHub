@@ -58,6 +58,7 @@ struct EmulatorInstance {
     std::string name;
     std::string vm_uuid;            // Empty for legacy rows; never an authority for deletion.
     std::string game;               // 游戏预设 key，空 = 未指定
+    std::string gpu;                // 指定 Vulkan GPU 设备名；空 = 自动
     int port = 16484;               // ADB 转发端口
     int width = 1280;
     int height = 720;
@@ -82,6 +83,7 @@ struct EmulatorInstance {
         v.set("name", name);
         if (!vm_uuid.empty()) v.set("vm_uuid", vm_uuid);
         v.set("game", game);
+        v.set("gpu", gpu);
         v.set("port", (int64_t)port);
         v.set("width", (int64_t)width);
         v.set("height", (int64_t)height);
@@ -107,6 +109,7 @@ struct EmulatorInstance {
         e.vm_uuid = v.get_str("vm_uuid", "");
         for (auto& ch : e.vm_uuid) if (ch >= 'A' && ch <= 'F') ch += 'a' - 'A';
         e.game = v.get_str("game", "");
+        e.gpu = v.get_str("gpu", "");
         e.port = (int)v.get_int("port", 0);
         e.width = (int)v.get_int("width", 1280);
         e.height = (int)v.get_int("height", 720);
@@ -197,7 +200,9 @@ public:
     static const EmulatorGamePreset* find_game_preset(const std::string& key) {
         static const EmulatorGamePreset presets[] = {
             { "arknights", "明日方舟", "com.hypergryph.arknights", 1080, 1920 },
-            { "endfield", "终末地", "com.hypergryph.endfield", 1920, 1080 },
+            // 终末地与 MaaEndCore 的 PC/ADB 任务模板基准 1280x720 保持一致；
+            // 1920x1080 下 Android 游戏 UI 相对模板缩放到 0.91，模板匹配会静默失败。
+            { "endfield", "终末地", "com.hypergryph.endfield", 1280, 720 },
         };
         for (const auto& p : presets) if (key == p.key) return &p;
         return nullptr;
@@ -347,25 +352,270 @@ public:
     }
 
     bool start(const std::string& id, std::string& err, int timeout_sec = 120) {
-        return lifecycle(id, err, [timeout_sec](const MumuCore& core, std::string& why) {
+        return lifecycle(id, err, [timeout_sec](MumuCore& core, std::string& why) {
             return core.start(std::clamp(timeout_sec, 1, 300), why, true);
         });
     }
 
     bool stop(const std::string& id, std::string& err) {
-        return lifecycle(id, err, [](const MumuCore& core, std::string& why) { return core.stop(why); });
+        return lifecycle(id, err, [](MumuCore& core, std::string& why) { return core.stop(why); });
     }
 
     bool restart(const std::string& id, std::string& err, int timeout_sec = 120) {
-        return lifecycle(id, err, [timeout_sec](const MumuCore& core, std::string& why) {
+        return lifecycle(id, err, [timeout_sec](MumuCore& core, std::string& why) {
+            if (!core.prepare_gpu(why)) return false;
             return core.stop(why) && core.start(std::clamp(timeout_sec, 1, 300), why, true);
         });
     }
 
+    // ---------------------------------------------------------------- 打开游戏 + 启动失败自动重试
+    // 「打开游戏」先确保 VM/ADB 就绪并发出 monkey 指令，然后由 poll_launches() 异步确认
+    // 游戏进程保持运行（默认稳定观察 25s）。若启动阶段 VM 崩溃/ADB 掉线：自动重启并重试，
+    // 最多 3 次；若实例配置的是核显（当前 MuMu ANGLE/Vulkan 在终末地启动时不稳定），
+    // 首次失败后自动回退为「自动选择」GPU（持久化），从根本上绕开核显图形兼容问题。
+    bool launch_game(const std::string& id, std::string& message, std::string& err) {
+        message.clear();
+        err.clear();
+        EmulatorInstance row;
+        if (!get(id, row)) { err = "模拟器实例不存在"; return false; }
+        const auto* preset = find_game_preset(row.game);
+        if (!preset || preset->package.empty()) { err = "当前实例未配置游戏预设"; return false; }
+        const std::string pkg = preset->package;
+        std::string start_err;
+        if (!start(id, start_err, 120)) {
+            err = "模拟器未就绪：" + start_err;
+            return false;
+        }
+        std::string launch_err;
+        const bool launched = launch_package_once(row, pkg, launch_err);
+        if (!launched && launch_err.find("未安装游戏") != std::string::npos) {
+            err = launch_err;
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lk(launch_mtx_);
+            PendingLaunch p;
+            p.id = id;
+            p.package = pkg;
+            p.serial = row.adb_serial();
+            p.started = GetTickCount64();
+            p.last_check = 0;
+            p.attempts = 1;
+            p.last_error = launched ? std::string() : launch_err;
+            pending_launches_[id] = std::move(p);
+            if (!launched) launch_notice_ = "启动指令未成功（" + launch_err + "），正在自动重试…";
+        }
+        message = launched ? "已向模拟器发出启动游戏指令，正在确认游戏稳定运行…"
+                           : "启动指令未成功，正在自动重试…";
+        return true;
+    }
+
+    // 后台周期调用（每 ~800ms）：监控已发出的游戏启动；失败自动重启+重试，稳定后发成功通知。
+    void poll_launches() {
+        std::vector<std::string> ids;
+        {
+            std::lock_guard<std::mutex> lk(launch_mtx_);
+            for (auto& kv : pending_launches_) ids.push_back(kv.first);
+        }
+        if (ids.empty()) return;
+        const StartupRetryPolicy policy;
+        constexpr ULONGLONG kStableMs = 25000;
+        for (const std::string& id : ids) {
+            PendingLaunch p;
+            bool have = false;
+            {
+                std::lock_guard<std::mutex> lk(launch_mtx_);
+                auto it = pending_launches_.find(id);
+                if (it == pending_launches_.end()) continue;
+                const ULONGLONG now = GetTickCount64();
+                if (now - it->second.last_check < 800) continue;
+                it->second.last_check = now;
+                p = it->second;
+                have = true;
+            }
+            if (!have) continue;
+            EmulatorInstance row;
+            if (!get(id, row)) { finish_launch(id, "打开游戏失败：模拟器实例已不存在"); continue; }
+            const std::string adb = adb_path();
+            std::string dev_state, pid_out;
+            const bool online = MumuCore::run(adb, "-s " + p.serial + " get-state", dev_state, 2000) &&
+                                dev_state == "device";
+            const bool has_pid = online && MumuCore::run(adb, "-s " + p.serial + " shell pidof " + p.package,
+                                                          pid_out, 2500) && !pid_out.empty();
+            const ULONGLONG elapsed = GetTickCount64() - p.started;
+            if (elapsed < 3000) continue;   // 刚发出/刚重启，给 ADB 与游戏进程一点启动时间
+            std::string why;
+            bool failed = false;
+            if (!online) { failed = true; why = "模拟器设备离线（可能发生图形崩溃）"; }
+            else if (elapsed >= 12000 && !has_pid) { failed = true; why = "游戏进程未保持运行"; }
+            else if (elapsed >= kStableMs) { finish_launch(id, "游戏已启动"); continue; }
+            if (!failed) continue;
+
+            const int failed_attempt = p.attempts;
+            if (failed_attempt >= policy.max_attempts) {
+                finish_launch(id, "打开游戏失败（已自动重试 " + std::to_string(policy.max_attempts - 1)
+                                  + " 次）：" + why);
+                continue;
+            }
+            const int next_attempt = failed_attempt + 1;
+            bool gpu_switched = false;
+            std::string prefix;
+            if (!p.fallback_done && !row.gpu.empty() && gpu_preference_is_integrated(row.gpu)) {
+                std::string gerr;
+                if (set_gpu(id, "auto", gerr)) {
+                    gpu_switched = true;
+                    prefix = "检测到核显图形兼容异常，已自动切换为自动 GPU；";
+                    util::trace("[emu] " + id + " launch gpu fallback: " + row.gpu + " -> auto");
+                } else {
+                    util::trace("[emu] " + id + " launch gpu fallback failed: " + gerr);
+                }
+            }
+            util::trace("[emu] " + id + " launch attempt " + std::to_string(failed_attempt) + "/"
+                        + std::to_string(policy.max_attempts) + " failed: " + why
+                        + (gpu_switched ? " (fallback auto gpu)" : "") + "; retry " + std::to_string(next_attempt));
+            std::string rerr;
+            const bool restarted = restart(id, rerr, 150);
+            if (!restarted) {
+                if (next_attempt >= policy.max_attempts) {
+                    finish_launch(id, "打开游戏失败（已自动重试 " + std::to_string(policy.max_attempts - 1)
+                                      + " 次）：" + why + "；重启失败：" + rerr);
+                } else {
+                    std::lock_guard<std::mutex> lk(launch_mtx_);
+                    auto it = pending_launches_.find(id);
+                    if (it != pending_launches_.end()) {
+                        it->second.attempts = next_attempt;
+                        it->second.started = GetTickCount64();
+                        it->second.last_error = rerr;
+                        it->second.fallback_done = it->second.fallback_done || gpu_switched;
+                        launch_notice_ = prefix + "重启模拟器失败（" + rerr + "），正在自动重试…";
+                    }
+                }
+                continue;
+            }
+            std::string lerr;
+            EmulatorInstance after;
+            get(id, after);
+            const bool relaunched = launch_package_once(after, p.package, lerr);
+            if (!relaunched && lerr.find("未安装游戏") != std::string::npos) {
+                finish_launch(id, "打开游戏失败：" + lerr);
+                continue;
+            }
+            {
+                std::lock_guard<std::mutex> lk(launch_mtx_);
+                auto it = pending_launches_.find(id);
+                if (it != pending_launches_.end()) {
+                    it->second.attempts = next_attempt;
+                    it->second.started = GetTickCount64();
+                    it->second.last_error = relaunched ? std::string() : lerr;
+                    it->second.fallback_done = it->second.fallback_done || gpu_switched;
+                    launch_notice_ = prefix + (relaunched
+                        ? ("已自动重启并重试启动游戏（第 " + std::to_string(next_attempt) + "/"
+                           + std::to_string(policy.max_attempts) + " 次）…")
+                        : ("重新启动游戏指令失败（" + lerr + "），正在继续自动重试…"));
+                }
+            }
+        }
+    }
+
+    std::string take_launch_notice() {
+        std::lock_guard<std::mutex> lk(launch_mtx_);
+        std::string s;
+        s.swap(launch_notice_);
+        return s;
+    }
+
+private:
+    static bool gpu_preference_is_integrated(const std::string& pref) {
+        std::string device_name, e;
+        bool force = true;
+        const std::string spec = util::trim_ascii(pref);
+        if (spec.empty() || spec == "auto" || spec == "自动") return false;
+        if (!gpu_info::resolve(spec, device_name, force, e) || device_name.empty()) return false;
+        const auto list = gpu_info::devices(false);
+        for (const auto& d : list) if (d.name == device_name) return d.device_type == 1;
+        return false;
+    }
+    bool launch_package_once(const EmulatorInstance& row, const std::string& pkg, std::string& err) const {
+        err.clear();
+        const std::wstring adb = L"\"" + util::utf8_to_wide(adb_path()) + L"\" -s \"" +
+                                 util::utf8_to_wide(row.adb_serial()) + L"\" shell ";
+        const auto query = mumu_detail::run_ex(
+            adb + L"pm list packages " + util::utf8_to_wide(pkg), 10000);
+        if (!query.launched || query.timed_out || query.exit_code != 0) {
+            err = "无法查询安装状态，请确认模拟器已启动且 ADB 已连接";
+            return false;
+        }
+        std::istringstream packages(query.out);
+        std::string line;
+        const std::string expected = "package:" + pkg;
+        bool installed = false;
+        while (std::getline(packages, line)) {
+            if (util::trim_ascii(line) == expected) { installed = true; break; }
+        }
+        if (!installed) { err = "未安装游戏，请在模拟器内安装官方客户端后重试"; return false; }
+        const auto launch = mumu_detail::run_ex(
+            adb + L"monkey -p " + util::utf8_to_wide(pkg) +
+            L" -c android.intent.category.LAUNCHER 1", 10000);
+        if (!launch.launched || launch.timed_out || launch.exit_code != 0 ||
+            launch.out.find("Events injected: 1") == std::string::npos ||
+            launch.out.find("** ") != std::string::npos) {
+            err = "启动指令未成功，请在模拟器画面中尝试手动打开";
+            return false;
+        }
+        return true;
+    }
+    void finish_launch(const std::string& id, const std::string& notice) {
+        std::lock_guard<std::mutex> lk(launch_mtx_);
+        pending_launches_.erase(id);
+        launch_notice_ = notice;
+    }
+    struct PendingLaunch {
+        std::string id;
+        std::string package;
+        std::string serial;
+        std::string last_error;
+        ULONGLONG started = 0;
+        ULONGLONG last_check = 0;
+        int attempts = 1;
+        bool fallback_done = false;
+    };
+    std::mutex launch_mtx_;
+    std::map<std::string, PendingLaunch> pending_launches_;
+    std::string launch_notice_;
+
+public:
     bool wait_boot(const std::string& id, int timeout_sec, std::string& err) {
-        return lifecycle(id, err, [timeout_sec](const MumuCore& core, std::string& why) {
+        return lifecycle(id, err, [timeout_sec](MumuCore& core, std::string& why) {
             return core.start(std::clamp(timeout_sec, 1, 300), why, false);
         });
+    }
+
+    bool set_gpu(const std::string& id, const std::string& spec, std::string& err) {
+        err.clear();
+        const std::string trimmed = util::trim_ascii(spec);
+        std::string target;
+        bool force_dedicated = true;
+        if (!gpu_info::resolve(trimmed, target, force_dedicated, err)) return false;
+        if (!gpu_info::safe_device_name(target) && !target.empty()) {
+            err = "GPU 名称包含不支持的字符";
+            return false;
+        }
+        auto tx = registry_lock(15000);
+        if (!tx.acquired) return fail(err, "模拟器管理操作正在进行");
+        std::lock_guard<std::mutex> guard(mtx_);
+        EmulatorInstance row;
+        if (!current_locked(id, row, err)) return false;
+        if (row.gpu == target) return true;
+        auto next = instances_;
+        for (auto& item : next) {
+            if (item.id == id) {
+                item.gpu = target;
+                break;
+            }
+        }
+        if (!persist(next, err)) return false;
+        instances_.swap(next);
+        return true;
     }
 
     bool install_apk(const std::string& id, const std::string& apk_path, std::string& err) {
@@ -641,9 +891,12 @@ private:
             const auto* uuid = value.find("vm_uuid");
             const auto* name = value.find("name");
             const auto* game = value.find("game");
+            const auto* gpu = value.find("gpu");
             if (!port || !port->is_int() || port->as_int() < kPortBase || port->as_int() >= kPortBase + kMaxInstances ||
                 (index && (!index->is_int() || index->as_int() != port->as_int() - kPortBase)) ||
-                (name && !name->is_string()) || (game && !game->is_string()) || (uuid && !uuid->is_string()))
+                (name && !name->is_string()) || (game && !game->is_string()) || (uuid && !uuid->is_string()) ||
+                (gpu && (!gpu->is_string() || !gpu_info::safe_device_name(gpu->as_string()) &&
+                        !gpu->as_string().empty())))
                 return fail(err, "模拟器登记包含无效索引、端口或字段");
             auto row = EmulatorInstance::from_json(value);
             if (row.id.empty() || row.id.size() > 128 || row.id.find_first_not_of(
@@ -737,6 +990,7 @@ private:
                 if (err.empty()) err = "MuMu Core 未部署";
                 return false;
             }
+            core.gpu_preference = row.gpu;
             vm = std::make_unique<MumuCore::VmLock>(core.uuid, 15000);
             if (!vm->acquired) return fail(err, "模拟器正在执行其他操作");
         }

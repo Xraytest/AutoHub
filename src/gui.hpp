@@ -35,10 +35,12 @@ struct Theme {
     COLORREF border = RGB(0xE0, 0xE0, 0xE0);        // BorderColor
     COLORREF text = RGB(0x21, 0x21, 0x21);          // PrimaryTextColor
     COLORREF dim = RGB(0x75, 0x75, 0x75);           // SecondaryTextColor
-    COLORREF faint = RGB(0xBD, 0xBD, 0xBD);         // ThirdlyTextColor
+    COLORREF faint = RGB(0x76, 0x76, 0x76);         // ThirdlyTextColor（原 #BDBDBD 对白底仅 1.88:1，调深保可读）
     COLORREF primary = RGB(0x32, 0x6C, 0xF3);       // PrimaryColor
-    COLORREF primary_dark = RGB(0x32, 0x6C, 0xF3);  // DarkPrimaryColor
+    COLORREF primary_dark = RGB(0x32, 0x6C, 0xF3);  // DarkPrimaryColor（按钮 hover 底色）
+    COLORREF accent_text = RGB(0x32, 0x6C, 0xF3);   // 选中/分组/链接文字（深色模式单独提亮）
     COLORREF primary_light = RGB(0xF3, 0xFB, 0xFF); // LightPrimaryColor
+    COLORREF checkbox_border = RGB(0x8A, 0x8F, 0x98); // 未勾选方框描边（border 过淡，白底仅 1.2:1）
     COLORREF ok = RGB(0x2D, 0xB8, 0x4D);            // SuccessColor
     COLORREF warn = RGB(0xE9, 0xAF, 0x20);          // WarningColor
     COLORREF err = RGB(0xDB, 0x33, 0x40);           // DangerColor
@@ -65,10 +67,11 @@ struct Theme {
     COLORREF warn_bg = RGB(255, 248, 235);
     COLORREF warn_text = RGB(180, 120, 10);
     COLORREF disabled_bg = RGB(245, 246, 248);
-    COLORREF disabled_text = RGB(160, 168, 178);
+    COLORREF disabled_text = RGB(0x7E, 0x88, 0x94);
+    COLORREF disabled_border = RGB(0xC9, 0xCE, 0xD6);
     COLORREF scroll_track = RGB(0xF0, 0xF0, 0xF0);
-    COLORREF scroll_thumb = RGB(0xC6, 0xCA, 0xD2);
-    COLORREF scroll_thumb_hov = RGB(0x8E, 0x94, 0xA0);
+    COLORREF scroll_thumb = RGB(0x8E, 0x94, 0xA0);
+    COLORREF scroll_thumb_hov = RGB(0x6F, 0x77, 0x85);
     COLORREF scroll_thumb_edge = RGB(0x42, 0x42, 0x42);
 
     // ---- 亮/暗主题（官方 Res/Themes/Dark.xaml）----
@@ -96,19 +99,22 @@ struct Theme {
         t.border         = RGB(0x3E, 0x3E, 0x42);
         t.text           = RGB(0xE6, 0xE6, 0xE6);   // PrimaryTextBrush（官方）
         t.dim            = RGB(0x9E, 0x9E, 0x9E);   // SecondaryText 等效
-        t.faint          = RGB(0x6B, 0x6B, 0x6B);   // ThirdlyText 等效
+        t.faint          = RGB(0x96, 0x96, 0x96);   // ThirdlyText 等效（提亮保暗底可读）
         t.primary        = RGB(0x32, 0x6C, 0xF3);   // PrimaryBrush（官方，亮暗同色）
         t.primary_dark   = RGB(0x2A, 0x5C, 0xD6);
+        t.accent_text    = RGB(0x8A, 0xB4, 0xFF);   // 深底上提高选中/链接文字对比
         t.primary_light  = RGB(0x1E, 0x2A, 0x40);
+        t.checkbox_border = RGB(0x7A, 0x7A, 0x82);
         t.danger_bg      = RGB(0x3A, 0x20, 0x22);
         t.warn_bg        = RGB(0x38, 0x2F, 0x1A);
         t.warn_text      = RGB(0xF0, 0xC4, 0x52);
         t.disabled_bg    = RGB(0x28, 0x28, 0x2C);
-        t.disabled_text  = RGB(0x70, 0x70, 0x76);
+        t.disabled_text  = RGB(0x8A, 0x8A, 0x90);
+        t.disabled_border = RGB(0x4A, 0x4A, 0x50);
         t.scroll_track   = RGB(0x28, 0x28, 0x2C);
-        t.scroll_thumb   = RGB(0x52, 0x52, 0x5A);
-        t.scroll_thumb_hov = RGB(0x72, 0x72, 0x7C);
-        t.scroll_thumb_edge = RGB(0x9E, 0x9E, 0xA8);
+        t.scroll_thumb   = RGB(0x70, 0x70, 0x7A);
+        t.scroll_thumb_hov = RGB(0x92, 0x92, 0x9E);
+        t.scroll_thumb_edge = RGB(0xB8, 0xB8, 0xC2);
         return t;
     }
 
@@ -328,6 +334,16 @@ public:
         std::wstring t = ellipsis ? this->ellipsize(s, avail, f) : s;
         SIZE sz = text_size(t, f);
         text(r.left, r.top + (r.bottom - r.top - sz.cy) / 2, t, c, f);
+    }
+    // 同 text_clipped，但在给定矩形内水平居中（标题/说明等需要对齐同一条中轴时用）
+    void text_centered_clipped(RECT r, const std::wstring& s, COLORREF c, HFONT f,
+                               bool ellipsis = true) {
+        int avail = r.right - r.left;
+        std::wstring t = ellipsis ? this->ellipsize(s, avail, f) : s;
+        SIZE sz = text_size(t, f);
+        int tx = r.left + (avail - sz.cx) / 2;
+        if (tx < r.left) tx = r.left;
+        text(tx, r.top + (r.bottom - r.top - sz.cy) / 2, t, c, f);
     }
 
     // ------------------------------------------------------------ 文本自适应
@@ -741,7 +757,7 @@ public:
             }
             RECT tr{ ir.left + 8, ir.top, ir.right - 8, ir.bottom };
             push_clip(tr);
-            text_clipped(tr, pop.items[(size_t)i], i == pop.cur || pos == combo_active_ ? theme.primary : theme.text, font);
+            text_clipped(tr, pop.items[(size_t)i], i == pop.cur || pos == combo_active_ ? theme.accent_text : theme.text, font);
             pop_clip();
         }
         if (shown.max_scroll > 0) {
@@ -767,9 +783,11 @@ public:
         int track_h = view_h - thumb_h;
         float frac = *scroll_y_ / (float)max_scroll;
         int ty = scroll_rect_.top + (int)(track_h * frac);
-        int tx = scroll_rect_.right - 6;
+        const int thumb_w = 5;
+        int tx = scroll_rect_.right - (thumb_w + 2);   // 右缘留 2px，条宽 5px，更好辨认
 
-        RECT thumb_hit{ tx - 6, ty, scroll_rect_.right, ty + thumb_h };
+        // 拖拽热区只覆盖滚动条槽本身，避免盖住左侧控件/行选择
+        RECT thumb_hit{ tx - 1, ty, scroll_rect_.right, ty + thumb_h };
         if (in_.pressed && hovered(thumb_hit)) {
             scroll_drag_ = scroll_y_;
             scroll_drag_off_ = in_.mouse.y - ty;
@@ -791,11 +809,11 @@ public:
                          && in_.mouse.y <= scroll_rect_.bottom);
         bool area_hov = PtInRect(&scroll_rect_, in_.mouse);
         if (edge_hov) {
-            fill({ tx, scroll_rect_.top, tx + 4, scroll_rect_.bottom }, theme.scroll_track);
+            fill({ tx, scroll_rect_.top, tx + thumb_w, scroll_rect_.bottom }, theme.scroll_track);
         }
         COLORREF thumb_c = edge_hov ? theme.scroll_thumb_edge
                          : (area_hov ? theme.scroll_thumb_hov : theme.scroll_thumb);
-        round_rect({ tx, ty, tx + 4, ty + thumb_h }, thumb_c, CLR_INVALID, 2);
+        round_rect({ tx, ty, tx + thumb_w, ty + thumb_h }, thumb_c, CLR_INVALID, 2);
     }
 
 
@@ -833,7 +851,7 @@ public:
         if (style == 1) { fill = theme.primary; border = theme.primary; txt = RGB(255, 255, 255); }
         else if (style == 2) { fill = theme.danger_bg; border = theme.err; txt = theme.err; }
         else if (style == 3) { fill = theme.warn_bg; border = theme.warn; txt = theme.warn_text; }
-        if (!enabled) { fill = theme.disabled_bg; border = theme.border; txt = theme.disabled_text; }
+        if (!enabled) { fill = theme.disabled_bg; border = theme.disabled_border; txt = theme.disabled_text; }
         else if (hov) { fill = (style == 1) ? theme.primary_dark : theme.hover; }
 
         round_rect(r, fill, active_ == id && hov ? theme.primary : border, 4);
@@ -886,14 +904,16 @@ public:
         COLORREF base_fill = style == 1 ? theme.primary : theme.card_bg;
         COLORREF hov_fill = style == 1 ? theme.primary_dark : theme.hover;
         COLORREF txt_c = style == 1 ? RGB(255, 255, 255) : theme.text;
+        COLORREF border_c = theme.border;
         if (!enabled) {
             base_fill = theme.disabled_bg;
             hov_fill = theme.disabled_bg;
             txt_c = theme.disabled_text;
+            border_c = theme.disabled_border;
         }
 
         // 外框先画（含底色），再叠 hover 底色，最后分隔线与文字
-        round_rect(r, base_fill, theme.border, 4);
+        round_rect(r, base_fill, border_c, 4);
 
         int clicked = -1;
         for (int i = 0; i < n; ++i) {
@@ -907,10 +927,16 @@ public:
             pop_clip();
         }
         for (int i = 1; i < n; ++i)
-            fill({ cs[i].left, r.top + 1, cs[i].left + 1, r.bottom - 1 }, theme.border);
+            fill({ cs[i].left, r.top + 1, cs[i].left + 1, r.bottom - 1 }, border_c);
         for (int i = 0; i < n; ++i) {
             push_clip(cs[i]);
-            text_clipped(cs[i], labels[i], txt_c, font);
+            // 与 option_strip 一致：文字在格内居中，贴左会和 1px 分隔线粘在一起
+            int avail = (cs[i].right - cs[i].left) - 4;
+            std::wstring lbl = ellipsize(labels[i], avail, font);
+            SIZE sz = text_size(lbl, font);
+            text(cs[i].left + ((cs[i].right - cs[i].left) - sz.cx) / 2,
+                 cs[i].top + ((cs[i].bottom - cs[i].top) - sz.cy) / 2,
+                 lbl, txt_c, font);
             pop_clip();
         }
         return clicked;
@@ -996,13 +1022,24 @@ public:
         int vpad = ((r.bottom - r.top) - box) / 2;
         if (vpad < 0) vpad = 0;
         RECT br{ r.left, r.top + vpad, r.left + box, r.top + vpad + box };
-        // 官方：未选中 = 白底 + BorderBrush(#E0E0E0)；选中 = DarkPrimaryBrush 实底 + 白勾。
-        // null（仅一次）态复选框本身没有专属配色，视觉上等同未选中。
-        COLORREF fill_c = theme.checkbox_bg, line_c = theme.border;
-        if (st == CheckState::On) { fill_c = theme.primary; line_c = theme.primary; }
+        // 未选中 = 白/浅底 + 独立方框描边（border 过淡，白底仅 1.2:1）；
+        // 选中 = DarkPrimaryBrush 实底 + 白勾；null（仅一次）视觉等同未选中。
+        COLORREF fill_c = theme.checkbox_bg, line_c = theme.checkbox_border;
+        COLORREF label_c = (st == CheckState::Once) ? theme.trace_text : theme.text;
+        COLORREF check_c = RGB(255, 255, 255);
+        if (!enabled) {
+            // 先定禁用配色再画：原顺序把 fill/line 的覆盖写在 round_rect 之后，禁用了也显示成可用态
+            fill_c = theme.disabled_bg;
+            line_c = theme.disabled_border;
+            label_c = theme.disabled_text;
+            check_c = theme.disabled_text;
+        } else if (st == CheckState::On) {
+            fill_c = theme.primary;
+            line_c = theme.primary;
+        }
         round_rect(br, fill_c, line_c, 3);
         if (st == CheckState::On) {
-            HPEN p = CreatePen(PS_SOLID, 2, RGB(255, 255, 255));
+            HPEN p = CreatePen(PS_SOLID, 2, check_c);
             HGDIOBJ old = SelectObject(dc_, p);
             MoveToEx(dc_, br.left + 3, br.top + 8, nullptr);
             LineTo(dc_, br.left + 6, br.top + 12);
@@ -1012,12 +1049,6 @@ public:
         }
         // 官方 CheckBox 文字 TextWrapping=Wrap：窄列下长标签换行显示，不被裁切
         // null 态文字色 = TraceLogBrush（Light #808080），这是官方唯一的「仅一次」提示
-        COLORREF label_c = (st == CheckState::Once) ? theme.trace_text : theme.text;
-        if (!enabled) {
-            fill_c = theme.disabled_bg;
-            line_c = theme.border;
-            label_c = theme.disabled_text;
-        }
         int tx = r.left + box + 8;
         int avail = r.right - tx;
         SIZE full = text_size(label, font);
@@ -1288,9 +1319,13 @@ public:
     // vertical=true 对应官方 Orientation="Vertical"（如「刷取数量/目标库存」）；
     // big=true 用正文字号，对应直接放 RadioButton 文本的场合。
     int option_strip(const char* id, RECT r, const std::vector<std::wstring>& opts, int cur,
-                     bool vertical = false, bool big = false) {
+                     bool vertical = false, bool big = false,
+                     const std::vector<int>* disabled = nullptr) {
         int n = (int)opts.size();
         if (n <= 0) return -1;
+        auto is_disabled = [&](int i) {
+            return disabled && std::find(disabled->begin(), disabled->end(), i) != disabled->end();
+        };
         int span = vertical ? (r.bottom - r.top) : (r.right - r.left);
         int w = span / n;
         std::vector<RECT> cs(n);
@@ -1303,6 +1338,12 @@ public:
         round_rect(r, theme.card_bg, theme.border, 4);
         int clicked = -1;
         for (int i = 0; i < n; ++i) {
+            if (is_disabled(i)) {
+                push_clip(r);
+                fill(cs[i], theme.disabled_bg);
+                pop_clip();
+                continue;
+            }
             bool hov = hovered(cs[i]);
             if (hov && in_.pressed) active_ = id + std::to_string(i);
             if (hov && active_ == id + std::to_string(i) && in_.released) clicked = i;
@@ -1312,12 +1353,13 @@ public:
             pop_clip();
         }
         for (int i = 1; i < n; ++i) {
+            COLORREF sep = is_disabled(i) || is_disabled(i - 1) ? theme.disabled_border : theme.border;
             if (vertical)
-                fill({ r.left + 1, cs[i].top, r.right - 1, cs[i].top + 1 }, theme.border);
+                fill({ r.left + 1, cs[i].top, r.right - 1, cs[i].top + 1 }, sep);
             else
-                fill({ cs[i].left, r.top + 1, cs[i].left + 1, r.bottom - 1 }, theme.border);
+                fill({ cs[i].left, r.top + 1, cs[i].left + 1, r.bottom - 1 }, sep);
         }
-        if (cur >= 0 && cur < n) {
+        if (cur >= 0 && cur < n && !is_disabled(cur)) {
             RECT sr = cs[cur];
             sr.left = (cur == 0) ? r.left + 1 : sr.left + 1;
             sr.right = (cur == n - 1) ? r.right - 1 : sr.right - 1;
@@ -1326,7 +1368,8 @@ public:
             round_rect(sr, theme.card_bg, theme.primary, 3);
         }
         for (int i = 0; i < n; ++i) {
-            COLORREF txt = (i == cur) ? theme.primary : theme.text;
+            bool dis = is_disabled(i);
+            COLORREF txt = dis ? theme.disabled_text : ((i == cur) ? theme.accent_text : theme.text);
             HFONT f = big ? font : font_small;
             // 一格放不下的长选项（MaaEnd 的 case 名常常是英文全名）截成省略号，
             // 否则居中的文字会左右溢出、压到邻格文字上

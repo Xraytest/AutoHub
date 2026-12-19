@@ -172,6 +172,8 @@ int worker_main(const std::string& kind, const mj::Value& input_cfg) {
                 reply(true, std::move(arr));
             } else if (cmd == "task_groups") {
                 reply(true, adapter->task_groups());
+            } else if (cmd == "task_presets") {
+                reply(true, adapter->task_presets());
             } else if (cmd == "override") {
                 mj::Value out = mj::Value::object();
                 bool ok = adapter->build_override(req.get_str("task", ""), req["params"], out);

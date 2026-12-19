@@ -29,6 +29,7 @@ struct DisplaySize {
     int rotation = 90;
 };
 constexpr wchar_t size_env[] = L"MAAHUB_BOOT_DISPLAY_SIZE";
+constexpr wchar_t gpu_env[] = L"MAAHUB_BOOT_FORCE_DEDICATED_GPU";
 constexpr size_t max_size_text = 64;
 
 bool parse_size(std::string_view text, DisplaySize& size) {
@@ -80,16 +81,19 @@ bool read_size(const std::filesystem::path& path, std::wstring& value, std::stri
     return false;
 }
 
-std::wstring display_environment(const std::wstring& value) {
+std::wstring display_environment(const std::wstring& value, bool force_dedicated) {
     LPWCH old = GetEnvironmentStringsW();
     if (!old) return {};
     const auto key = std::wstring(size_env) + L"=";
+    const auto gpu_key = std::wstring(gpu_env) + L"=";
     std::vector<std::wstring> entries;
     for (const wchar_t* p = old; *p; p += wcslen(p) + 1) {
-        if (_wcsnicmp(p, key.c_str(), key.size()) != 0) entries.emplace_back(p);
+        if (_wcsnicmp(p, key.c_str(), key.size()) != 0 &&
+            _wcsnicmp(p, gpu_key.c_str(), gpu_key.size()) != 0) entries.emplace_back(p);
     }
     FreeEnvironmentStringsW(old);
     entries.push_back(key + value);
+    entries.push_back(gpu_key + (force_dedicated ? L"1" : L"0"));
     std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
         return _wcsicmp(a.c_str(), b.c_str()) < 0;
     });
@@ -99,7 +103,8 @@ std::wstring display_environment(const std::wstring& value) {
     return env;
 }
 
-std::string make_config(const std::string& instance, int index, const std::string& uuid, const DisplaySize& size) {
+std::string make_config(const std::string& instance, int index, const std::string& uuid,
+                        const DisplaySize& size, bool force_dedicated) {
     // Each Android property consists of two hex-length-prefixed ASCII strings.
     std::string props;
     auto field = [&](const std::string& s) {
@@ -122,7 +127,8 @@ std::string make_config(const std::string& instance, int index, const std::strin
            R"(,"rotation":)" + std::to_string(size.rotation) + R"(,"screen_scale":1.0,)"
            R"("top_bar":0,"dpi":280,"fps_limit":30,"fps_limit_low":15,"main_canvas_parent":-3,)"
            R"("ip_config":"<string name=\"IpAssignment\">DHCP</string>",)"
-           R"("force_dedicated_gpu":1,"vulkan_enabled":1,"audio_out_hardware_off":1,)"
+           R"("force_dedicated_gpu":)" + std::string(force_dedicated ? "1" : "0") +
+           R"(,"vulkan_enabled":1,"audio_out_hardware_off":1,)"
            R"("system_init_properties":")" + props + R"("})";
 }
 }
@@ -149,7 +155,11 @@ int serve_mumu_display(const std::string& instance, int index, DWORD parent_pid,
     HANDLE parent = OpenProcess(SYNCHRONIZE, FALSE, parent_pid);
     HANDLE ready = OpenEventW(EVENT_MODIFY_STATE, FALSE, ready_name(parent_pid).c_str());
     if (!ready || !parent) return 3;
-    config = make_config(instance, index, uuid, size);
+    bool force_dedicated = true;
+    wchar_t gpu_value[8];
+    const DWORD gpu_length = GetEnvironmentVariableW(gpu_env, gpu_value, 8);
+    if (gpu_length == 1 && gpu_value[0] == L'0') force_dedicated = false;
+    config = make_config(instance, index, uuid, size, force_dedicated);
     const std::string endpoint = instance + "!!client";
     RPC_STATUS rc = RpcServerUseProtseqEpA((RPC_CSTR)"ncalrpc", 4, (RPC_CSTR)endpoint.c_str(), nullptr);
     if (!rc) rc = RpcServerRegisterIfEx(MaaDisplayConfig_v1_0_s_ifspec, nullptr, nullptr,
@@ -165,7 +175,8 @@ int serve_mumu_display(const std::string& instance, int index, DWORD parent_pid,
     CloseHandle(parent);
     return sent.load() ? 0 : 5;
 }
-bool BootDisplay::begin(const std::string& root, const std::string& instance, int index, const std::string& uuid, std::string& error) {
+bool BootDisplay::begin(const std::string& root, const std::string& instance, int index, const std::string& uuid,
+                        bool force_dedicated, std::string& error) {
     if (!valid_instance(instance) || !valid_mumu_vm_id(uuid) || CoreManager::sha256_file(root + "\\device\\libRenderer.dll") !=
         "d472cd6b4315a5d744676dff2b45f8448775ecc3841953c1d12b843fc8744946") {
         error = "Unsupported MuMu renderer (expected NEMUX 12, renderer 0.0.318) or missing instance ID";
@@ -176,7 +187,7 @@ bool BootDisplay::begin(const std::string& root, const std::string& instance, in
                       (L"MaaHub-MuMu-" + std::to_wstring(index)) / L"display-size.txt";
     std::wstring size;
     if (!read_size(path, size, error)) return false;
-    auto env = display_environment(size);
+    auto env = display_environment(size, force_dedicated);
     if (env.empty()) { error = "Cannot prepare local display configuration environment"; return false; }
     DWORD pid = GetCurrentProcessId();
     HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, ready_name(pid).c_str());

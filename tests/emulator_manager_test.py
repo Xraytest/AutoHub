@@ -122,6 +122,49 @@ def run_suite(sandbox, exe):
     check("实例列表读取状态文件",
           rc_l == 0 and "emu-test1" in out_l and "127.0.0.1:16487" in out_l, out_l.strip())
 
+    # GPU 指定：auto 始终可用；设备名/核显别名依赖本机 Vulkan 枚举。
+    rc_g, out_g, err_g = cli("gpus", "--json")
+    gpu_list = []
+    try:
+        parsed_g = json.loads(out_g)
+        if isinstance(parsed_g, list):
+            gpu_list = parsed_g
+    except Exception:
+        pass
+    check("gpus --json 返回数组", isinstance(gpu_list, list) and rc_g == (0 if gpu_list else 1),
+          f"rc={rc_g} {(out_g + err_g).strip()[:120]}")
+    rc_a, out_a, err_a = cli("gpu", "emu-test1", "auto")
+    data_a = json.loads(emulators.read_bytes())
+    check("gpu auto 写回空值", rc_a == 0 and "GPU_SET" in out_a and
+          data_a["emulators"][0].get("gpu", "") == "",
+          (out_a + err_a).strip())
+    rejected("拒绝缺少参数的 gpu", ("gpu", "emu-test1"), 2, "emulators gpu")
+    rejected("拒绝空 GPU 名", ("gpu", "emu-test1", "  "), 2, "emulators gpu")
+    if gpu_list:
+        first_name = gpu_list[0].get("name", "")
+        rc_s, out_s, err_s = cli("gpu", "emu-test1", first_name)
+        data_s = json.loads(emulators.read_bytes())
+        check("gpu <设备名> 原子落盘",
+              rc_s == 0 and "GPU_SET" in out_s and data_s["emulators"][0].get("gpu") == first_name,
+              f"rc={rc_s} {(out_s + err_s).strip()}")
+        integrated = next((g for g in gpu_list if g.get("type") == 1), None)
+        if integrated:
+            rc_i, out_i, _ = cli("gpu", "emu-test1", "integrated")
+            data_i = json.loads(emulators.read_bytes())
+            check("gpu integrated 解析为核显设备名",
+                  rc_i == 0 and data_i["emulators"][0].get("gpu") == integrated.get("name"),
+                  f"rc={rc_i} {out_i.strip()}")
+            rc_z, out_z, _ = cli("gpu", "emu-test1", "核显")
+            check("gpu 核显别名可用", rc_z == 0 and "GPU_SET" in out_z, (out_z + err_s).strip())
+        before_gpu = emulators.read_bytes()
+        rejected("未知 GPU 被拒绝且不改写登记", ("gpu", "emu-test1", "__no_such_gpu__"), 1,
+                 "GPU_FAILED")
+        check("未知 GPU 拒绝后登记不变", emulators.read_bytes() == before_gpu)
+    else:
+        rejected("无可选 GPU 时指定设备名失败", ("gpu", "emu-test1", "integrated"), 1, "GPU_FAILED")
+    rc_auto, _, _ = cli("gpu", "emu-test1", "auto")
+    check("GPU 恢复 auto 不影响后续删除测试", rc_auto == 0)
+
     vm = emus / "mumu-core" / "vms" / "MaaHub-MuMu-3"
     vm.mkdir(parents=True)
     witness = vm / "do-not-delete.txt"

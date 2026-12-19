@@ -68,6 +68,8 @@ public:
     virtual std::vector<mj::Value> task_catalog() const = 0;
     // 官方预置任务分组（按界面顺序，[{name,label,order,default_expand}]）；无分组返回空数组
     virtual mj::Value task_groups() const { return mj::Value::array(); }
+    // 官方任务预设队列（MaaEndCore tasks/preset：name/label/description/tasks[{name,enabled,option}]）
+    virtual mj::Value task_presets() const { return mj::Value::array(); }
 
     // 无头诊断：只构造 {"entry":..., "override":{...}}，不 post。
     // MaaEnd 的任务名到 pipeline 节点要靠这层映射，没连设备也能先在本地核对构造结果；
@@ -93,7 +95,9 @@ protected:
         std::lock_guard<std::mutex> lk(ev_mtx_);
         ev.app = kind_;
         events_.push_back(std::move(ev));
-        if (events_.size() > 1000) events_.erase(events_.begin(), events_.begin() + 500);
+        // 与 Hub 事件保留量对齐：一次 MaaEnd 全套约 3k sink 事件，worker 只在处理
+        // RPC 命令后 drain_events()，1000 上限会在密集节点事件突发时丢掉较早事件。
+        if (events_.size() > 20000) events_.erase(events_.begin(), events_.begin() + 10000);
     }
 
     mutable std::mutex ev_mtx_;

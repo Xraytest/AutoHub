@@ -8,10 +8,13 @@
 #include <vector>
 #include <filesystem>
 #include <algorithm>
+#include <cctype>
 #include <sstream>
 #include "json.hpp"
 #include "util.hpp"
 #include "mumu_display.hpp"
+#include "gpu_info.hpp"
+#include "startup_retry.hpp"
 
 namespace hub {
 namespace mumu_detail {
@@ -109,7 +112,18 @@ public:
     const std::string vmm = R"(C:\Program Files\MuMuVMMVbox\Hypervisor\)";
     const std::string manage = vmm + "MuMuVMMManage.exe";
     std::string config, name, addr, instance;
+    std::string gpu_preference;       // 来自 emulator 登记：空=自动，或设备名/别名
+    std::string preferred_gpu_name;   // 解析后的 Vulkan deviceName（ANGLE_PREFERRED_DEVICE）
+    bool force_dedicated_gpu = true;
+    bool gpu_ready = false;
     int vm_index = -1;
+
+    bool prepare_gpu(std::string& err) {
+        if (gpu_ready) return true;
+        if (!gpu_info::resolve(gpu_preference, preferred_gpu_name, force_dedicated_gpu, err)) return false;
+        gpu_ready = true;
+        return true;
+    }
 
     static bool run(const std::string& exe, const std::string& args, std::string& out, DWORD ms = 15000) {
         auto r = mumu_detail::run_ex(util::utf8_to_wide("\"" + exe + "\" " + args), ms);
@@ -350,7 +364,42 @@ public:
         }
         return !remove_registration || run(manage, "unregistervm " + uuid, err);
     }
-    bool start(int seconds, std::string& err, bool allow_start = true) const {
+    // 启动失败自动重试：对瞬态失败（VM 启动中断/ADB 未就绪等）在有界时间预算内
+    // 重试最多 3 次，退避 1s/2s；配置/身份/GPU 不存在等永久错误立即返回。
+    bool start(int seconds, std::string& err, bool allow_start = true) {
+        const StartupRetryPolicy policy;
+        const ULONGLONG total_ms = (ULONGLONG)(std::max)(seconds, 1) * 1000ULL;
+        const ULONGLONG deadline = GetTickCount64() + total_ms;
+        std::string last;
+        for (int attempt = 1; attempt <= policy.max_attempts; ++attempt) {
+            const int64_t left_ms = (int64_t)deadline - (int64_t)GetTickCount64();
+            if (attempt > 1 && left_ms < 800) break;
+            const int attempt_seconds = attempt == 1 ? (std::max)(seconds, 1)
+                : (int)(std::max<int64_t>)(1, left_ms / 1000);
+            std::string e;
+            const ULONGLONG t0 = GetTickCount64();
+            if (start_once(attempt_seconds, e, allow_start)) {
+                if (attempt > 1)
+                    util::trace("[emu] start retry succeeded attempt=" + std::to_string(attempt)
+                                + "/" + std::to_string(policy.max_attempts)
+                                + " elapsed=" + std::to_string(GetTickCount64() - t0) + "ms");
+                err.clear();
+                return true;
+            }
+            last = e;
+            util::trace("[emu] start attempt " + std::to_string(attempt) + "/"
+                        + std::to_string(policy.max_attempts) + " failed ("
+                        + std::to_string(GetTickCount64() - t0) + "ms): " + e);
+            if (startup_error_permanent(e) || !allow_start || attempt >= policy.max_attempts) break;
+            const int delay = startup_retry_delay_ms(attempt, policy);
+            if ((int64_t)deadline - (int64_t)GetTickCount64() <= delay + 500) break;
+            Sleep(delay);
+        }
+        err = last;
+        return false;
+    }
+
+    bool start_once(int seconds, std::string& err, bool allow_start = true) {
         VmLock lock(uuid, 15000);
         if (!lock.acquired) { err = "VM operation in progress"; return false; }
         MumuCore current;
@@ -371,6 +420,9 @@ public:
             const DWORD holder = listener();
             if (holder == MAXDWORD) { err = "Cannot query ADB port ownership: " + addr; return false; }
             if (holder != 0) { err = "ADB port occupied or unavailable: " + addr; return false; }
+        }
+        if (s == "unregistered" || s == "poweroff" || s == "aborted") {
+            if (!prepare_gpu(err)) return false;
         }
         const bool added = s == "unregistered";
         bool started = false;
@@ -401,17 +453,35 @@ public:
             if (!state(s, err)) return rollback();
         }
         if (s == "poweroff" || s == "aborted") {
-            if (!display.begin(root, instance, vm_index, uuid, err)) return rollback();
+            if (!display.begin(root, instance, vm_index, uuid, force_dedicated_gpu, err)) return rollback();
             started = true;
-            if (!run(manage, "startvm " + uuid + " --type headless", err, 45000)) return rollback();
+            std::string start_args = "startvm " + uuid + " --type headless";
+            if (!preferred_gpu_name.empty())
+                start_args += " --putenv \"ANGLE_PREFERRED_DEVICE=" + preferred_gpu_name + "\"";
+            if (!run(manage, start_args, err, 45000)) return rollback();
         } else if (s != "running") { err = "cannot start VM: " + s; return rollback(); }
         const auto end = GetTickCount64() + seconds * 1000ULL;
         const std::string device = "-s " + addr + " shell ";
         ULONGLONG last_reset = 0;
+        ULONGLONG last_state_check = 0;
+        bool seen_running = (s == "running");
         while (GetTickCount64() < end) {
             const DWORD pid = listener();
             if (!pid || pid == MAXDWORD) { Sleep(500); continue; }   // query failure is retryable, not a foreign owner
             if (!owns(pid)) { err = "ADB listener belongs to a different process"; return rollback(); }
+            // 启动期 VM 崩溃（aborted/异常 poweroff）快速失败，避免白等完整超时并交给外层重试。
+            if (GetTickCount64() - last_state_check >= 1200) {
+                last_state_check = GetTickCount64();
+                std::string cur_state, state_err;
+                if (state(cur_state, state_err)) {
+                    if (cur_state == "running") seen_running = true;
+                    else if (cur_state == "aborted" || (seen_running && cur_state == "poweroff")) {
+                        err = "VM aborted during startup (" + cur_state + ")";
+                        util::trace("[emu] " + err);
+                        return rollback();
+                    }
+                }
+            }
             // An existing transport stuck in 'offline' ignores `adb connect`; drop it and reconnect (rate-limited).
             std::string st;
             if (!(run(adb, "-s " + addr + " get-state", st, 1500) && st == "device")) {

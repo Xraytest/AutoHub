@@ -52,6 +52,8 @@ public:
     void debug_select_task(const std::string& task);
     void debug_show_advanced() { advanced_view_ = true; }
     void debug_open_add_task();
+    void debug_open_end_preset();
+    void debug_apply_end_preset(const std::string& name);
     void debug_open_ctx_menu(const std::string& task);
     void debug_open_new_exec();
     void debug_open_new_emu();
@@ -109,6 +111,8 @@ private:
     void draw_add_task_overlay(RECT area, const std::string& id, const std::string& kind,
                                bool busy = false);
     void draw_post_action(RECT area, const std::string& id);
+    void draw_preset_overlay(RECT area, const std::string& id, bool busy);
+    bool apply_maaend_preset(const std::string& id, const mj::Value& preset, bool notify = true);
     void draw_task_ctx_menu();
     void draw_rename_box(RECT area, const std::string& id);
     void draw_new_exec_overlay();
@@ -246,6 +250,7 @@ private:
     bool tb_ra_clear_store_ = false;
     // 小游戏（对齐 MAA GUI Toolbox → 小游戏：按官方分组选条目 + 对应选项）
     std::string tb_mg_selected_ = "SS@Store@Begin";
+    std::string tb_mg_mid_for_;            // 中列缓存对应的小游戏条目（切换条目时复位滚动与高度）
     bool tb_mg_shop_instrument_ = false;   // 活动商店常用黑名单：数据增补仪
     bool tb_mg_shop_stick_ = false;        // 数据增补条
     bool tb_mg_shop_lmd_ = false;          // 龙门币
@@ -377,6 +382,7 @@ private:
     std::vector<mj::Value> catalog_of(const std::string& kind) const;
     // 执行器的官方预置任务分组（MaaEnd interface.json group；MAA 为空）
     std::vector<mj::Value> task_groups_of(const std::string& id) const;
+    std::vector<mj::Value> task_presets_of(const std::string& id) const;
     mj::Value snapshot_fields(std::initializer_list<const char*> keys) const;
     mj::Value snapshot_exec_data(const std::string& id) const;
     // 取 executor 的 catalog 并按 task_order_（用户拖拽顺序）重排；
@@ -461,6 +467,8 @@ private:
     std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
     // 「添加新任务」浮层（官方左列底部 TaskQueue.AddTask）
     bool show_add_task_ = false;
+    // MaaEnd「官方预设队列」浮层：基于 MaaEndCore 内置 tasks/preset 一键替换当前队列
+    bool show_preset_modal_ = false;
     // r32：帧初「有浮层开着」快照。用来区分「本帧刚按下打开浮层」的那次按键，
     // 否则浮层的「点外部关闭」会在同一帧把它自己关掉。
     bool modal_open_prev_ = false;
@@ -503,6 +511,7 @@ private:
     // 每个执行器独立保留日志历史，避免 Hub 的全局事件缓冲被其他执行器挤掉。
     std::mutex log_mtx_;
     std::map<std::string, std::vector<mj::Value>> log_history_;
+    uint64_t last_log_event_seq_ = 0;   // 已并入 log_history_ 的 Hub 事件序号
     std::set<std::string> log_seen_;
     std::set<std::string> log_follow_tail_;
     // 日志列行缓存：格式化与折行只对新增事件做一次，避免每帧重解析/重量宽。

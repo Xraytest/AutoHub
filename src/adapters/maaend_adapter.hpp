@@ -7,6 +7,7 @@
 #include <atomic>
 #include <random>
 #include <algorithm>
+#include <set>
 
 namespace hub {
 
@@ -331,6 +332,59 @@ public:
         return "string";
     }
 
+    // 预设 option 值转换为 UI 可读/可回显的规范值：
+    // switch/checkbox 的 "Yes"/"No" -> bool；select 的官方 case 名 -> 本地化 label
+    // （apply_option 的 case_hit 同时接受 case 名与 label，两种形态构造出的 override 相同；
+    //   面板控件按 label 匹配，未转换会显示成默认项）。input/checkbox 数组/嵌套对象保持原样。
+    static mj::Value normalize_preset_option(const mj::Value& all_opts, const std::string& task,
+                                             const std::string& key, const mj::Value& val) {
+        const mj::Value* spec = all_opts.is_object() ? all_opts.find(key) : nullptr;
+        if (!spec || !spec->is_object()) return val;
+        const std::string type = spec->get_str("type", "");
+        auto bool_like = [](const mj::Value& v, bool& out) -> bool {
+            if (v.is_bool()) { out = v.as_bool(); return true; }
+            if (!v.is_string()) return false;
+            std::string t;
+            for (char c : v.as_string()) {
+                if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+                t += (char)tolower((unsigned char)c);
+            }
+            if (t == "yes" || t == "true" || t == "on" || t == "1") { out = true; return true; }
+            if (t == "no" || t == "false" || t == "off" || t == "0") { out = false; return true; }
+            return false;
+        };
+        if (type == "switch") {
+            bool b = false;
+            if (bool_like(val, b)) return mj::Value(b);
+            return val;
+        }
+        if (type == "checkbox") {
+            if (val.is_array()) return val;
+            bool b = false;
+            if (bool_like(val, b)) return mj::Value(b);
+            return val;
+        }
+        if (type == "select") {
+            if (!val.is_string()) return val;
+            std::string want = val.as_string();
+            auto* cases = spec->find("cases");
+            if (!cases || !cases->is_array()) return val;
+            for (auto& cs : cases->items()) {
+                if (!cs.is_object()) continue;
+                std::string nm = cs.get_str("name", "");
+                if (nm.empty()) continue;
+                std::string lbl = zh_ref(cs.get_str("label", ""));
+                if (lbl.empty()) lbl = case_label(task, key, nm);
+                if (norm_case_key(nm) == norm_case_key(want)
+                    || (!lbl.empty() && (lbl == want || norm_case_key(lbl) == norm_case_key(want)))) {
+                    return mj::Value(lbl.empty() ? nm : lbl);
+                }
+            }
+            return val;
+        }
+        return val;
+    }
+
     std::vector<mj::Value> scan_tasks() {
         std::vector<mj::Value> out;
         std::vector<std::string> imports;
@@ -454,8 +508,50 @@ public:
             }
         }
 
+        // 官方任务预设队列（tasks/preset/*.json 的 preset 数组）：
+        // UI 据此提供「官方预设替换现有队列」，包含顺序、enabled 初态与 option 覆盖值。
+        presets_ = mj::Value::array();
+        {
+            std::set<std::string> seen_preset;
+            for (auto& d : docs) {
+                auto* ps = d.second.find("preset");
+                if (!ps || !ps->is_array()) continue;
+                for (auto& p : ps->items()) {
+                    if (!p.is_object()) continue;
+                    std::string pn = p.get_str("name", "");
+                    if (pn.empty() || !seen_preset.insert(pn).second) continue;
+                    mj::Value pv = mj::Value::object();
+                    pv.set("name", pn);
+                    std::string pl = zh_ref(p.get_str("label", ""));
+                    pv.set("label", pl.empty() ? pn : pl);
+                    pv.set("description", zh_ref(p.get_str("description", "")));
+                    mj::Value ts = mj::Value::array();
+                    if (auto* pt = p.find("task"); pt && pt->is_array()) {
+                        for (auto& one : pt->items()) {
+                            if (!one.is_object()) continue;
+                            std::string tn = one.get_str("name", "");
+                            if (tn.empty()) continue;
+                            mj::Value tv = mj::Value::object();
+                            tv.set("name", tn);
+                            tv.set("enabled", one.get_bool("enabled", true));
+                            if (auto* op = one.find("option"); op && op->is_object()
+                                && !op->members().empty()) {
+                                mj::Value no = mj::Value::object();
+                                for (auto& kv : op->members())
+                                    no.set(kv.first, normalize_preset_option(all_opts, tn, kv.first, kv.second));
+                                if (!no.members().empty()) tv.set("option", std::move(no));
+                            }
+                            ts.push(std::move(tv));
+                        }
+                    }
+                    pv.set("tasks", std::move(ts));
+                    presets_.push(std::move(pv));
+                }
+            }
+        }
+
         // 官方预设（DailyFull 全套日常 / QuickDaily / RealtimeAssist / IndependentTasks）：
-        // 记下每个任务属于哪些预设，UI 用它给 MaaEnd 执行器铺默认勾选
+        // 记下每个任务属于哪些预设（含 enabled=false 的可选项），兼容旧调用方
         std::map<std::string, std::vector<std::string>> member_of;
         for (auto& d : docs) {
             auto* presets = d.second.find("preset");
@@ -467,7 +563,6 @@ public:
                 if (!pt || !pt->is_array()) continue;
                 for (auto& one : pt->items()) {
                     if (!one.is_object()) continue;
-                    if (one.has("enabled") && !one.get_bool("enabled", true)) continue;
                     std::string tn2 = one.get_str("name", "");
                     if (tn2.empty()) continue;
                     auto& v = member_of[tn2];
@@ -634,11 +729,24 @@ public:
         return tpl;
     }
 
+    // 官方 option 可带 controller 白名单（如 ClientVersionCloudLocked 仅 CloudADB）：
+    // 当前控制器不匹配时不得参与默认派发/覆盖，否则云游戏包名会覆盖 ADB 的 CN 客户端。
+    bool option_controller_ok(const mj::Value& spec) const {
+        auto* cs = spec.find("controller");
+        if (!cs || !cs->is_array() || cs->items().empty()) return true;
+        const std::string cur = cfg_.get_path_str("connect.mode", "win32") == "adb"
+                                    ? std::string("ADB") : std::string("Win32-Front");
+        for (auto& c : cs->items())
+            if (c.is_string() && c.as_string() == cur) return true;
+        return false;
+    }
+
     void apply_option(mj::Value& out, const std::string& task, const std::string& key,
                       const mj::Value* user, int depth, const mj::Value& params) const {
         if (depth > 8 || !user_null_ok(user)) return;
         const mj::Value* spec = all_opts_.find(key);
         if (!spec || !spec->is_object()) return;
+        if (!option_controller_ok(*spec)) return;
         std::string type = spec->get_str("type", "");
         if (type == "input" || type == "hotkey") {
             std::map<std::string, SubstVar> vals;
@@ -820,9 +928,11 @@ public:
             st_.error = "MaaTaskerBindResource failed";
             return false;
         }
-        // 事件 sink
+        // 事件 sink：Tasker sink 只收 Tasker.Task.*，Node/NextList 事件走 Context sink；
+        // 不注册 Context sink 时 MaaHub 日志只有每任务 2 行，远少于原生 Core 事件通知量。
         sink_ = make_sink();
         fn_.MaaTaskerAddSink(tasker_, sink_, nullptr);
+        if (fn_.MaaTaskerAddContextSink) fn_.MaaTaskerAddContextSink(tasker_, sink_, nullptr);
         util::trace("maaend load agents begin");
         // agent 子进程
         if (!start_agents()) {
@@ -1586,6 +1696,7 @@ public:
 
     std::vector<mj::Value> task_catalog() const override { return catalog_; }
     mj::Value task_groups() const override { return groups_; }
+    mj::Value task_presets() const override { return presets_; }
 
     std::vector<AdapterEvent> drain_events() override {
         std::lock_guard<std::mutex> lk(ev_mtx_);
@@ -1619,6 +1730,7 @@ private:
         bool (*MaaTaskerInited)(void*) = nullptr;
         bool (*MaaTaskerRunning)(void*) = nullptr;
         bool (*MaaTaskerAddSink)(void*, void*, void*) = nullptr;
+        bool (*MaaTaskerAddContextSink)(void*, void*, void*) = nullptr;
         void* (*MaaResourceCreate)() = nullptr;
         void (*MaaResourceDestroy)(void*) = nullptr;
         int64_t (*MaaResourcePostBundle)(void*, const char*) = nullptr;
@@ -1681,6 +1793,7 @@ private:
         ok &= sym(fn_.MaaTaskerInited, "MaaTaskerInited");
         ok &= sym(fn_.MaaTaskerRunning, "MaaTaskerRunning");
         ok &= sym(fn_.MaaTaskerAddSink, "MaaTaskerAddSink");
+        sym(fn_.MaaTaskerAddContextSink, "MaaTaskerAddContextSink");   // 旧核心可缺省
         ok &= sym(fn_.MaaResourceCreate, "MaaResourceCreate");
         ok &= sym(fn_.MaaResourceDestroy, "MaaResourceDestroy");
         ok &= sym(fn_.MaaResourcePostBundle, "MaaResourcePostBundle");
@@ -1795,6 +1908,7 @@ private:
     AgentFn afn_;
     std::vector<mj::Value> catalog_;
     mj::Value groups_ = mj::Value::array();   // 官方预置分组（interface.json group，中文标签）
+    mj::Value presets_ = mj::Value::array();  // 官方任务预设队列（tasks/preset，含 option 覆盖值）
     mj::Value all_opts_ = mj::Value::object();          // 合并后的 option 定义表
     std::map<std::string, TaskRoute> routes_;           // 任务名 → entry 节点 + 默认 override
     std::map<std::string, PreTask> pretasks_;           // pretask 名 → agent 子进程调用方式

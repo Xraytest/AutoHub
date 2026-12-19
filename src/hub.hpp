@@ -22,6 +22,7 @@
 #include "adapters/adapter.hpp"
 #include "core_manager.hpp"
 #include "emulator_manager.hpp"
+#include "startup_retry.hpp"
 #include "json.hpp"
 #include "planner.hpp"
 #include "settings.hpp"
@@ -49,6 +50,7 @@ inline constexpr size_t kClientCount = 6;
 
 struct HubEvent {
     std::string id_;
+    uint64_t seq_ = 0;   // Hub 单调事件序号（UI 按 events_since 增量拉取，突发不丢行）
     double ts = 0;
     std::string exec_id;
     std::string exec_label;
@@ -64,6 +66,7 @@ struct HubEvent {
     mj::Value to_json() const {
         mj::Value v = mj::Value::object();
         v.set("id", id_);
+        v.set("seq", (int64_t)seq_);
         v.set("ts", ts);
         v.set("exec_id", exec_id);
         v.set("exec_label", exec_label);
@@ -97,6 +100,9 @@ inline const std::map<std::string, std::string>& data_keys() {
 // 只需保留在 data_ 的最新一份里；事件环形缓冲、快照与界面日志只保留显示/识别
 // 所需的小字段，避免每 500ms 快照与每帧日志重绘反复深拷贝、反复解析大 JSON。
 inline constexpr size_t kHubEventRawMax = 2048;
+// 事件环形缓冲上限：原 500 条会在 MaaEnd 一次完整任务（~3k sink 事件）中把
+// 500ms 刷新间隔内较早的事件冲掉；按 20k 保留并由 UI 用 events_since 顺序拉取。
+inline constexpr size_t kHubEventsKeep = 20000;
 
 inline bool compact_event_json_value(const mj::Value& in, mj::Value& out,
                                      int depth, size_t& budget) {
@@ -244,6 +250,7 @@ struct ExecutorEntry {
     std::shared_ptr<WorkerClient> worker;
     mj::Value catalog = mj::Value::array();      // 目录缓存
     mj::Value catalog_groups = mj::Value::array(); // 官方预置任务分组缓存
+    mj::Value catalog_presets = mj::Value::array(); // MaaEnd 官方任务预设队列缓存
     double catalog_ts = 0;                       // 目录缓存时间戳
     mj::Value status_cache = mj::Value::object();// 状态缓存
     double status_ts = 0;                        // 状态缓存时间戳
@@ -577,6 +584,7 @@ public:
                 next.config = build_worker_config(next);
                 next.catalog = mj::Value::array();
                 next.catalog_groups = mj::Value::array();
+                next.catalog_presets = mj::Value::array();
                 next.catalog_ts = 0;
                 std::string err;
                 if (persist_executors_locked(staged, err)) it->second = std::move(next);
@@ -661,13 +669,6 @@ public:
                 }
             }
         }
-        if (!ensure_worker(id)) return false;
-        ExecutorEntry latest;
-        if (!get_executor(id, latest) || !latest.worker ||
-            latest.emulator_id != cur.emulator_id) return false;
-        auto w = latest.worker;
-        if (!w) return false;
-        mj::Value r;
         // 连接超时 60s（原 180s 太长：期间 backend 线程被独占，
         // 用户其他点击全部排队，表现为界面"死机"）。
         // 启用自动拉起模拟器或托管模拟器时追加启动等待预算，否则 worker 还在等、hub 已判失败。
@@ -684,12 +685,50 @@ public:
                 timeout_ms = 60000 + wait_s * 1000;
             }
         }
-        const bool connected = w->call("connect", mj::Value::object(), (int)timeout_ms, r);
-        if (!connected) {
-            const std::string why = r.get_str("last_error", "");
-            util::trace("[exec] connect failed " + id + ": " + (why.empty() ? std::string("no detail") : why));
+        // 启动/连接失败自动重试：第一次失败后按 1s/2s 退避最多重试 2 次，总耗时不超过
+        // 原有连接超时预算；明确的配置/身份/权限错误不重试。
+        const StartupRetryPolicy policy;
+        const ULONGLONG deadline = GetTickCount64() + (ULONGLONG)timeout_ms;
+        std::string last_why = "no detail";
+        for (int attempt = 1; attempt <= policy.max_attempts; ++attempt) {
+            if (!ensure_worker(id)) {
+                last_why = "worker unavailable";
+                util::trace("[exec] connect attempt " + std::to_string(attempt) + "/"
+                            + std::to_string(policy.max_attempts) + " failed " + id + ": " + last_why);
+                if (attempt >= policy.max_attempts) break;
+                const int delay = startup_retry_delay_ms(attempt, policy);
+                if ((int64_t)deadline - (int64_t)GetTickCount64() <= delay + 500) break;
+                Sleep(delay);
+                continue;
+            }
+            ExecutorEntry latest;
+            if (!get_executor(id, latest) || !latest.worker ||
+                latest.emulator_id != cur.emulator_id) return false;
+            auto w = latest.worker;
+            if (!w) { last_why = "worker unavailable"; continue; }
+            const int64_t left = (int64_t)deadline - (int64_t)GetTickCount64();
+            if (attempt > 1 && left < 500) break;
+            const int64_t call_timeout = attempt == 1 ? timeout_ms : (std::max<int64_t>)(left, 500);
+            mj::Value r;
+            const bool connected = w->call("connect", mj::Value::object(), (int)call_timeout, r);
+            if (connected) {
+                if (attempt > 1)
+                    util::trace("[exec] connect retry succeeded " + id + " attempt="
+                                + std::to_string(attempt) + "/" + std::to_string(policy.max_attempts));
+                return true;
+            }
+            std::string why = r.get_str("last_error", "");
+            if (why.empty()) why = "worker connect failed/timeout";
+            last_why = why;
+            util::trace("[exec] connect attempt " + std::to_string(attempt) + "/"
+                        + std::to_string(policy.max_attempts) + " failed " + id + ": " + why);
+            if (startup_error_permanent(why) || attempt >= policy.max_attempts) break;
+            const int delay = startup_retry_delay_ms(attempt, policy);
+            if ((int64_t)deadline - (int64_t)GetTickCount64() <= delay + 500) break;
+            Sleep(delay);
         }
-        return connected;
+        util::trace("[exec] connect failed " + id + ": " + last_why);
+        return false;
     }
 
     void disconnect_executor(const std::string& id) {
@@ -797,6 +836,32 @@ public:
             std::lock_guard<std::mutex> lk(mtx_);
             auto it = executors_.find(id);
             if (it != executors_.end()) it->second.catalog_groups = r;
+            return r;
+        }
+        return mj::Value::array();
+    }
+
+    // MaaEnd 官方任务预设队列（tasks/preset/*.json）：按目录 TTL 缓存
+    mj::Value executor_task_presets(const std::string& id, double ttl_sec = 30.0) {
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            auto it = executors_.find(id);
+            if (it != executors_.end() && it->second.catalog_presets.is_array()
+                && !it->second.catalog_presets.items().empty()
+                && util::now_sec() - it->second.catalog_ts < ttl_sec) {
+                return it->second.catalog_presets;
+            }
+        }
+        auto w = worker_of(id);
+        if (!w) return mj::Value::array();
+        mj::Value r;
+        if (w->call("task_presets", mj::Value::object(), 15000, r) && r.is_array()) {
+            std::lock_guard<std::mutex> lk(mtx_);
+            auto it = executors_.find(id);
+            if (it != executors_.end()) {
+                it->second.catalog_presets = r;
+                it->second.catalog_ts = util::now_sec();
+            }
             return r;
         }
         return mj::Value::array();
@@ -1330,6 +1395,7 @@ public:
         for (auto& em : emulators_->list()) emus.push(em.to_json());
         v.set("emulators", std::move(emus));
         v.set("emulator_runtime", emulators_->runtime_status().to_json());
+        v.set("gpu_devices", gpu_info::snapshot_json());
         v.set("plans", mj::Value::array());
         v.set("events", mj::Value::array());
         v.set("data", mj::Value::object());
@@ -1380,6 +1446,7 @@ public:
             // 任务目录（后台线程查询，UI 只读快照，绝不阻塞渲染）
             j.set("catalog", executor_catalog(id, 0));
             j.set("task_groups", executor_task_groups(id, 0));
+            j.set("task_presets", executor_task_presets(id, 0));
             execs.push(std::move(j));
         }
         v.set("executors", std::move(execs));
@@ -1399,6 +1466,7 @@ public:
         for (auto& em : emulators_->list()) emus.push(em.to_json());
         v.set("emulators", std::move(emus));
         v.set("emulator_runtime", emulators_->runtime_status().to_json());
+        v.set("gpu_devices", gpu_info::snapshot_json());
         v.set("plans", plans(50));
         mj::Value evs = mj::Value::array();
         evs.items().reserve(200);
@@ -1419,8 +1487,6 @@ public:
     // ================================================================ 事件
     void on_worker_event(const std::string& exec_id, const AdapterEvent& ev) {
         auto he = std::make_shared<HubEvent>();
-        static std::atomic<int64_t> seq{ 0 };
-        he->id_ = std::to_string(++seq);
         he->ts = util::now_sec();
         he->exec_id = exec_id;
         ExecutorEntry e;
@@ -1440,8 +1506,11 @@ public:
         }
         {
             std::lock_guard<std::mutex> lk(ev_mtx_);
+            he->seq_ = ++event_seq_;
+            he->id_ = std::to_string(he->seq_);
             events_.push_back(he);
-            if (events_.size() > 500) events_.erase(events_.begin(), events_.begin() + 250);
+            if (events_.size() > kHubEventsKeep)
+                events_.erase(events_.begin(), events_.begin() + kHubEventsKeep / 2);
         }
         auto it = data_keys().find(ev.what);
         if (it != data_keys().end()) {
@@ -1473,6 +1542,17 @@ public:
             out.push_back(e);
         }
         if ((int)out.size() > limit) out.erase(out.begin(), out.end() - limit);
+        return out;
+    }
+
+    // 严格按序号取 (after_seq, ...] 的全部事件（突发期间不截断），供 UI 日志历史增量并入。
+    std::vector<std::shared_ptr<HubEvent>> events_since(uint64_t after_seq,
+                                                        size_t limit = 50000) {
+        std::lock_guard<std::mutex> lk(ev_mtx_);
+        std::vector<std::shared_ptr<HubEvent>> out;
+        for (auto& e : events_)
+            if (e->seq_ > after_seq) out.push_back(e);
+        if (out.size() > limit) out.erase(out.begin(), out.end() - limit);
         return out;
     }
 
@@ -2557,6 +2637,25 @@ public:
         schedule_save_task_params();
     }
 
+
+    // 一键替换某执行器的全部任务参数（MaaEnd 官方预设）：清掉旧任务/旧键的残留，
+    // 只保留本次预设任务的 option 覆盖值，并立即落盘。
+    void replace_executor_task_params(const std::string& exec_id, const mj::Value& tasks) {
+        {
+            std::lock_guard<std::mutex> lk(tp_mtx_);
+            task_params_.erase(exec_id);
+            if (tasks.is_object()) {
+                auto& dst = task_params_[exec_id];
+                for (auto& t : tasks.members()) {
+                    if (!t.second.is_object()) continue;
+                    for (auto& kv : t.second.members()) dst[t.first][kv.first] = kv.second;
+                }
+            }
+            last_tp_save_ = GetTickCount64();
+            tp_pending_ = false;
+            save_task_params_locked();
+        }
+    }
 
     AccountStore& accounts() { return *accounts_; }
     CoreManager& cores() { return *cores_; }
@@ -3673,6 +3772,7 @@ private:
 
     std::mutex ev_mtx_;
     std::vector<std::shared_ptr<HubEvent>> events_;
+    uint64_t event_seq_ = 0;   // protected by ev_mtx_
     std::mutex data_mtx_;
     std::map<std::string, mj::Value> data_;
 
