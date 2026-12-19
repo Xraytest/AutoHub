@@ -925,6 +925,18 @@ public:
                 util::trace("maaend " + st_.error);
                 return false;
             }
+            // MaaHub 管理的视觉兼容覆盖层：在 resource_adb 之后加载，仅覆盖节点 JSON 字段
+            // （模板/点击目标/滑动参数），不改核心结构；核心升级后仍自动生效。
+            std::string compat_dir;
+            if (ensure_compat_bundle(compat_dir)) {
+                int64_t rid3 = fn_.MaaResourcePostBundle(res_, compat_dir.c_str());
+                int st3 = rid3 > 0 ? fn_.MaaResourceWait(res_, rid3) : -1;
+                util::trace("maaend compat status=" + std::to_string(st3));
+                if (st3 != MAA_STATUS_SUCCEEDED) {
+                    st_.error = "maaend compat load status=" + std::to_string(st3);
+                    return false;
+                }
+            }
         }
         if (!fn_.MaaTaskerBindResource(tasker_, res_)) {
             st_.error = "MaaTaskerBindResource failed";
@@ -1469,6 +1481,242 @@ public:
         if (w != WAIT_OBJECT_0) { err = "pretask timeout"; return false; }
         if (code != 0) { err = "pretask exit=" + std::to_string((int)code); return false; }
         return true;
+    }
+
+    // 视觉兼容覆盖层（仅 pipeline 字段 deep-merge，不动核心结构）。用于 ADB 端当前 UI 版本
+    // 与官方核心模板/手势的细微差异：自动囤货切弹性页签点文字区、上下货架对称滚动、关闭按钮点中心。
+    static bool ensure_compat_bundle(std::string& out_dir) {
+        static const char* kCompatNodes = R"JSON({
+  "AutoStockpileSwipeShelfUp": {
+    "action": {
+      "param": {
+        "begin": [640, 360]
+      }
+    }
+  },
+  "AutoStockpileGotoElasticGoods": {
+    "pre_delay": 500,
+    "action": {
+      "param": {
+        "target": [665, 114, 1, 1],
+        "target_offset": [0, 0, 0, 0]
+      }
+    }
+  },
+  "AutoStockpileFindMarketSidebar": {
+    "recognition": {
+      "param": {
+        "template": [
+          "AutoStockpile/ElasticGoodsButtonSide.png",
+          "AutoStockpile/ElasticGoodsButtonSideSelected.png"
+        ]
+      }
+    }
+  },
+  "CloseButtonType1": {
+    "action": {
+      "param": {
+        "target_offset": [8, 8, -16, -16]
+      }
+    }
+  },
+  "YellowConfirmButtonType2": {
+    "action": {
+      "param": {
+        "target_offset": [6, 6, -12, -12]
+      }
+    }
+  },
+  "WhiteConfirmButtonType1": {
+    "action": {
+      "param": {
+        "target_offset": [5, 5, -10, -10]
+      }
+    }
+  },
+  "GiftOperatorSelectOp1": {
+    "timeout": 6000,
+    "max_hit": 10,
+    "on_error": ["GiftOperatorSelectOp1"],
+    "action": {
+      "param": {
+        "target_offset": [6, 3, -12, -6]
+      }
+    }
+  },
+  "GiftOperatorSelectOp2": {
+    "timeout": 6000,
+    "max_hit": 10,
+    "on_error": ["GiftOperatorSelectOp2"],
+    "action": {
+      "param": {
+        "target_offset": [6, 3, -12, -6]
+      }
+    }
+  },
+  "GiftOperatorSelectOp3": {
+    "timeout": 6000,
+    "max_hit": 10,
+    "on_error": ["GiftOperatorSelectOp3"],
+    "action": {
+      "param": {
+        "target_offset": [6, 3, -12, -6]
+      }
+    }
+  },
+  "AutoSellScanValleyIVSwitchTab": {
+    "timeout": 8000,
+    "max_hit": 10,
+    "on_error": ["AutoSellScanValleyIVSwitchTab"],
+    "action": {
+      "param": {
+        "target": [665, 114, 1, 1],
+        "target_offset": [0, 0, 0, 0]
+      }
+    }
+  },
+  "AutoSellScanWulingSwitchTab": {
+    "timeout": 8000,
+    "max_hit": 10,
+    "on_error": ["AutoSellScanWulingSwitchTab"],
+    "action": {
+      "param": {
+        "target": [665, 114, 1, 1],
+        "target_offset": [0, 0, 0, 0]
+      }
+    }
+  },
+  "GiftOperatorConfirmSelect": {
+    "action": {
+      "param": {
+        "target_offset": [6, 6, -12, -12]
+      }
+    }
+  },
+  "TrialOfSwordmancyFight": {
+    "timeout": 120000
+  },
+  "ProtocolSpaceFightStartSuccess": {
+    "timeout": 120000
+  },
+  "ProtocolSpaceEnterSpaceSuccess": {
+    "timeout": 120000
+  },
+  "ProtocolSpaceRewardClaimSuccessSanityLowUseSpMedication": {
+    "next": [
+      "AutoUseSpMedicationInPrepareWithAnchor",
+      "ProtocolSpaceRewardClaimSuccessSanityLowFinish"
+    ]
+  },
+  "AutoSellFriendsPricesOpen": {
+    "action": {
+      "param": {
+        "target_offset": [10, 3, -20, -6]
+      }
+    }
+  },
+  "AutoSellStockRedistributionItemOpenInRegionalDevelopment": {
+    "action": {
+      "param": {
+        "target_offset": [20, -130, -40, 0]
+      }
+    }
+  },
+  "AutoSellFriendsPricesExpectedGoTo": {
+    "timeout": 8000,
+    "max_hit": 20,
+    "on_error": ["AutoSellFriendsPricesExpectedGoTo"],
+    "action": {
+      "param": {
+        "target": [471, 292, 1, 1],
+        "target_offset": [0, 0, 0, 0]
+      }
+    }
+  },
+  "AutoSellFriendsPricesExpectedGoToConfirm": {
+    "timeout": 30000,
+    "on_error": ["AutoSellFriendsPricesExpectedGoTo"],
+    "action": {
+      "param": {
+        "target": [560, 345, 1, 1],
+        "target_offset": [0, 0, 0, 0]
+      }
+    }
+  },
+  "DailyEventGoToFinish": {
+    "recognition": {
+      "type": "DirectHit",
+      "param": {}
+    }
+  },
+  "ReceptionRoomMain": {
+    "max_hit": 3,
+    "on_error": ["ReceptionRoomMain"],
+    "action": {
+      "param": {
+        "target_offset": [14, 6, -28, -12]
+      }
+    }
+  },
+  "__ScenePrivateMenuValuablesEnterProgressionTab": {
+    "timeout": 8000,
+    "max_hit": 3,
+    "on_error": ["__ScenePrivateMenuValuablesEnterProgressionTab"],
+    "action": {
+      "param": {
+        "target_offset": [4, 4, -8, -8]
+      }
+    }
+  },
+  "AutoStockpileRelayNodeDecision": {
+    "next": [
+      "AutoStockpileSelectedGoodsClick",
+      "AutoStockpileSkip",
+      "MaaHubAutoStockpileFallbackSkip"
+    ]
+  },
+  "MaaHubAutoStockpileFallbackSkip": {
+    "desc": "目标商品模板不可用（售罄/滚动偏移）时按跳过处理，回到地区循环",
+    "recognition": {
+      "type": "DirectHit",
+      "param": {}
+    }
+  },
+  "__ScenePrivateMenuRegionalDevelopmentChangeRegionConfirm": {
+    "timeout": 60000,
+    "max_hit": 2,
+    "on_error": ["__ScenePrivateMenuRegionalDevelopmentChangeRegionConfirm"]
+  },
+  "__ScenePrivateMenuRegionalDevelopmentSelectRegionValleyIV": {
+    "timeout": 6000,
+    "max_hit": 10,
+    "on_error": ["__ScenePrivateMenuRegionalDevelopmentSelectRegionValleyIV"],
+    "action": {
+      "param": {
+        "target_offset": [8, 4, -16, -8]
+      }
+    }
+  },
+  "__ScenePrivateMenuRegionalDevelopmentSelectRegionWuling": {
+    "timeout": 6000,
+    "max_hit": 10,
+    "on_error": ["__ScenePrivateMenuRegionalDevelopmentSelectRegionWuling"],
+    "action": {
+      "param": {
+        "target_offset": [8, 4, -16, -8]
+      }
+    }
+  }
+}
+)JSON";
+        out_dir = util::data_sub("maaend-compat");
+        std::string pipeline_dir = out_dir + "\\pipeline";
+        std::string nodes_path = pipeline_dir + "\\nodes.json";
+        util::ensure_dir(pipeline_dir);
+        if (!util::dir_exists(pipeline_dir)) return false;
+        std::string old;
+        if (util::read_file(nodes_path, old) && old == kCompatNodes) return true;
+        return util::write_file(nodes_path, kCompatNodes);
     }
 
     std::string worker_log_dir() const {
