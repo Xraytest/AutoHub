@@ -8229,6 +8229,9 @@ void MaaHubWindow::page_emulators(RECT content) {
         }
 
         // 模拟器 GPU 指定：启动/重启时通过 ANGLE_PREFERRED_DEVICE 传给 MuMu VMM。
+        // 终末地（endfield）实例禁用 Intel 显卡选项（MuMu ANGLE/Vulkan 下 Intel 驱动不兼容）。
+        const std::string game_cur = em.get_str("game", "");
+        const bool forbid_intel_gpu = gpu_info::game_forbids_intel_gpu(game_cur);
         std::vector<std::wstring> gopts{ L"自动选择" };
         std::vector<std::string> gnames{ "" };
         const std::string gpu_cur = em.get_str("gpu", "");
@@ -8236,13 +8239,17 @@ void MaaHubWindow::page_emulators(RECT content) {
         for (const auto& gpu : gpus) {
             const std::string gn = gpu.get_str("name", "");
             if (gn.empty()) continue;
+            const int64_t vendor = gpu.get_int("vendor_id", 0);
+            const bool intel_gpu = vendor == 0x8086 || gpu_info::ascii_lower(gn).find("intel") != std::string::npos;
+            if (forbid_intel_gpu && intel_gpu) continue;
             const std::string tl = gpu.get_str("type_label", "");
             gopts.push_back(gui::widen(gn) + (tl.empty() ? L"" : L"（" + gui::widen(tl) + L"）"));
             gnames.push_back(gn);
             if (gidx == 0 && gn == gpu_cur) gidx = (int)gnames.size() - 1;
         }
+        const bool gpu_cur_blocked = forbid_intel_gpu && gpu_info::intel_gpu_forbidden(game_cur, gpu_cur);
         if (!gpu_cur.empty() && gidx == 0) {
-            gopts.push_back(gui::widen(gpu_cur) + L"（当前不可用）");
+            gopts.push_back(gui::widen(gpu_cur) + (gpu_cur_blocked ? L"（终末地不支持，请切换）" : L"（当前不可用）"));
             gnames.push_back(gpu_cur);
             gidx = (int)gnames.size() - 1;
         }
@@ -8253,10 +8260,12 @@ void MaaHubWindow::page_emulators(RECT content) {
         if (emu_busy) gsel = -1;
         const bool gpu_running = state == "running";
         gui_.text_clipped({ card.left + 464, card.top + 90, card.right - 12, card.top + 110 },
-                          gpu_cur.empty() ? std::wstring(L"自动选择")
-                                          : (gpu_running ? std::wstring(L"重启后生效")
-                                                         : std::wstring(L"下次启动生效")),
-                          gpu_cur.empty() ? gui_.theme.dim : gui_.theme.primary, gui_.font_small);
+                          gpu_cur_blocked ? std::wstring(L"终末地不支持")
+                          : (gpu_cur.empty() ? std::wstring(L"自动选择")
+                                             : (gpu_running ? std::wstring(L"重启后生效")
+                                                            : std::wstring(L"下次启动生效"))),
+                          gpu_cur_blocked ? gui_.theme.warn
+                          : (gpu_cur.empty() ? gui_.theme.dim : gui_.theme.primary), gui_.font_small);
         if (gsel >= 0 && gsel != gidx) {
             const std::string target = gnames[(size_t)gsel];
             post_emu_action(id, "已受理：设置 GPU…",

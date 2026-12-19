@@ -685,7 +685,7 @@ public:
                 timeout_ms = 60000 + wait_s * 1000;
             }
         }
-        // 启动/连接失败自动重试：第一次失败后按 1s/2s 退避最多重试 2 次，总耗时不超过
+        // 启动/连接失败自动重试：失败后立即重试（不退避）最多 2 次，总耗时不超过
         // 原有连接超时预算；明确的配置/身份/权限错误不重试。
         const StartupRetryPolicy policy;
         const ULONGLONG deadline = GetTickCount64() + (ULONGLONG)timeout_ms;
@@ -696,9 +696,8 @@ public:
                 util::trace("[exec] connect attempt " + std::to_string(attempt) + "/"
                             + std::to_string(policy.max_attempts) + " failed " + id + ": " + last_why);
                 if (attempt >= policy.max_attempts) break;
-                const int delay = startup_retry_delay_ms(attempt, policy);
-                if ((int64_t)deadline - (int64_t)GetTickCount64() <= delay + 500) break;
-                Sleep(delay);
+                if ((int64_t)deadline - (int64_t)GetTickCount64() <= 500) break;
+                // 启动失败不退避：立即重试。
                 continue;
             }
             ExecutorEntry latest;
@@ -723,9 +722,8 @@ public:
             util::trace("[exec] connect attempt " + std::to_string(attempt) + "/"
                         + std::to_string(policy.max_attempts) + " failed " + id + ": " + why);
             if (startup_error_permanent(why) || attempt >= policy.max_attempts) break;
-            const int delay = startup_retry_delay_ms(attempt, policy);
-            if ((int64_t)deadline - (int64_t)GetTickCount64() <= delay + 500) break;
-            Sleep(delay);
+            if ((int64_t)deadline - (int64_t)GetTickCount64() <= 500) break;
+            // 启动失败不退避：立即重试。
         }
         util::trace("[exec] connect failed " + id + ": " + last_why);
         return false;

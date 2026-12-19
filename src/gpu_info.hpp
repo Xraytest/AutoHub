@@ -215,5 +215,31 @@ inline bool resolve(const std::string& spec_raw, std::string& device_name,
     return false;
 }
 
+// Intel 显卡识别（vendor 0x8086 或设备名含 Intel）。终末地（endfield/zmd）实例
+// 在 MuMu ANGLE/Vulkan 下使用 Intel 驱动启动会崩溃，因此该游戏禁用 Intel 选项。
+inline bool is_intel_gpu(const GpuDeviceInfo& dev) {
+    return dev.vendor_id == 0x8086u || ascii_lower(dev.name).find("intel") != std::string::npos;
+}
+
+inline bool is_intel_gpu_spec(const std::string& spec_raw) {
+    const std::string spec = util::trim_ascii(spec_raw);
+    if (spec.empty()) return false;
+    std::string name, err;
+    bool force_dedicated = true;
+    if (resolve(spec, name, force_dedicated, err) && !name.empty()) {
+        if (ascii_lower(name).find("intel") != std::string::npos) return true;
+        for (const auto& dev : devices(false)) if (dev.name == name) return is_intel_gpu(dev);
+    }
+    return ascii_lower(spec).find("intel") != std::string::npos;
+}
+
+inline bool game_forbids_intel_gpu(const std::string& game) {
+    return game == "endfield" || game == "zmd";
+}
+
+inline bool intel_gpu_forbidden(const std::string& game, const std::string& spec) {
+    return game_forbids_intel_gpu(game) && is_intel_gpu_spec(spec);
+}
+
 } // namespace gpu_info
 } // namespace hub

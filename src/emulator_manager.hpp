@@ -605,6 +605,10 @@ public:
         std::lock_guard<std::mutex> guard(mtx_);
         EmulatorInstance row;
         if (!current_locked(id, row, err)) return false;
+        if (gpu_info::intel_gpu_forbidden(row.game, target)) {
+            err = "终末地实例不支持 Intel 显卡（MuMu ANGLE/Vulkan 兼容性限制），请选择自动或其他 GPU";
+            return false;
+        }
         if (row.gpu == target) return true;
         auto next = instances_;
         for (auto& item : next) {
@@ -988,6 +992,10 @@ private:
             }
             if (!core.installed() || !open_vm(row, core, false, err)) {
                 if (err.empty()) err = "MuMu Core 未部署";
+                return false;
+            }
+            if (gpu_info::intel_gpu_forbidden(row.game, row.gpu)) {
+                err = "终末地实例不支持 Intel 显卡（MuMu ANGLE/Vulkan 兼容性限制），请先在模拟器页把模拟 GPU 改为自动选择或其他 GPU";
                 return false;
             }
             core.gpu_preference = row.gpu;

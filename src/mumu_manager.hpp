@@ -365,7 +365,7 @@ public:
         return !remove_registration || run(manage, "unregistervm " + uuid, err);
     }
     // 启动失败自动重试：对瞬态失败（VM 启动中断/ADB 未就绪等）在有界时间预算内
-    // 重试最多 3 次，退避 1s/2s；配置/身份/GPU 不存在等永久错误立即返回。
+    // 最多尝试 3 次，不等待不退避（失败后立即重试）；配置/身份/GPU 不存在等永久错误立即返回。
     bool start(int seconds, std::string& err, bool allow_start = true) {
         const StartupRetryPolicy policy;
         const ULONGLONG total_ms = (ULONGLONG)(std::max)(seconds, 1) * 1000ULL;
@@ -391,9 +391,8 @@ public:
                         + std::to_string(policy.max_attempts) + " failed ("
                         + std::to_string(GetTickCount64() - t0) + "ms): " + e);
             if (startup_error_permanent(e) || !allow_start || attempt >= policy.max_attempts) break;
-            const int delay = startup_retry_delay_ms(attempt, policy);
-            if ((int64_t)deadline - (int64_t)GetTickCount64() <= delay + 500) break;
-            Sleep(delay);
+            if ((int64_t)deadline - (int64_t)GetTickCount64() <= 500) break;
+            // 启动失败不退避：立即进行下一次尝试。
         }
         err = last;
         return false;

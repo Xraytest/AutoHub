@@ -162,6 +162,26 @@ def run_suite(sandbox, exe):
         check("未知 GPU 拒绝后登记不变", emulators.read_bytes() == before_gpu)
     else:
         rejected("无可选 GPU 时指定设备名失败", ("gpu", "emu-test1", "integrated"), 1, "GPU_FAILED")
+    intel_gpu = next((g for g in gpu_list if g.get("vendor_id") == 0x8086 or
+                      "intel" in g.get("name", "").lower()), None)
+    if intel_gpu:
+        original_gpu_bytes = emulators.read_bytes()
+        zmd_rows = json.loads(original_gpu_bytes)["emulators"]
+        zmd_rows.append(dict(zmd_rows[0], id="emu-zmd", index=5, port=16489,
+                             name="ZMD_TEST", game="endfield", gpu="",
+                             vm_uuid="32cf5453-8918-4dd2-8a61-0a1c6de0cf77"))
+        emulators.write_text(json.dumps({"emulators": zmd_rows}, ensure_ascii=False), encoding="utf-8")
+        before_zmd = emulators.read_bytes()
+        rejected("终末地实例禁用 Intel 显卡选项", ("gpu", "emu-zmd", intel_gpu["name"]), 1,
+                 "终末地实例不支持 Intel")
+        check("终末地 Intel 选项拒绝后登记不变", emulators.read_bytes() == before_zmd)
+        if intel_gpu.get("type") == 1:
+            rejected("终末地实例禁用 integrated(Intel) 别名", ("gpu", "emu-zmd", "integrated"), 1,
+                     "终末地实例不支持 Intel")
+        rc_za, out_za, err_za = cli("gpu", "emu-zmd", "auto")
+        check("终末地实例 GPU auto 可用", rc_za == 0 and "GPU_SET" in out_za,
+              (out_za + err_za).strip())
+        emulators.write_bytes(original_gpu_bytes)
     rc_auto, _, _ = cli("gpu", "emu-test1", "auto")
     check("GPU 恢复 auto 不影响后续删除测试", rc_auto == 0)
 

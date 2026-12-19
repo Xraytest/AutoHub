@@ -5,9 +5,6 @@ int main() {
     using namespace hub;
     StartupRetryPolicy p;
     assert(p.max_attempts == 3);
-    assert(startup_retry_delay_ms(1, p) == 1000);
-    assert(startup_retry_delay_ms(2, p) == 2000);
-    assert(startup_retry_delay_ms(5, p) == 4000);
     assert(startup_error_permanent("VM identity changed before start"));
     assert(startup_error_permanent("模拟器管理操作正在进行"));
     assert(startup_error_permanent("未找到指定 GPU: Intel"));
