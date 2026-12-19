@@ -315,6 +315,8 @@ public:
         err.clear();
         EmulatorInstance row;
         if (!get(id, row)) return fail(err, "模拟器实例不存在: " + id);
+        if (!row.base_image_id.empty())
+            return fail(err, "克隆实例不能直接冻结为基础镜像；请使用独立创建/干净实例作为基础镜像");
         if (!row.frozen) {
             MumuCore core;
             if (core.installed() && util::dir_exists(vm_dir(row.index))) {
@@ -322,6 +324,9 @@ public:
                 if (!stop(id, serr)) return fail(err, "冻结前停止模拟器失败: " + serr);
             }
         }
+        std::string attr_err;
+        if (!set_base_disks_readonly(row.index, true, attr_err))
+            return fail(err, attr_err);
         auto tx = registry_lock(15000);
         if (!tx.acquired) return fail(err, "模拟器管理操作正在进行");
         std::lock_guard<std::mutex> guard(mtx_);
@@ -347,6 +352,10 @@ public:
         std::lock_guard<std::mutex> guard(mtx_);
         EmulatorInstance row;
         if (!current_locked(id, row, err)) return false;
+        for (const auto& other : instances_) {
+            if (other.id != id && other.base_image_id == id)
+                return fail(err, "存在基于该基础镜像创建的模拟器副本，不能解冻；请先删除副本");
+        }
         if (!row.is_base && !row.frozen) return true;
         auto next = instances_;
         for (auto& item : next) {
@@ -358,6 +367,30 @@ public:
         }
         if (!persist(next, err)) return false;
         instances_.swap(next);
+        std::string attr_err;
+        if (!set_base_disks_readonly(row.index, false, attr_err)) return fail(err, attr_err);
+        return true;
+    }
+
+    // 冻结基础镜像时把 data.vdi/ota.vdi 设为只读（父盘不可被改写，克隆共享安全）；
+    // 解冻时恢复可写。测试夹具无 VM 文件时跳过。
+    bool set_base_disks_readonly(int index, bool on, std::string& err) const {
+        err.clear();
+        for (const char* name : { "data.vdi", "ota.vdi" }) {
+            const std::string path = vm_dir(index) + "\\" + name;
+            const std::wstring wpath = util::utf8_to_wide(path);
+            DWORD a = GetFileAttributesW(wpath.c_str());
+            if (a == INVALID_FILE_ATTRIBUTES) {
+                if (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND) continue;
+                err = "无法检查基础镜像磁盘属性: " + path;
+                return false;
+            }
+            const DWORD next = on ? (a | FILE_ATTRIBUTE_READONLY) : (a & ~FILE_ATTRIBUTE_READONLY);
+            if (!SetFileAttributesW(wpath.c_str(), next ? next : FILE_ATTRIBUTE_NORMAL)) {
+                err = "无法设置基础镜像磁盘只读属性: " + path;
+                return false;
+            }
+        }
         return true;
     }
 
