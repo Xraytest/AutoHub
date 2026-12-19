@@ -286,7 +286,9 @@ inline bool deploy(std::string& err) {
 
 // Precondition: the caller has successfully deployed the runtime under its registry lock.
 // This function creates a VM only; it never installs or repairs runtime files.
-inline bool create(int index, int width, int height, std::string& err) {
+// base_vm_dir 非空时从冻结基础镜像的 VM 目录复制 data.vdi/ota.vdi（克隆），否则从原厂模板创建。
+inline bool create(int index, int width, int height, std::string& err,
+                   const std::string& base_vm_dir = {}) {
     using namespace detail;
     err.clear();
     if (index < 0 || index > 255 || width < 1 || width > 8192 || height < 1 || height > 8192) {
@@ -310,9 +312,20 @@ inline bool create(int index, int width, int height, std::string& err) {
             mac += hex[mac_id.Data4[i] & 15];
         }
         Stage s(dst);
-        copy_writable_vdi(r / L"templates" / L"data.vdi", s, L"data.vdi");
-        copy_writable_vdi(r / L"templates" / L"ota.vdi", s, L"ota.vdi");
-        templates_check(s.path);
+        if (base_vm_dir.empty()) {
+            copy_writable_vdi(r / L"templates" / L"data.vdi", s, L"data.vdi");
+            copy_writable_vdi(r / L"templates" / L"ota.vdi", s, L"ota.vdi");
+            templates_check(s.path);
+        } else {
+            const fs::path base_dir = fs::u8path(base_vm_dir);
+            require_file(base_dir / L"data.vdi");
+            require_file(base_dir / L"ota.vdi");
+            copy_writable_vdi(base_dir / L"data.vdi", s, L"data.vdi");
+            copy_writable_vdi(base_dir / L"ota.vdi", s, L"ota.vdi");
+            // 基础镜像盘必须是独立 VDI（vdi_uuid 校验 standalone/无 parent）；克隆不得共享可写盘。
+            vdi_uuid(s.path / L"data.vdi");
+            vdi_uuid(s.path / L"ota.vdi");
+        }
         vdi_uuid(s.path / L"data.vdi", &data);
         vdi_uuid(s.path / L"ota.vdi", &ota);
         auto system_path = (r / L"system.vdi").generic_u8string();

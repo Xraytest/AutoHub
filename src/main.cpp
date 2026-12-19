@@ -227,10 +227,11 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
     if (cmd == "emulators") {
         const auto sub = cli_arg(args, 1, "status");
         if (sub == "help" || sub == "--help" || sub == "-h") {
-            printf("usage: MaaHub --cli emulators status|list|deploy|create|start|stop|restart|open|delete|install-apk|bind|gpu|gpus\n"
+            printf("usage: MaaHub --cli emulators status|list|deploy|create|start|stop|restart|open|delete|install-apk|bind|gpu|gpus|freeze|unfreeze\n"
                    "  deploy\n  create <endfield|arknights|starrail> <name>\n  delete <id> --confirm\n  bind <executor> <emulator|none|->\n"
                    "  gpu <emulator> <auto|integrated|dedicated|<GPU名称>>\n  gpus [--json]\n"
-                   "  open <emulator> [--wait 90]\n");
+                   "  open <emulator> [--wait 90]\n  freeze <emulator>（冻结为基础镜像并隐藏/解绑）\n  unfreeze <emulator>\n"
+                   "  status/list [--all] [--json]\n");
             return 0;
         }
         if (sub == "deploy" && args.size() != 2) {
@@ -259,6 +260,11 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
         }
         if (sub == "gpus" && args.size() > 2 && !(args.size() == 3 && args[2] == "--json")) {
             fprintf(stderr, "usage: MaaHub --cli emulators gpus [--json]\n");
+            return 2;
+        }
+        if ((sub == "freeze" || sub == "unfreeze") && (args.size() != 3 ||
+            util::trim_ascii(args[2]).empty() || args[2].rfind("--", 0) == 0)) {
+            fprintf(stderr, "usage: MaaHub --cli emulators %s <emulator>\n", sub.c_str());
             return 2;
         }
     }
@@ -389,6 +395,12 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
             em.refresh_status();
             EmulatorRuntimeStatus rt = em.runtime_status();
             auto list = em.list();
+            const bool show_all = has_flag("--all");
+            if (!show_all) {
+                list.erase(std::remove_if(list.begin(), list.end(), [](const EmulatorInstance& inst) {
+                    return inst.is_base || inst.frozen;
+                }), list.end());
+            }
             if (has_flag("--json")) {
                 mj::Value out = mj::Value::object();
                 out.set("runtime", rt.to_json());
@@ -401,11 +413,12 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
             printf("RUNTIME root=%s adb_ready=%d core_ready=%d mode=mumu-core\n",
                    rt.root.c_str(), (int)rt.adb_ready, (int)rt.core_ready);
             for (const auto& inst : list) {
-                printf("%s\t%s\tstate=%s\tadb=%s\tonline=%d\tindex=%d\tgame=%s\tgpu=%s\t%dx%d\n",
+                printf("%s\t%s\tstate=%s\tadb=%s\tonline=%d\tindex=%d\tgame=%s\tgpu=%s\t%dx%d%s\n",
                        inst.id.c_str(), inst.name.c_str(), inst.state.c_str(),
                        inst.adb_serial().c_str(), (int)inst.adb_online, inst.index,
                        inst.game.empty() ? "-" : inst.game.c_str(),
-                       inst.gpu.empty() ? "auto" : inst.gpu.c_str(), inst.width, inst.height);
+                       inst.gpu.empty() ? "auto" : inst.gpu.c_str(), inst.width, inst.height,
+                       (show_all && (inst.is_base || inst.frozen)) ? "\tfrozen=1" : "");
             }
             printf("instances=%zu\n", list.size());
             return 0;
@@ -486,6 +499,33 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
             }
             printf("OPEN_TIMEOUT\n");
             return 1;
+        }
+        if (sub == "freeze" || sub == "unfreeze") {
+            std::string key = cli_arg(args, 2);
+            EmulatorInstance inst;
+            if (!em.find_by_key(key, inst)) {
+                printf("emulator not found: %s\n", key.c_str());
+                return 1;
+            }
+            std::string err;
+            if (sub == "freeze") {
+                if (!em.freeze(inst.id, err)) {
+                    fprintf(stderr, "FREEZE_FAILED %s\n", err.c_str());
+                    return 1;
+                }
+                std::string berr;
+                hub.set_emulator_binding(inst.id, "", berr);
+                em.get(inst.id, inst);
+                printf("FROZEN id=%s name=%s\n", inst.id.c_str(), inst.name.c_str());
+            } else {
+                if (!em.unfreeze(inst.id, err)) {
+                    fprintf(stderr, "UNFREEZE_FAILED %s\n", err.c_str());
+                    return 1;
+                }
+                em.get(inst.id, inst);
+                printf("UNFROZEN id=%s name=%s\n", inst.id.c_str(), inst.name.c_str());
+            }
+            return 0;
         }
         if (sub == "stop") {
             std::string key = cli_arg(args, 2);

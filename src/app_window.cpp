@@ -1435,6 +1435,7 @@ void MaaHubWindow::open_edit_executor(const std::string& id) {
         int eidx = 1;
         if (auto* ems = snap_.find("emulators"); ems && ems->is_array()) {
             for (auto& x : ems->items()) {
+                if (x.get_bool("is_base", false) || x.get_bool("frozen", false)) continue;
                 std::string eid = x.get_str("id", "");
                 if (eid.empty()) continue;
                 edit_emu_ids_.push_back(eid);
@@ -8204,7 +8205,12 @@ void MaaHubWindow::page_emulators(RECT content) {
     gui_.panel(panel, L"📱 自托管模拟器实例");
 
     std::vector<mj::Value> emus;
-    if (auto* arr = snap.find("emulators"); arr && arr->is_array()) emus = arr->items();
+    if (auto* arr = snap.find("emulators"); arr && arr->is_array()) {
+        for (auto& em : arr->items()) {
+            if (em.get_bool("is_base", false) || em.get_bool("frozen", false)) continue;  // 基础镜像不显示在托管列表
+            emus.push_back(em);
+        }
+    }
     std::vector<mj::Value> execs;
     if (auto* arr = snap.find("executors"); arr && arr->is_array()) execs = arr->items();
     std::vector<mj::Value> gpus;
@@ -8505,7 +8511,9 @@ bool MaaHubWindow::queue_emu_management(bool create, std::string game, std::stri
             if (create) {
                 EmulatorInstance instance;
                 if (manager.create(game, name, instance, err)) {
-                    message = "已创建 " + instance.name + "，请自行安装游戏。";
+                    message = (!instance.base_image_id.empty()
+                               ? "已基于基础镜像创建 " + instance.name + "，请自行安装/登录游戏。"
+                               : "已创建 " + instance.name + "，请自行安装游戏。");
                 } else {
                     message = failure + err;
                 }
@@ -8565,12 +8573,24 @@ void MaaHubWindow::draw_emu_management_overlay(RECT client) {
         }
         int suffix = 1;
         while (names.count(prefix + "-" + std::to_string(suffix))) ++suffix;
+        bool has_base = false;
+        {
+            std::lock_guard<std::mutex> lk(snap_mtx_);
+            if (const auto* entries = snap_.find("emulators"); entries && entries->is_array()) {
+                for (const auto& entry : entries->items()) {
+                    if (entry.get_bool("is_base", false) && entry.get_bool("frozen", false) &&
+                        entry.get_str("game", "") == key) { has_base = true; break; }
+                }
+            }
+        }
         const std::string suggested = prefix + "-" + std::to_string(suffix);
         const std::wstring hint = L"留空使用 " + gui::widen(suggested);
         gui_.text(x + 16, y + 85, L"实例名称", gui_.theme.dim, gui_.font_small);
         gui_.text_input("newemu-name", { x + 86, y + 79, card.right - 16, y + 106 },
                         new_emu_name_, hint.c_str());
-        gui_.text(x + 16, y + 116, L"创建纯净的独立 Android 实例，不含游戏，请自行安装。",
+        gui_.text(x + 16, y + 116,
+                  has_base ? L"基于已冻结的基础镜像克隆（独立副本，请自行安装/登录游戏）。"
+                           : L"创建纯净的独立 Android 实例，不含游戏，请自行安装。",
                   gui_.theme.text, gui_.font_small);
         gui_.text(x + 16, y + 139, L"分辨率 " + std::to_wstring(preset->width) + L" × " +
                   std::to_wstring(preset->height) + L"；不自动绑定执行器。",

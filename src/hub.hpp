@@ -3693,7 +3693,17 @@ private:
             return false;
         }
         EmulatorInstance inst;
-        return emulators_->get_current(emu_id, inst, err);
+        if (!emulators_->get_current(emu_id, inst, err)) return false;
+        if (inst.is_base || inst.frozen) {
+            err = "基础镜像已冻结，不能被绑定或调用；请从基础镜像创建副本后再绑定";
+            return false;
+        }
+        const std::string base_id = emulators_->default_base_id(inst.game);
+        if (!base_id.empty() && inst.base_image_id.empty()) {
+            err = "只有基于基础镜像创建的模拟器才能被绑定执行器";
+            return false;
+        }
+        return true;
     }
 
     // 一次性提交：新配置整体写临时文件再原子替换，落盘成功后才改进程内状态。

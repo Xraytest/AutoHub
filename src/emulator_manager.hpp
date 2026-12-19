@@ -67,6 +67,9 @@ struct EmulatorInstance {
     int ram_mb = 4096;
     int disk_mb = 32768;
     bool headless = true;
+    bool is_base = false;           // 基础镜像（克隆源，冻结且不在托管列表显示）
+    bool frozen = false;            // 已冻结：不可启动/修改/删除/绑定
+    std::string base_image_id;      // 克隆来源的基础镜像 id；空=非克隆
     double created_at = 0;
 
     // 运行时（不持久化）
@@ -92,6 +95,9 @@ struct EmulatorInstance {
         v.set("ram_mb", (int64_t)ram_mb);
         v.set("disk_mb", (int64_t)disk_mb);
         v.set("headless", headless);
+        if (is_base) v.set("is_base", true);
+        if (frozen) v.set("frozen", true);
+        if (!base_image_id.empty()) v.set("base_image_id", base_image_id);
         v.set("image_tag", "mumu-core");
         v.set("adb_serial", adb_serial());
         v.set("created_at", created_at);
@@ -118,6 +124,9 @@ struct EmulatorInstance {
         e.ram_mb = (int)v.get_int("ram_mb", 4096);
         e.disk_mb = (int)v.get_int("disk_mb", 32768);
         e.headless = v.get_bool("headless", true);
+        e.is_base = v.get_bool("is_base", false);
+        e.frozen = v.get_bool("frozen", false);
+        e.base_image_id = v.get_str("base_image_id", "");
         if (const auto* created = v.find("created_at")) e.created_at = created->as_double();
         if (!v.find("index") && e.port >= 16484) e.index = e.port - 16484;
         return e;
@@ -258,7 +267,103 @@ public:
         return mumu_provision::deploy(err);
     }
 
+    // 冻结基础镜像 id（用于克隆）；game 非空时优先匹配同游戏基础镜像。
+    std::string default_base_id(const std::string& game = "") const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        for (const auto& x : instances_) {
+            if (x.is_base && x.frozen && (game.empty() || x.game == game)) return x.id;
+        }
+        return {};
+    }
+
+    // 创建实例：若该游戏已有冻结基础镜像则自动从基础镜像克隆；否则从原厂模板新建。
     bool create(const std::string& game, const std::string& name, EmulatorInstance& out, std::string& err) {
+        const std::string base_id = default_base_id(game);
+        if (!base_id.empty()) return clone_from(base_id, game, name, out, err);
+        return create_internal(game, name, "", "", out, err);
+    }
+
+    // 从冻结的基础镜像克隆新实例；只有克隆副本可被正常托管/执行器调用。
+    bool clone_from(const std::string& base_id, const std::string& game, const std::string& name,
+                    EmulatorInstance& out, std::string& err) {
+        err.clear();
+        EmulatorInstance base;
+        if (!get(base_id, base)) return fail(err, "基础镜像不存在: " + base_id);
+        if (!base.is_base || !base.frozen) return fail(err, "只能从已冻结的基础镜像克隆");
+        if (base.state == "running" || base.state == "starting")
+            return fail(err, "基础镜像正在运行，请先停止后再克隆");
+        MumuCore core;
+        std::string status;
+        if (open_vm(base, core, false, err) && core.state(status, err)) {
+            if (status == "running" || MumuCore::transitional_state(status))
+                return fail(err, "基础镜像正在运行，请先停止后再克隆");
+            if (status != "poweroff" && status != "unregistered" && status != "aborted")
+                return fail(err, "基础镜像状态不可克隆: " + status);
+        } else if (err.empty()) {
+            return fail(err, "无法检查基础镜像状态");
+        } else {
+            // 没有运行时（例如仅登记测试/已离线）也允许走 create_internal 校验目录；
+            // 真实克隆仍会由 mumu_provision::create 验证源盘存在。
+            err.clear();
+        }
+        const std::string target_game = game.empty() ? base.game : game;
+        return create_internal(target_game, name, vm_dir(base.index), base.id, out, err);
+    }
+
+    // 冻结为基础镜像：先停止 VM，再持久化 is_base+frozen；基础镜像不显示在托管列表且不可被调用。
+    bool freeze(const std::string& id, std::string& err) {
+        err.clear();
+        EmulatorInstance row;
+        if (!get(id, row)) return fail(err, "模拟器实例不存在: " + id);
+        if (!row.frozen) {
+            MumuCore core;
+            if (core.installed() && util::dir_exists(vm_dir(row.index))) {
+                std::string serr;
+                if (!stop(id, serr)) return fail(err, "冻结前停止模拟器失败: " + serr);
+            }
+        }
+        auto tx = registry_lock(15000);
+        if (!tx.acquired) return fail(err, "模拟器管理操作正在进行");
+        std::lock_guard<std::mutex> guard(mtx_);
+        if (!current_locked(id, row, err)) return false;
+        if (row.is_base && row.frozen) return true;
+        auto next = instances_;
+        for (auto& item : next) {
+            if (item.id == id) {
+                item.is_base = true;
+                item.frozen = true;
+                break;
+            }
+        }
+        if (!persist(next, err)) return false;
+        instances_.swap(next);
+        return true;
+    }
+
+    bool unfreeze(const std::string& id, std::string& err) {
+        err.clear();
+        auto tx = registry_lock(15000);
+        if (!tx.acquired) return fail(err, "模拟器管理操作正在进行");
+        std::lock_guard<std::mutex> guard(mtx_);
+        EmulatorInstance row;
+        if (!current_locked(id, row, err)) return false;
+        if (!row.is_base && !row.frozen) return true;
+        auto next = instances_;
+        for (auto& item : next) {
+            if (item.id == id) {
+                item.is_base = false;
+                item.frozen = false;
+                break;
+            }
+        }
+        if (!persist(next, err)) return false;
+        instances_.swap(next);
+        return true;
+    }
+
+    bool create_internal(const std::string& game, const std::string& name,
+                         const std::string& base_vm_dir, const std::string& base_image_id,
+                         EmulatorInstance& out, std::string& err) {
         err.clear();
         const auto* preset = find_game_preset(game);
         if (!preset) return fail(err, "未知游戏预设: " + game);
@@ -311,8 +416,9 @@ public:
         row.height = preset->height;
         row.ram_mb = 5120;
         row.dpi = 280;
+        row.base_image_id = base_image_id;
         row.created_at = util::now_sec();
-        if (!mumu_provision::create(index, row.width, row.height, err)) return false;
+        if (!mumu_provision::create(index, row.width, row.height, err, base_vm_dir)) return false;
         if (!open_vm(row, core, true, err)) {
             err += "; 未登记新实例，目录保留供检查: " + vm_dir(index);
             return false;
@@ -353,7 +459,17 @@ public:
         return true;
     }
 
+    bool reject_if_frozen(const std::string& id, std::string& err, const char* action) const {
+        EmulatorInstance row;
+        if (get(id, row) && (row.frozen || row.is_base)) {
+            err = std::string("基础镜像已冻结，不能") + action;
+            return true;
+        }
+        return false;
+    }
+
     bool start(const std::string& id, std::string& err, int timeout_sec = 120) {
+        if (reject_if_frozen(id, err, "启动")) return false;
         return lifecycle(id, err, [timeout_sec](MumuCore& core, std::string& why) {
             return core.start(std::clamp(timeout_sec, 1, 300), why, true);
         });
@@ -364,6 +480,7 @@ public:
     }
 
     bool restart(const std::string& id, std::string& err, int timeout_sec = 120) {
+        if (reject_if_frozen(id, err, "重启")) return false;
         return lifecycle(id, err, [timeout_sec](MumuCore& core, std::string& why) {
             if (!core.prepare_gpu(why)) return false;
             return core.stop(why) && core.start(std::clamp(timeout_sec, 1, 300), why, true);
@@ -380,6 +497,7 @@ public:
         err.clear();
         EmulatorInstance row;
         if (!get(id, row)) { err = "模拟器实例不存在"; return false; }
+        if (row.frozen || row.is_base) { err = "基础镜像已冻结，不能打开游戏"; return false; }
         const auto* preset = find_game_preset(row.game);
         if (!preset || preset->package.empty()) { err = "当前实例未配置游戏预设"; return false; }
         const std::string pkg = preset->package;
@@ -587,6 +705,7 @@ private:
 
 public:
     bool wait_boot(const std::string& id, int timeout_sec, std::string& err) {
+        if (reject_if_frozen(id, err, "等待启动")) return false;
         return lifecycle(id, err, [timeout_sec](MumuCore& core, std::string& why) {
             return core.start(std::clamp(timeout_sec, 1, 300), why, false);
         });
@@ -607,6 +726,7 @@ public:
         std::lock_guard<std::mutex> guard(mtx_);
         EmulatorInstance row;
         if (!current_locked(id, row, err)) return false;
+        if (row.frozen || row.is_base) return fail(err, "基础镜像已冻结，不能修改 GPU");
         if (gpu_info::intel_gpu_forbidden(row.game, target)) {
             err = "终末地实例不支持 Intel 显卡（MuMu ANGLE/Vulkan 兼容性限制），请选择自动或其他 GPU";
             return false;
@@ -628,6 +748,7 @@ public:
         err.clear();
         EmulatorInstance inst;
         if (!get(id, inst)) { err = "模拟器实例不存在: " + id; return false; }
+        if (inst.frozen || inst.is_base) { err = "基础镜像已冻结，不能安装 APK"; return false; }
         if (!util::file_exists(apk_path)) { err = "安装包不存在: " + apk_path; return false; }
         std::string out;
         const std::wstring cmd = L"\"" + util::utf8_to_wide(adb_path()) + L"\" -s "
@@ -647,6 +768,11 @@ public:
         std::lock_guard<std::mutex> guard(mtx_);
         EmulatorInstance row;
         if (!current_locked(id, row, err)) return false;
+        if (row.frozen || row.is_base) return fail(err, "基础镜像已冻结，请先解冻后再删除");
+        for (const auto& other : instances_) {
+            if (other.id != id && other.base_image_id == id)
+                return fail(err, "存在基于该基础镜像创建的模拟器，不能删除基础镜像");
+        }
         if (row.vm_uuid.empty()) return fail(err, "旧登记未绑定 VM UUID，不能安全删除");
         MumuCore core;
         if (!open_vm(row, core, true, err)) return false;
@@ -699,6 +825,12 @@ public:
 
         bool tried = false;
         for (auto& item : snap) {
+            if (item.frozen || item.is_base) {
+                item.state = "stopped";
+                item.adb_online = false;
+                item.last_error.clear();
+                continue;
+            }
             MumuCore core;
             std::string status, why;
             item.adb_online = false;
@@ -898,9 +1030,14 @@ private:
             const auto* name = value.find("name");
             const auto* game = value.find("game");
             const auto* gpu = value.find("gpu");
+            const auto* is_base = value.find("is_base");
+            const auto* frozen = value.find("frozen");
+            const auto* base_image = value.find("base_image_id");
             if (!port || !port->is_int() || port->as_int() < kPortBase || port->as_int() >= kPortBase + kMaxInstances ||
                 (index && (!index->is_int() || index->as_int() != port->as_int() - kPortBase)) ||
                 (name && !name->is_string()) || (game && !game->is_string()) || (uuid && !uuid->is_string()) ||
+                (is_base && !is_base->is_bool()) || (frozen && !frozen->is_bool()) ||
+                (base_image && !base_image->is_string()) ||
                 (gpu && (!gpu->is_string() || !gpu_info::safe_device_name(gpu->as_string()) &&
                         !gpu->as_string().empty())))
                 return fail(err, "模拟器登记包含无效索引、端口或字段");
