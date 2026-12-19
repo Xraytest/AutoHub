@@ -1185,14 +1185,15 @@ void MaaHubWindow::draw_top_tabs(RECT r) {
 
     std::string cur_kind = kind_of(selected_exec_);
     const bool is_end = (cur_kind == "maaend");
-    if (is_end && (page_ == "copilot" || page_ == "toolbox")) {
+    const bool is_src = (cur_kind == "src");
+    if ((is_end || is_src) && (page_ == "copilot" || page_ == "toolbox")) {
         page_ = "executor";
     }
 
     struct Tab { const char* page; const wchar_t* label; };
     std::vector<Tab> tabs;
     tabs.push_back({ "executor",  L"\u4e00\u952e\u957f\u8349" });
-    if (!is_end) {
+    if (!is_end && !is_src) {
         tabs.push_back({ "copilot",   L"\u81ea\u52a8\u6218\u6597" });
         tabs.push_back({ "toolbox",   L"\u5c0f\u5de5\u5177" });
     }
@@ -1357,7 +1358,7 @@ void MaaHubWindow::draw_executor_list(RECT r) {
                           sel ? gui_.theme.accent_text : gui_.theme.text, gui_.font_small);
         if (hov && gui_.input().pressed) {
             selected_exec_ = e.id;
-            if (e.kind == "maaend" || (page_ != "copilot" && page_ != "toolbox")) {
+            if (e.kind == "maaend" || e.kind == "src" || (page_ != "copilot" && page_ != "toolbox")) {
                 page_ = "executor";
             }
         }
@@ -1385,7 +1386,7 @@ void MaaHubWindow::draw_new_exec_overlay() {
     gui_.text(card.left + 16, y + 4, L"类型", gui_.theme.dim, gui_.font_small);
     RECT kind_r{ card.left + 64, y, card.right - 16, y + 24 };
     int k = gui_.option_strip("newexec-kind", kind_r,
-                              { L"MAA 官服", L"MaaEnd 终末地" }, new_kind_);
+                              { L"MAA 官服", L"MaaEnd 终末地", L"星穹铁道 SRC" }, new_kind_);
     if (k >= 0) new_kind_ = k;
     y += 32;
 
@@ -1444,7 +1445,7 @@ void MaaHubWindow::open_edit_executor(const std::string& id) {
             }
         }
     }
-    if (e.kind == "maa") {
+    if (e.kind == "maa" || e.kind == "src") {
         edit_conn_adb_ = e.connect.get_str("adb_path", "");
         edit_conn_addr_ = e.connect.get_str("address", "");
         edit_conn_cfg_ = e.connect.get_str("config", "General");
@@ -1515,12 +1516,14 @@ void MaaHubWindow::draw_edit_exec_overlay() {
     RECT cl = logical_client_rect();
     gui_.scrim(cl);
 
-    const int W = 400, H = (edit_exec_kind_ == "maa") ? 328 : 260;
+    const bool edit_src = (edit_exec_kind_ == "src");
+    const int W = 400, H = (edit_exec_kind_ == "maa") ? 328 : (edit_src ? 264 : 260);
     RECT card{ (cl.right - W) / 2, (cl.bottom - H) / 2, (cl.right + W) / 2, (cl.bottom + H) / 2 };
     gui_.round_rect(card, gui_.theme.panel, gui_.theme.border, 6);
     std::wstring hdr = edit_exec_kind_ == "maa"
         ? L"\u7f16\u8f91\u6267\u884c\u5668 (MAA)"
-        : L"\u7f16\u8f91\u6267\u884c\u5668 (MaaEnd)";
+        : (edit_src ? L"\u7f16\u8f91\u6267\u884c\u5668 (StarRailCopilot)"
+                    : L"\u7f16\u8f91\u6267\u884c\u5668 (MaaEnd)");
     gui_.text(card.left + 16, card.top + 14, hdr, gui_.theme.text, gui_.font_title);
 
     int y = card.top + 46;
@@ -1533,7 +1536,7 @@ void MaaHubWindow::draw_edit_exec_overlay() {
     gui_.fill({ lx, y, rw, y + 1 }, gui_.theme.border);
     y += 10;
 
-    if (edit_exec_kind_ == "maa") {
+    if (edit_exec_kind_ == "maa" || edit_src) {
         // 选项来自打开弹窗时冻结的 id+标签对，和保存时提交的 id 同源，不会错位
         std::vector<std::wstring> emu_opts{ L"\u4e0d\u7ed1\u5b9a\uff08\u624b\u52a8\u914d\u7f6e\uff09" };
         for (const auto& lb : edit_emu_labels_) emu_opts.push_back(lb);
@@ -1552,13 +1555,15 @@ void MaaHubWindow::draw_edit_exec_overlay() {
         gui_.text(lx, y + 4, L"\u8fde\u63a5\u5730\u5740", gui_.theme.dim, gui_.font_small);
         gui_.text_input("editexec-addr", { rx, y, rw, y + 24 }, edit_conn_addr_, L"127.0.0.1:16384");
         y += 32;
-        gui_.text(lx, y + 4, L"\u914d\u7f6e\u6a21\u677f", gui_.theme.dim, gui_.font_small);
-        gui_.text_input("editexec-cfg", { rx, y, rw, y + 24 }, edit_conn_cfg_, L"General / MuMuEmulator12");
-        y += 32;
-        gui_.text(lx, y + 4, L"\u89e6\u63a7\u6a21\u5f0f", gui_.theme.dim, gui_.font_small);
-        int tp = gui_.combo("editexec-touch", { rx, y, rw, y + 24 },
-                            { L"maatouch", L"minitouch", L"adb" }, edit_conn_touch_);
-        if (tp >= 0) edit_conn_touch_ = tp;
+        if (!edit_src) {
+            gui_.text(lx, y + 4, L"\u914d\u7f6e\u6a21\u677f", gui_.theme.dim, gui_.font_small);
+            gui_.text_input("editexec-cfg", { rx, y, rw, y + 24 }, edit_conn_cfg_, L"General / MuMuEmulator12");
+            y += 32;
+            gui_.text(lx, y + 4, L"\u89e6\u63a7\u6a21\u5f0f", gui_.theme.dim, gui_.font_small);
+            int tp = gui_.combo("editexec-touch", { rx, y, rw, y + 24 },
+                                { L"maatouch", L"minitouch", L"adb" }, edit_conn_touch_);
+            if (tp >= 0) edit_conn_touch_ = tp;
+        }
     } else {
         gui_.text(lx, y + 4, L"\u622a\u56fe\u65b9\u5f0f", gui_.theme.dim, gui_.font_small);
         int sp = gui_.combo("editexec-sc", { rx, y, rw, y + 24 },
@@ -1656,6 +1661,27 @@ std::string MaaHubWindow::task_type_name(const std::string& key) {
 // MAA 官方任务显示名（取自 MaaWpfGui/Res/Localizations/zh-cn.xaml 的 TaskQueue.Task.*）
 std::wstring MaaHubWindow::display_name(const std::string& kind, std::string task) {
     task = task_type_name(task);
+    if (kind == "src") {
+        static const std::map<std::string, std::wstring> kSrcNames = {
+            { "Dungeon", L"每日副本（刷开拓力）" },
+            { "Ornament", L"历战余响 / 内圈遗器" },
+            { "DailyQuest", L"每日实训" },
+            { "BattlePass", L"无名勋礼" },
+            { "Assignment", L"委托派遣" },
+            { "DataUpdate", L"更新资源数据" },
+            { "Freebies", L"兑换码 / 支援奖励" },
+            { "Weekly", L"历战余响（每周）" },
+            { "Rogue", L"模拟宇宙" },
+            { "Daemon", L"后台守护" },
+            { "PlannerScan", L"养成规划扫描" },
+            { "Start", L"启动游戏" },
+            { "Stop", L"关闭游戏" },
+            { "Restart", L"重启游戏" },
+        };
+        auto it = kSrcNames.find(task);
+        if (it != kSrcNames.end()) return it->second;
+        return gui::widen(task);
+    }
     if (kind == "maa") {
         if (task == "StartUp") return L"\u5f00\u59cb\u5524\u9192";
         if (task == "CloseDown") return L"\u5173\u95ed\u6e38\u620f";
@@ -1792,7 +1818,7 @@ void MaaHubWindow::draw_add_task_overlay(RECT area, const std::string& id,
     const int list_content_r = list_r.right - 10;   // 右侧留给滚动条，＋ 按钮与分组计数不压滑块
     const int row_h = 28;
     const int group_h = 26;
-    const bool grouped = kind == "maaend";
+    const bool grouped = kind == "maaend" || kind == "src";
     const std::vector<mj::Value> groups = grouped ? task_groups_of(id) : std::vector<mj::Value>{};
     std::vector<int> idxs;
     for (int i = 0; i < (int)all.size(); ++i) {
@@ -1912,21 +1938,25 @@ void MaaHubWindow::draw_post_action(RECT area, const std::string& id) {
         return v ? v->as_bool() : false;
     };
 
-    const bool is_end = (kind_of(id) == "maaend");
+    const std::string pa_kind = kind_of(id);
+    const bool is_end = (pa_kind == "maaend");
+    const bool is_src = (pa_kind == "src");
+    const bool hide_maa_only = is_end || is_src;
     int y = card.top + 70;
     const int row_h = 30;
     struct Item { const char* key; const wchar_t* label; const wchar_t* tip; bool maa_only; };
     const Item items[] = {
         { "back_to_android_home", L"\u8fd4\u56de \u6a21\u62df\u5668 \u4e3b\u5c4f\u5e55", nullptr, true },
         { "exit_arknights",
-          is_end ? L"\u9000\u51fa \u7ec8\u672b\u5730" : L"\u9000\u51fa \u660e\u65e5\u65b9\u821f",
+          is_src ? L"\u9000\u51fa \u661f\u7a79\u94c1\u9053"
+                 : (is_end ? L"\u9000\u51fa \u7ec8\u672b\u5730" : L"\u9000\u51fa \u660e\u65e5\u65b9\u821f"),
           nullptr, false },
         { "exit_emulator",        L"\u9000\u51fa \u6a21\u62df\u5668", nullptr, true },
         { "exit_self",
-          is_end ? L"\u9000\u51fa MaaHub" : L"\u9000\u51fa MAA",
+          (is_end || is_src) ? L"\u9000\u51fa MaaHub" : L"\u9000\u51fa MAA",
           nullptr, false },
         { "lock_screen",          L"\u9501\u5c4f",
-          is_end
+          hide_maa_only
               ? L"\u52fe\u9009\u540e\uff0c\u4ec5\u5f53\u6ca1\u6709\u5176\u4ed6\u5b9e\u4f8b\u8fd0\u884c\u65f6\u624d\u4f1a\u6267\u884c"
               : L"\u52fe\u9009\u540e\uff0c\u4ec5\u5f53\u6ca1\u6709\u5176\u4ed6 MAA \u5b9e\u4f8b\u8fd0\u884c\u65f6\u624d\u4f1a\u6267\u884c",
           false },
@@ -1947,11 +1977,11 @@ void MaaHubWindow::draw_post_action(RECT area, const std::string& id) {
     const int pa_content_r = pa_list.right - 10;   // 右侧滚动条槽，行与说明不压滑块
     int pa_content_h = 20;                         // 上下留白；按实际显示的条目计算，End 变体不再多滚 60px
     for (auto& it : items)
-        if (!(is_end && it.maa_only)) pa_content_h += row_h + (it.tip ? 16 : 0);
+        if (!(hide_maa_only && it.maa_only)) pa_content_h += row_h + (it.tip ? 16 : 0);
     gui_.begin_scroll(pa_list, pa_content_h, scroll_["post-action"]);
     y = pa_list.top - (int)scroll_["post-action"];
     for (auto& it : items) {
-        if (is_end && it.maa_only) continue;
+        if (hide_maa_only && it.maa_only) continue;
         const int ih = row_h + (it.tip ? 16 : 0);
         // 整项放不下就停，避免把下一项复选框顶部切成 2px 弧线
         if (y + ih > pa_list.bottom) break;
@@ -2086,7 +2116,10 @@ void MaaHubWindow::draw_preset_overlay(RECT area, const std::string& id, bool bu
 
 // 完成后动作的人类可读描述（对应官方 PostActionSetting.ActionDescription）
 std::wstring MaaHubWindow::post_action_desc(const std::string& id) {
-    const bool is_end = (kind_of(id) == "maaend");
+    const std::string pa_kind = kind_of(id);
+    const bool is_end = (pa_kind == "maaend");
+    const bool is_src = (pa_kind == "src");
+    const bool hide_maa_only = is_end || is_src;
     mj::Value p;
     {
         std::lock_guard<std::mutex> lk(pa_mtx_);
@@ -2103,10 +2136,11 @@ std::wstring MaaHubWindow::post_action_desc(const std::string& id) {
         if (!out.empty()) out += L"\u3001";
         out += s;
     };
-    if (!is_end && on("back_to_android_home")) add(L"\u8fd4\u56de\u4e3b\u5c4f\u5e55");
-    if (on("exit_arknights")) add(is_end ? L"\u9000\u51fa\u7ec8\u672b\u5730" : L"\u9000\u51fa\u6e38\u620f");
-    if (!is_end && on("exit_emulator")) add(L"\u9000\u51fa\u6a21\u62df\u5668");
-    if (on("exit_self")) add(is_end ? L"\u9000\u51fa MaaHub" : L"\u9000\u51fa MAA");
+    if (!hide_maa_only && on("back_to_android_home")) add(L"\u8fd4\u56de\u4e3b\u5c4f\u5e55");
+    if (on("exit_arknights")) add(is_src ? L"\u9000\u51fa\u661f\u7a79\u94c1\u9053"
+                                        : (is_end ? L"\u9000\u51fa\u7ec8\u672b\u5730" : L"\u9000\u51fa\u6e38\u620f"));
+    if (!hide_maa_only && on("exit_emulator")) add(L"\u9000\u51fa\u6a21\u62df\u5668");
+    if (on("exit_self")) add((is_end || is_src) ? L"\u9000\u51fa MaaHub" : L"\u9000\u51fa MAA");
     if (on("lock_screen")) add(L"\u9501\u5c4f");
     if (on("sleep")) add(L"\u7761\u7720");
     if (on("hibernate")) add(L"\u4f11\u7720");
@@ -3209,7 +3243,8 @@ void MaaHubWindow::page_executor(RECT content) {
     RECT col2{ col1.right, frame.top, frame.right, frame.bottom };
     const bool connected = conn == "connected";
     const bool is_end = (kind == "maaend");
-    const bool show_reload = connected && !is_end;
+    const bool is_src = (kind == "src");
+    const bool show_reload = connected && !is_end && !is_src;
 
     // col0 的 Grid Margin="10"，行 = *（列表卡片）/ Auto（完成后）/ Auto（按钮组）
     int LEFT_CARD_W = COL_W - 20 < 210 ? COL_W - 20 : 210;   // 官方 Border Width=210
@@ -3274,11 +3309,11 @@ void MaaHubWindow::page_executor(RECT content) {
 
     // col1：任务设置。MAA 底部有「今日关卡小提示」；终末地 (MaaEnd) 无此概念，腾出完整列高。
     const int PANEL_W = COL_W - 10 < 220 ? COL_W - 10 : 220;
-    const bool has_adv = !is_end && task_has_advanced(task_type_name(sel_task)) && !sel_task.empty();
+    const bool has_adv = !is_end && !is_src && task_has_advanced(task_type_name(sel_task)) && !sel_task.empty();
     const int TG_H = has_adv ? 28 : 0;      // 仅 Fight 拆分常规/高级页
     std::vector<std::wstring> tip_lines;
     size_t activity_tip_begin = 0;
-    if (!is_end) {
+    if (!is_end && !is_src) {
         ensure_stage_catalog(id);
         const double now = util::now_sec();
         int wday = stage_catalog::game_day_of_week(now, stage_catalog_.server);
@@ -3299,14 +3334,14 @@ void MaaHubWindow::page_executor(RECT content) {
         }
     }
     const int SCROLL_GUTTER = 10;           // 右侧滚动条槽宽：内容与滑块之间留白，避免滑块压住控件
-    const int TIP_H = is_end ? 0 : (24 + (int)tip_lines.size() * 16);      // 终末地不显示「今日开放关卡」提示
+    const int TIP_H = (is_end || is_src) ? 0 : (24 + (int)tip_lines.size() * 16);      // 终末地 / 星铁不显示 MAA「今日开放关卡」提示
     int c1x = col1.left + (COL_W - (PANEL_W + 10)) / 2;
     if (c1x < col1.left + 2) c1x = col1.left + 2;
     if (c1x + PANEL_W > col1.right - 2) c1x = col1.right - 2 - PANEL_W;
     const int TG_TOP = col1.bottom - 10 - TIP_H - TG_H - (has_adv ? 6 : 0);
     const int TIP_TOP = col1.bottom - 10 - TIP_H;
     RECT right_col{ c1x, col1.top + 10, c1x + PANEL_W,
-                    has_adv ? (TG_TOP - 8) : (col1.bottom - 10 - (is_end ? 0 : TIP_H + 6)) };
+                    has_adv ? (TG_TOP - 8) : (col1.bottom - 10 - ((is_end || is_src) ? 0 : TIP_H + 6)) };
     // 未偏移的中列边界：底部按钮组与提示固定在列底部，不随动画偏移
     const int RC_LEFT = right_col.left;
     const int RC_RIGHT = right_col.right - SCROLL_GUTTER;
@@ -3326,7 +3361,8 @@ void MaaHubWindow::page_executor(RECT content) {
     // 官方左列无「任务列表」标题文字，直接是 ListBox（MinHeight=220）
     // MaaEnd 左列顶部多一行「官方预设队列」入口，列表起点随之让出 36px
     const int PRESET_ROW_H = is_end ? 36 : 0;
-    int list_top = left_card.top + 10 + PRESET_ROW_H;
+    const int SRC_HEADER_H = is_src ? 42 : 0;
+    int list_top = left_card.top + 10 + PRESET_ROW_H + SRC_HEADER_H;
     int n = (int)tasks.size();
     // 官方 ItemContainer MinHeight=24.5；行高取 24 并把可视区对齐到整行，避免首屏把末行复选框切成半截。
     const int item_h = 24;
@@ -3342,6 +3378,14 @@ void MaaHubWindow::page_executor(RECT content) {
             ctx_menu_open_ = false;
             renaming_task_.clear();
         }
+    }
+    if (is_src) {
+        RECT hb{ left_col.left, left_card.top + 5, left_col.right, left_card.top + 39 };
+        gui_.round_rect(hb, gui_.theme.card_bg, gui_.theme.border, 4);
+        gui_.text(hb.left + 8, hb.top + 4, L"★ StarRailCopilot", gui_.theme.accent_text, gui_.font_bold);
+        gui_.text_clipped({ hb.left + 8, hb.top + 20, hb.right - 6, hb.top + 34 },
+                          L"崩坏：星穹铁道 · 星铁速溶茶",
+                          gui_.theme.dim, gui_.font_small);
     }
 
     // ---- 拖拽排序状态机（官方左列可拖动调整顺序，4px 移动阈值避免误触勾选/按钮）----
@@ -3645,7 +3689,7 @@ void MaaHubWindow::page_executor(RECT content) {
         gui_.begin_scroll({ rx, right_col.top, right_col.right, RC_BOTTOM },
                           content_h, psy);
         // 滚动偏移必须真的减进内容起点，否则滚轮只动滚动条、内容不动
-        ensure_stage_catalog(id);
+        if (!is_src) ensure_stage_catalog(id);
         PanelCtx pctx{ gui_, rx, panel_start_y, RC_RIGHT,
                        ui.params, id, sel_task, advanced_view_,
                        nullptr,
@@ -3744,8 +3788,8 @@ void MaaHubWindow::page_executor(RECT content) {
         }
     }
 
-    // 中列 Grid.Row=2（仅 MAA 显示「今日关卡小提示」，终末地无需该卡片）
-    if (!is_end) {
+    // 中列 Grid.Row=2（仅 MAA 显示「今日关卡小提示」，终末地/星铁无需该卡片）
+    if (!is_end && !is_src) {
         int tx = col1.left + (COL_W - 200) / 2;
         if (tx < col1.left + 2) tx = col1.left + 2;
         gui_.text(tx, TIP_TOP + 2, L"\u4eca\u65e5\u5173\u5361\u5c0f\u63d0\u793a:",
@@ -3796,7 +3840,7 @@ void MaaHubWindow::page_executor(RECT content) {
         RECT main_btn{ bx, by + 5, bx + BW, by + 5 + BH };
         if (busy) {
             const std::string running_task = hub_->running_task_of(id);
-            const bool roguelike_running = !is_end
+            const bool roguelike_running = (kind == "maa")
                 && task_type_name(running_task) == "Roguelike";
             if (roguelike_running) {
                 int gx = c0x + (LEFT_CARD_W - 200) / 2;
@@ -3817,7 +3861,7 @@ void MaaHubWindow::page_executor(RECT content) {
         } else {
             // 官方 LinkStart = MaaButtonDefaultStyle（RegionBrushOpacity25 白底 +
             // PrimaryTextBrush 前景）、IconElement.Geometry=x:Null —— 不是蓝色按钮
-            if (gui_.button("btn-linkstart-exec", main_btn, L"Link Start!", 0)) {
+            if (gui_.button("btn-linkstart-exec", main_btn, is_src ? L"开始执行" : L"Link Start!", 0)) {
                 auto steps = collect_checked_steps(id);
                 post_action([this, id, steps = std::move(steps)]() mutable {
                     launch_ui_sequence(id, std::move(steps), "\u94fe\u63a5\u5f00\u59cb");
@@ -3916,17 +3960,17 @@ void MaaHubWindow::page_executors(RECT content) {
     gui_.text_input("exec-form-label", { fx, fy, fx + 220, fy + 26 },
                     exec_form_label_, L"执行器名称（留空自动命名）");
     fx += 230;
-    int gi = gui_.option_strip("exec-form-kind", { fx, fy, fx + 230, fy + 26 },
-                               { L"明日方舟 (MAA)", L"终末地 (MaaEnd)" }, exec_form_kind_);
+    int gi = gui_.option_strip("exec-form-kind", { fx, fy, fx + 300, fy + 26 },
+                               { L"明日方舟 (MAA)", L"终末地 (MaaEnd)", L"星穹铁道 (SRC)" }, exec_form_kind_);
     if (gi >= 0) exec_form_kind_ = gi;
-    fx += 240;
+    fx += 310;
     if (gui_.button("exec-form-add", { fx, fy, fx + 120, fy + 26 }, L"＋ 新建执行器", 1)) {
-        std::string kind = exec_form_kind_ == 0 ? "maa" : "maaend";
+        std::string kind = exec_form_kind_ == 0 ? "maa" : (exec_form_kind_ == 1 ? "maaend" : "src");
         std::string label = exec_form_label_;
         if (label.empty()) {
             int n = 1;
             for (auto& e : hub_->executors()) if (e.kind == kind) ++n;
-            label = (kind == "maa" ? "MAA " : "MaaEnd ") + std::to_string(n);
+            label = (kind == "maa" ? "MAA " : (kind == "maaend" ? "MaaEnd " : "StarRailCopilot ")) + std::to_string(n);
         }
         exec_form_label_.clear();
         post_action([this, kind, label] {
@@ -3997,7 +4041,8 @@ void MaaHubWindow::page_executors(RECT content) {
 
         gui_.text_clipped({ cols[0], ry + 4, cols[1] - 8, ry + 24 },
                           gui::widen(label), gui_.theme.text, gui_.font_small);
-        gui_.text(cols[1], ry + 6, gui::widen(kind == "maa" ? "明日方舟" : "终末地"),
+        gui_.text(cols[1], ry + 6, gui::widen(kind == "maa" ? "明日方舟" :
+                                               (kind == "maaend" ? "终末地" : "星穹铁道")),
                   gui_.theme.dim, gui_.font_small);
         gui_.text_clipped({ cols[2], ry + 4, cols[3] - 8, ry + 24 },
                           gui::widen(target), gui_.theme.dim, gui_.font_small);
@@ -7127,7 +7172,8 @@ void MaaHubWindow::draw_edit_schedule_overlay() {
     edit_sched_exec_ids_.clear();
     for (const auto& e : execs) {
         edit_sched_exec_ids_.push_back(e.id);
-        exec_labels.push_back(gui::widen((e.kind == "maa" ? "[MAA] " : "[End] ") + e.label));
+        exec_labels.push_back(gui::widen((e.kind == "maa" ? "[MAA] " :
+                                          (e.kind == "maaend" ? "[End] " : "[SRC] ")) + e.label));
     }
     if (exec_labels.empty()) exec_labels.push_back(L"（无可用执行器）");
     if (edit_sched_exec_idx_ >= (int)exec_labels.size()) edit_sched_exec_idx_ = 0;
@@ -7446,7 +7492,7 @@ void MaaHubWindow::page_schedules(RECT content) {
     int filter_right = (std::min)((int)bar.right - 10, bx + 240);
     if (show_style) filter_right = (std::min)(filter_right, style_label_x - 8);
     int fh = gui_.option_strip("sched-filter", { bx, bar.top + 7, filter_right, bar.top + 34 },
-                               { L"全部", L"已启用", L"MAA", L"End" }, sched_filter_);
+                               { L"全部", L"已启用", L"MAA", L"End", L"SRC" }, sched_filter_);
     if (fh >= 0) sched_filter_ = fh;
     if (show_style) {
         gui_.text(style_label_x, bar.top + 13, L"布局", gui_.theme.dim, gui_.font_small);
@@ -7484,6 +7530,7 @@ void MaaHubWindow::page_schedules(RECT content) {
         if (sched_filter_ == 1 && !e.get_bool("enabled", false)) return false;
         if (sched_filter_ == 2 && e.get_str("kind", "") != "maa") return false;
         if (sched_filter_ == 3 && e.get_str("kind", "") != "maaend") return false;
+        if (sched_filter_ == 4 && e.get_str("kind", "") != "src") return false;
         return true;
     };
     auto row_less = [&](const mj::Value& a, const mj::Value& b) -> bool {
@@ -7657,7 +7704,8 @@ void MaaHubWindow::page_schedules(RECT content) {
             const int cpad = card_w < 430 ? 10 : 12;
             const int cx = card.left + cpad;
             const int cr = card.right - cpad;
-            std::wstring sched_title = gui::widen((g.kind == "maa" ? "[MAA] " : "[End] ") + g.label);
+            std::wstring sched_title = gui::widen((g.kind == "maa" ? "[MAA] " :
+                                                     (g.kind == "maaend" ? "[End] " : "[SRC] ")) + g.label);
             if (g.orphan) sched_title += L" \u00b7 \u6267\u884c\u5668\u5df2\u5931\u6548";
             gui_.text_clipped({ cx, card.top + 8, cr - 22, card.top + 27 }, sched_title,
                               gui_.theme.text, gui_.font_bold);
@@ -7877,16 +7925,18 @@ void MaaHubWindow::page_cores(RECT content) {
 
     std::vector<mj::Value> cores;
     if (auto* c = snap.find("cores"); c && c->is_array()) cores = c->items();
-    mj::Value maa_core, end_core;
+    mj::Value maa_core, end_core, src_core;
     for (auto& c : cores) {
         std::string k = c.get_str("kind", "");
         if (k == "maa") maa_core = c;
         else if (k == "maaend") end_core = c;
+        else if (k == "src") src_core = c;
     }
 
-    int maa_exec_cnt = 0, end_exec_cnt = 0;
+    int maa_exec_cnt = 0, end_exec_cnt = 0, src_exec_cnt = 0;
     std::string end_runtime_ver;
     std::string maa_runtime_ver;
+    std::string src_runtime_ver;
     if (auto* exs = snap.find("executors"); exs && exs->is_array()) {
         for (auto& ex : exs->items()) {
             std::string k = ex.get_str("kind", "");
@@ -7897,6 +7947,9 @@ void MaaHubWindow::page_cores(RECT content) {
             } else if (k == "maaend") {
                 ++end_exec_cnt;
                 if (end_runtime_ver.empty() && !ev.empty()) end_runtime_ver = ev;
+            } else if (k == "src") {
+                ++src_exec_cnt;
+                if (src_runtime_ver.empty() && !ev.empty()) src_runtime_ver = ev;
             }
         }
     }
@@ -8018,18 +8071,73 @@ void MaaHubWindow::page_cores(RECT content) {
         }
     };
 
+    auto draw_src_core_card = [&](const mj::Value& c, int sync_cnt, const std::string& rt_ver, int cy, int ch) {
+        RECT card{ panel.left + 14, cy, panel.right - 14, cy + ch };
+        gui_.round_rect(card, gui_.theme.card_bg_soft, gui_.theme.border, 4);
+        gui_.text(card.left + 14, card.top + 12, L"StarRailCopilot（崩坏：星穹铁道）",
+                  gui_.theme.primary, gui_.font_bold);
+        RECT ib{ card.right - 148, card.top + 10, card.right - 14, card.top + 34 };
+        if (gui_.button("core-import-src", ib, L"导入/更换目录", 0, dl_progress_.load() < 0)) {
+            std::string picked = browse_folder_or_config_dialog();
+            if (!picked.empty()) {
+                post_action([this, picked] {
+                    if (dl_progress_.load() >= 0) return;
+                    dl_progress_ = 0;
+                    { std::lock_guard<std::mutex> lk(msg_mtx_); dl_stage_ = "导入 StarRailCopilot"; }
+                    std::string id = hub_->cores().import_core("src", picked);
+                    dl_progress_ = -1;
+                    if (id.empty()) {
+                        set_notice("导入失败：不是有效的 StarRailCopilot 目录（需包含 src.py、module/alas.py 与 toolkit/python.exe）");
+                    } else {
+                        hub_->cores().reload();
+                        hub_->ensure_default_executors();
+                        hub_->sync_executors_to_latest_core("src");
+                        for (const auto& ex : hub_->executors())
+                            if (ex.kind == "src") hub_->ensure_worker(ex.id);
+                        set_notice("已导入 StarRailCopilot 核心：" + picked);
+                    }
+                    refresh_snapshot();
+                }, "导入 StarRailCopilot");
+            }
+        }
+        const bool has_core = c.is_object() && !c.get_str("id", "").empty();
+        std::string ver = has_core ? c.get_str("version", "") : "";
+        if (ver.empty()) ver = rt_ver;
+        std::string path = has_core ? c.get_str("path", "") : "";
+        int ly = card.top + 42;
+        if (!has_core) {
+            gui_.text(card.left + 14, ly, L"尚未导入 StarRailCopilot 完整包（选中含 toolkit/python.exe 的目录）",
+                      gui_.theme.warn, gui_.font);
+        } else {
+            gui_.text(card.left + 14, ly, L"StarRailCopilot 版本: " + gui::widen(ver.empty() ? "-" : ver),
+                      gui_.theme.text, gui_.font);
+            ly += 26;
+            gui_.text_clipped({ card.left + 14, ly, card.right - 14, ly + 18 },
+                              L"核心路径: " + gui::widen(path), gui_.theme.dim, gui_.font_small);
+            ly += 22;
+            gui_.text(card.left + 14, ly,
+                      L"已同步执行器: " + std::to_wstring(sync_cnt) + L" 个（Python 桥接执行；更新目录可覆盖导入）",
+                      gui_.theme.ok, gui_.font_small);
+        }
+    };
+
     int cy = panel.top + 38;
     const int card_h = 148;
-    if (panel.bottom - cy >= card_h * 2 + 20) {
+    if (panel.bottom - cy >= card_h * 3 + 20) {
         draw_core_card("maa", L"MAA Core（明日方舟）", maa_core, maa_exec_cnt, maa_runtime_ver, cy, card_h);
         cy += card_h + 12;
         draw_core_card("maaend", L"MaaEnd Core（终末地）", end_core, end_exec_cnt, end_runtime_ver, cy, card_h);
+        cy += card_h + 12;
+        draw_src_core_card(src_core, src_exec_cnt, src_runtime_ver, cy, card_h);
     } else {
-        int fit_h = (panel.bottom - cy - 18) / 2;
-        if (fit_h < 100) fit_h = 100;
+        int fit_h = (panel.bottom - cy - 22) / 3;
+        if (fit_h < 96) fit_h = 96;
+        int gap = 8;
         draw_core_card("maa", L"MAA Core（明日方舟）", maa_core, maa_exec_cnt, maa_runtime_ver, cy, fit_h);
-        cy += fit_h + 10;
+        cy += fit_h + gap;
         draw_core_card("maaend", L"MaaEnd Core（终末地）", end_core, end_exec_cnt, end_runtime_ver, cy, fit_h);
+        cy += fit_h + gap;
+        draw_src_core_card(src_core, src_exec_cnt, src_runtime_ver, cy, fit_h);
     }
 }
 
@@ -8179,7 +8287,7 @@ void MaaHubWindow::page_emulators(RECT content) {
         int bidx = 0;
         for (const auto& ex : execs) {
             const std::string kind = ex.get_str("kind", "");
-            if (kind != "maa" && kind != "maaend") continue;
+            if (kind != "maa" && kind != "maaend" && kind != "src") continue;
             const std::string xid = ex.get_str("id", "");
             if (xid.empty()) continue;
             bexec_ids.push_back(xid);
@@ -8442,9 +8550,10 @@ void MaaHubWindow::draw_emu_management_overlay(RECT client) {
         gui_.text(x + 16, y + 14, L"新建模拟器实例", gui_.theme.text, gui_.font_title);
         gui_.text(x + 16, y + 51, L"游戏预设", gui_.theme.dim, gui_.font_small);
         const int game = gui_.option_strip("newemu-game", { x + 86, y + 45, card.right - 16, y + 72 },
-                                           { L"终末地", L"明日方舟" }, new_emu_game_);
+                                           { L"终末地", L"明日方舟", L"星穹铁道" }, new_emu_game_);
         if (game >= 0) new_emu_game_ = game;
-        const char* key = new_emu_game_ == 0 ? "endfield" : "arknights";
+        const char* key = new_emu_game_ == 0 ? "endfield"
+                         : (new_emu_game_ == 1 ? "arknights" : "starrail");
         const auto* preset = EmulatorManager::find_game_preset(key);
         const std::string prefix = preset->label;
         std::set<std::string> names;
@@ -9776,7 +9885,7 @@ void MaaHubWindow::set_notice(const std::string& s) {
 
 // ================================================================ 动作
 void MaaHubWindow::action_create_executor() {
-    std::string kind = new_kind_ == 0 ? "maa" : "maaend";
+    std::string kind = new_kind_ == 0 ? "maa" : (new_kind_ == 1 ? "maaend" : "src");
     std::string label = new_label_;
     if (label.empty()) {
         // 留空时按同类实例数顺延编号，避免出现两个同名执行器
@@ -9784,7 +9893,7 @@ void MaaHubWindow::action_create_executor() {
         for (auto& e : hub_->executors()) {
             if (e.kind == kind) ++n;
         }
-        label = (kind == "maa" ? "MAA " : "MaaEnd ") + std::to_string(n);
+        label = (kind == "maa" ? "MAA " : (kind == "maaend" ? "MaaEnd " : "StarRailCopilot ")) + std::to_string(n);
     }
     std::string id = hub_->create_executor(kind, label, "");
     if (id.empty()) {
@@ -9808,7 +9917,7 @@ void MaaHubWindow::action_save_edit_executor() {
     if (!edit_label_.empty()) patch.set("label", edit_label_);
 
     mj::Value cpatch = mj::Value::object();
-    if (kind == "maa") {
+    if (kind == "maa" || kind == "src") {
         // 只有用户真的改过绑定才提交 emulator_id：省略 = 保留原绑定，
         // 空串 = 显式解绑。避免快照变化时把索引错配成别的模拟器或直接解绑。
         if (edit_emu_changed_) {
@@ -9821,8 +9930,12 @@ void MaaHubWindow::action_save_edit_executor() {
         cpatch.set("adb_path", edit_conn_adb_);
         cpatch.set("address", edit_conn_addr_);
         cpatch.set("config", edit_conn_cfg_.empty() ? "General" : edit_conn_cfg_);
-        static const char* kTouch[] = { "maatouch", "minitouch", "adb" };
-        cpatch.set("touch_mode", kTouch[std::clamp(edit_conn_touch_, 0, 2)]);
+        if (kind == "maa") {
+            static const char* kTouch[] = { "maatouch", "minitouch", "adb" };
+            cpatch.set("touch_mode", kTouch[std::clamp(edit_conn_touch_, 0, 2)]);
+        } else {
+            cpatch.set("mode", "adb");
+        }
     } else {
         static const char* kSc[] = { "screendc", "framepool", "dxgidesktopdup", "gdi", "printwindow" };
         static const char* kIn[] = { "seize", "sendmessage", "postmessage", "legacyevent" };
@@ -10056,6 +10169,8 @@ bool MaaHubWindow::run_post_actions(const std::string& id, const mj::Value& pa) 
             if (e.kind == "maa") {
                 mj::Value p = hub_->task_params(id, "StartUp");
                 tid = hub_->run_on_executor(id, "CloseDown", p);
+            } else if (e.kind == "src") {
+                tid = hub_->run_on_executor(id, "Stop", mj::Value::object());
             } else {
                 tid = hub_->run_on_executor(id, "CloseGamePC", mj::Value::object());
             }
@@ -10341,6 +10456,7 @@ void MaaHubWindow::action_check_update(const std::string& core_id) {
     std::string summary;
     std::string first_err;
     for (const std::string& k : kinds) {
+        if (k == "src") continue;   // StarRailCopilot 暂不接入 MAA/MaaEnd 更新通道
         CoreInfo c = hub_->cores().default_core(k);
         UpdateInfo ui = CoreManager::check_update(k, c.version, c.release_tag, &st);
         ui.kind = k;
@@ -10871,7 +10987,7 @@ std::string MaaHubWindow::browse_folder_or_config_dialog() {
         DWORD opts = 0;
         dlg->GetOptions(&opts);
         dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_PATHMUSTEXIST);
-        dlg->SetTitle(L"\u9009\u62e9 MAA / MaaEnd \u5b89\u88c5\u76ee\u5f55");
+        dlg->SetTitle(L"\u9009\u62e9 MAA / MaaEnd / StarRailCopilot \u5b89\u88c5\u76ee\u5f55");
         if (!import_path_.empty()) {
             std::wstring wpath = util::utf8_to_wide(import_path_);
             IShellItem* si = nullptr;

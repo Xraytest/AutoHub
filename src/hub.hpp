@@ -397,7 +397,8 @@ public:
         ExecutorEntry e;
         e.id = "exec-" + util::random_hex(6);
         e.kind = kind;
-        e.label = label.empty() ? (kind == "maa" ? "MAA 实例" : "MaaEnd 实例") : label;
+        e.label = label.empty() ? (kind == "maa" ? "MAA 实例"
+                                 : (kind == "maaend" ? "MaaEnd 实例" : "StarRailCopilot 实例")) : label;
         e.account_id = account_id;
         e.core_id = core.id;
         e.created_at = util::now_sec();
@@ -612,8 +613,8 @@ public:
     bool connect_executor(const std::string& id) {
         ExecutorEntry cur;
         if (!get_executor(id, cur)) return false;
-        // MAA 与 MaaEnd 都走 adb 控制器；MaaEnd 只是换一套 pipeline（resource_adb）
-        if (cur.kind == "maa" || cur.kind == "maaend") {
+        // MAA / MaaEnd / StarRailCopilot 都走 adb 控制器；MaaEnd 多挂 resource_adb，SRC 由桥接脚本执行
+        if (cur.kind == "maa" || cur.kind == "maaend" || cur.kind == "src") {
             if (!cur.emulator_id.empty()) {
                 auto log_emu = [&](const std::string& msg) {
                     AdapterEvent ev;
@@ -661,7 +662,7 @@ public:
             if (mode == "adb" && !addr.empty()) {
                 for (const auto& other : executors()) {
                     if (other.id == id) continue;
-                    if (other.kind != "maa" && other.kind != "maaend") continue;
+                    if (other.kind != "maa" && other.kind != "maaend" && other.kind != "src") continue;
                     if (other.config.get_path_str("connect.mode", "win32") != "adb") continue;
                     if (other.config.get_path_str("adb.address", "") != addr) continue;
                     if (!running_task_of(other.id).empty()) continue;
@@ -1301,8 +1302,9 @@ public:
         if (!e.account_id.empty()) has_acc = accounts_->get(e.account_id, acc);
         static const std::vector<std::string> aware_tasks = { "StartUp", "CloseDown", "AccountSwitch" };
         bool is_aware = std::find(aware_tasks.begin(), aware_tasks.end(), task) != aware_tasks.end();
-        mj::Value filled = e.kind == "maa" ? fill_defaults(catalog, task, params)
-                                           : params;
+        if (e.kind == "src") catalog = executor_catalog(id);
+        mj::Value filled = (e.kind == "maa" || e.kind == "src")
+            ? fill_defaults(catalog, task, params) : params;
         mj::Value normalized = normalize_task_params(e.kind, task, filled);
         bool allow_acc = !(e.kind == "maa" && task == "StartUp"
                            && normalized.has("account_name_set")
@@ -1642,6 +1644,7 @@ public:
     // 未绑模拟器的 Win32 执行器才用 CloseGamePC。
     static std::string close_game_task_for(const ExecutorEntry& e) {
         if (e.kind == "maa") return "CloseDown";
+        if (e.kind == "src") return "Stop";
         if (e.config.get_path_str("connect.mode", "") == "adb") return "CloseGame";
         return "CloseGamePC";
     }
@@ -2719,11 +2722,17 @@ public:
         bool has_end = std::any_of(existing.begin(), existing.end(), [](const ExecutorEntry& e) {
             return e.kind == "maaend";
         });
+        bool has_src = std::any_of(existing.begin(), existing.end(), [](const ExecutorEntry& e) {
+            return e.kind == "src";
+        });
         if (!has_maa && !cores_->default_core("maa").id.empty()) {
             create_executor("maa", "MAA 默认实例");
         }
         if (!has_end && !cores_->default_core("maaend").id.empty()) {
             create_executor("maaend", "MaaEnd 默认实例");
+        }
+        if (!has_src && !cores_->default_core("src").id.empty()) {
+            create_executor("src", "StarRailCopilot 默认实例");
         }
     }
 
@@ -2811,7 +2820,7 @@ private:
     std::string device_key_for(const std::string& exec_id) const {
         ExecutorEntry e;
         if (!get_executor(exec_id, e)) return "unknown:" + exec_id;
-        if (e.kind == "maa" && e.config.get_path_str("connect.mode", "win32") == "adb") {
+        if ((e.kind == "maa" || e.kind == "src") && e.config.get_path_str("connect.mode", "win32") == "adb") {
             return "adb:" + e.config.get_path_str("adb.address", "default");
         }
         return "win32:" + e.kind;
@@ -3162,7 +3171,7 @@ private:
     //   MaaEnd —— 官方 Win32-Front：ScreenDC 截图 + Seize 前台输入（取自官方运行日志）
     static mj::Value default_connect(const std::string& kind) {
         mj::Value conn = mj::Value::object();
-        if (kind == "maa") {
+        if (kind == "maa" || kind == "src") {
             // adb devices 是秒级开销，只在首次调用时探测一次
             static const util::AdbDevice dev = [] {
                 util::AdbDevice d;
@@ -3174,7 +3183,11 @@ private:
                 conn.set("adb_path", dev.adb_path);
                 conn.set("address", dev.address);
                 conn.set("config", dev.config);
-                conn.set("touch_mode", "maatouch");
+                if (kind == "maa") conn.set("touch_mode", "maatouch");
+                return conn;
+            }
+            if (kind == "src") {
+                conn.set("mode", "adb");
                 return conn;
             }
             conn.set("mode", "win32");
@@ -3197,10 +3210,12 @@ private:
         wcfg.set("exec_id", e.id);   // maa 适配器据此隔离 AsstSetUserDir 日志目录
         wcfg.set("install_dir", exec_dir.empty() ? core.path : exec_dir);
         wcfg.set("display_name", e.label);
+        wcfg.set("core_version", core.version);
         wcfg.set("game_window_class", "UnityWndClass");
-        wcfg.set("game_window_title_regex", e.kind == "maa" ? "Arknights" : "Endfield");
+        wcfg.set("game_window_title_regex",
+                 e.kind == "maa" ? "Arknights" : (e.kind == "maaend" ? "Endfield" : "Star Rail"));
         std::string inf_backend = "auto";
-        if (settings_) {
+        if (settings_ && (e.kind == "maa" || e.kind == "maaend")) {
             const AppSettings st = settings_->get();
             inf_backend = e.kind == "maa" ? st.inference_maa : st.inference_maaend;
         }
@@ -3224,10 +3239,11 @@ private:
         return wcfg;
     }
 
-    // 托管模拟器：两种执行器都走 adb 控制器，MaaEnd 只是多挂 resource_adb。
+    // 托管模拟器：MAA / MaaEnd / StarRailCopilot 都走 adb 控制器。
     // 模拟器本身就是被控设备，不需要窗口句柄。
     void apply_worker_connect(const ExecutorEntry& e, mj::Value& conn, mj::Value& wcfg) const {
-        const bool managed = (e.kind == "maa" || e.kind == "maaend") && !e.emulator_id.empty();
+        const bool managed = (e.kind == "maa" || e.kind == "maaend" || e.kind == "src") && !e.emulator_id.empty();
+        std::string bound_game;
         if (managed && emulators_) {
             EmulatorInstance inst;
             if (emulators_->get(e.emulator_id, inst)) {
@@ -3239,17 +3255,32 @@ private:
                 conn.set("emulator_launch", false);
                 conn.set("managed_emulator_id", e.emulator_id);
                 conn.set("hwnd", (int64_t)0);
+                bound_game = inst.game;
             }
         }
         // 游戏包名透传：托管模拟器上要由 hub 预启动的游戏包（如 com.hypergryph.arknights）
         std::string pkg = conn.get_str("package_name", "");
-        if (e.kind == "maa" && pkg.empty() && emulators_ && !e.emulator_id.empty()) {
+        if ((e.kind == "maa" || e.kind == "src") && pkg.empty() && emulators_ && !e.emulator_id.empty()) {
             EmulatorInstance inst;
             if (emulators_->get(e.emulator_id, inst)) {
                 if (const auto* gp = EmulatorManager::find_game_preset(inst.game)) pkg = gp->package;
             }
         }
-        if (e.kind == "maa" && !pkg.empty()) wcfg.set("package_name", pkg);
+        if ((e.kind == "maa" || e.kind == "src") && !pkg.empty()) wcfg.set("package_name", pkg);
+        if (e.kind == "src") {
+            if (pkg.empty()) pkg = "com.miHoYo.hkrpg";
+            std::string server = conn.get_str("src_server", "");
+            if (server.empty()) {
+                if (bound_game == "starrail" || pkg == "com.miHoYo.hkrpg") server = "CN-Official";
+                else if (pkg == "com.miHoYo.hkrpg.bilibili") server = "CN-Bilibili";
+                else if (pkg == "com.HoYoverse.hkrpgvn") server = "VN-Official";
+                else if (pkg == "com.HoYoverse.hkrpgoversea") server = "OVERSEA-Asia";
+                else server = "CN-Official";
+            }
+            wcfg.set("package_name", pkg);
+            wcfg.set("src_server", server);
+            wcfg.set("game", bound_game);
+        }
     }
 
     void restart_worker(const std::string& id) {
@@ -3657,8 +3688,8 @@ private:
     // 绑定前置：只有 MAA / MaaEnd 能挂托管模拟器，实例必须真实存在。
     bool validate_emulator_binding_locked(const ExecutorEntry& e, const std::string& emu_id,
                                           std::string& err) const {
-        if (e.kind != "maa" && e.kind != "maaend") {
-            err = "只有 MAA / MaaEnd 执行器可绑定托管模拟器";
+        if (e.kind != "maa" && e.kind != "maaend" && e.kind != "src") {
+            err = "只有 MAA / MaaEnd / StarRailCopilot 执行器可绑定托管模拟器";
             return false;
         }
         EmulatorInstance inst;

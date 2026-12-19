@@ -228,7 +228,7 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
         const auto sub = cli_arg(args, 1, "status");
         if (sub == "help" || sub == "--help" || sub == "-h") {
             printf("usage: MaaHub --cli emulators status|list|deploy|create|start|stop|restart|open|delete|install-apk|bind|gpu|gpus\n"
-                   "  deploy\n  create <endfield|arknights> <name>\n  delete <id> --confirm\n  bind <executor> <emulator|none|->\n"
+                   "  deploy\n  create <endfield|arknights|starrail> <name>\n  delete <id> --confirm\n  bind <executor> <emulator|none|->\n"
                    "  gpu <emulator> <auto|integrated|dedicated|<GPU名称>>\n  gpus [--json]\n"
                    "  open <emulator> [--wait 90]\n");
             return 0;
@@ -237,9 +237,9 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
             fprintf(stderr, "usage: MaaHub --cli emulators deploy\n");
             return 2;
         }
-        if (sub == "create" && (args.size() != 4 || (args[2] != "endfield" && args[2] != "arknights") ||
+        if (sub == "create" && (args.size() != 4 || (args[2] != "endfield" && args[2] != "arknights" && args[2] != "starrail") ||
             util::trim_ascii(args[3]).empty() || args[3].rfind("--", 0) == 0)) {
-            fprintf(stderr, "usage: MaaHub --cli emulators create <endfield|arknights> <name>\n");
+            fprintf(stderr, "usage: MaaHub --cli emulators create <endfield|arknights|starrail> <name>\n");
             return 2;
         }
         if (sub == "delete" && (args.size() != 4 || args[2].empty() ||

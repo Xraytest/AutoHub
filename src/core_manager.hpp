@@ -1,5 +1,5 @@
-// 核心管理：MAA / MaaEnd 核心的登记、版本探测、检查更新、拉取与更新
-// - 核心 = 一个可用的 MAA/MaaEnd 程序目录（含 MaaCore.dll / MaaFramework.dll + resource）
+// 核心管理：MAA / MaaEnd / StarRailCopilot 核心的登记、版本探测、检查更新、拉取与更新
+// - 核心 = 一个可用的 MAA/MaaEnd/StarRailCopilot 程序目录
 // - 支持三种来源：adopt（收养本机已有安装）/ download（从官方源拉取）/ manual（手动登记）
 // - 下载走 WinHTTP，多源回退（直连 GitHub → gh-proxy → ghfast → moeyy → Mirror酱）
 // - 解包使用 Windows 自带 tar.exe（支持 zip），零第三方依赖
@@ -234,7 +234,7 @@ public:
             snapshot = cores_;
         }
         std::vector<CoreInfo> next;
-        for (const char* k : { "maa", "maaend" }) {
+        for (const char* k : { "maa", "maaend", "src" }) {
             CoreInfo chosen;
             for (const auto& c : snapshot) {
                 if (c.kind != k) continue;
@@ -242,11 +242,15 @@ public:
             }
             if (chosen.id.empty()) continue;
             chosen.is_default = true;
-            chosen.name = (std::string(k) == "maa") ? "MAA Core" : "MaaEnd Core";
+            chosen.name = (std::string(k) == "maa") ? "MAA Core"
+                        : (std::string(k) == "maaend" ? "MaaEnd Core" : "StarRailCopilot");
             if (std::string(k) == "maaend") {
                 std::string fv = read_version_from_files("maaend", chosen.path);
                 if (!fv.empty()) chosen.version = fv;
                 if (chosen.core_ver.empty()) chosen.core_ver = probe_dll_version("maaend", chosen.path);
+            } else if (std::string(k) == "src") {
+                if (chosen.version.empty()) chosen.version = read_version_from_files("src", chosen.path);
+                if (chosen.core_ver.empty()) chosen.core_ver = chosen.version;
             } else {
                 if (chosen.version.empty()) chosen.version = probe_version("maa", chosen.path);
                 if (chosen.core_ver.empty()) {
@@ -281,6 +285,9 @@ public:
     std::string sync_executor_core(const std::string& exec_id, const std::string& kind, bool force = false) {
         CoreInfo c = default_core(kind);
         if (c.id.empty() || c.path.empty() || exec_id.empty()) return "";
+        // StarRailCopilot 目录较大（含 toolkit/assets）且配置按执行器命名隔离，
+        // 直接共享核心目录，不再为每个执行器复制一份。
+        if (kind == "src") return c.path;
         std::string dst = cores_root_ + "\\executors\\" + exec_id;
         std::string marker_path = dst + "\\.core_sync";
         std::string want = c.id + "|" + c.version + "|" + c.core_ver + "|" + c.path;
@@ -395,11 +402,11 @@ public:
         c.id = "core-" + util::random_hex(8);
         c.kind = kind;
         c.path = dest;
-        c.name = (kind == "maa" ? "MAA Core" : "MaaEnd Core");
+        c.name = (kind == "maa" ? "MAA Core" : (kind == "maaend" ? "MaaEnd Core" : "StarRailCopilot"));
         c.source = "import";
         c.created_at = util::now_sec();
         c.version = version;
-        c.core_ver = probe_dll_version(kind, dest);
+        c.core_ver = (kind == "src") ? version : probe_dll_version(kind, dest);
         c.is_default = true;
         {
             std::lock_guard<std::mutex> lk(mtx_);
@@ -500,6 +507,7 @@ public:
     }
 
     static std::string probe_version(const std::string& kind, const std::string& path) {
+        if (kind == "src") return read_version_from_files("src", path);
         if (kind == "maaend") {
             std::string fv = read_version_from_files(kind, path);
             if (!fv.empty()) return fv;
@@ -511,6 +519,48 @@ public:
     }
 
     static std::string read_version_from_files(const std::string& kind, const std::string& path) {
+        // StarRailCopilot: 可选 .maahub-src-version，否则从目录/上级路径提取语义化版本号
+        if (kind == "src") {
+            std::string hint;
+            if (util::read_file(path + "\\.maahub-src-version", hint)) {
+                hint = util::trim_ascii(hint);
+                if (!hint.empty()) return hint;
+            }
+            auto extract_from = [](const std::string& text) -> std::string {
+                for (size_t i = 0; i < text.size(); ++i) {
+                    if (text[i] < '0' || text[i] > '9') continue;
+                    if (i > 0 && ((text[i - 1] >= '0' && text[i - 1] <= '9') || text[i - 1] == '.')) continue;
+                    size_t j = i, dots = 0, digits = 0;
+                    while (j < text.size()) {
+                        if (text[j] >= '0' && text[j] <= '9') { ++digits; ++j; }
+                        else if (text[j] == '.' && dots < 2 && j + 1 < text.size()
+                                 && text[j + 1] >= '0' && text[j + 1] <= '9') { ++dots; ++j; }
+                        else break;
+                    }
+                    if (dots == 2 && digits >= 3 && (j >= text.size() || (text[j] < '0' || text[j] > '9'))) {
+                        if (j >= text.size() || text[j] != '.') return text.substr(i, j - i);
+                    }
+                }
+                return "";
+            };
+            // 优先看目录基名（如 src-0.5.8 / StarRailCopilot_0.5.8_full）
+            size_t slash = path.find_last_of("\\/");
+            std::string base = slash == std::string::npos ? path : path.substr(slash + 1);
+            std::string v = extract_from(base);
+            if (!v.empty()) return v;
+            std::string content;
+            if (util::read_file(path + "\\resources\\app.asar", content) && content.size() > 32) {
+                size_t pos = content.find("\"version\"");
+                if (pos != std::string::npos && pos < 2 * 1024 * 1024) {
+                    size_t q = content.find('"', pos + 10);
+                    if (q != std::string::npos && q + 1 < content.size()) {
+                        size_t r = content.find('"', q + 1);
+                        if (r != std::string::npos && r - q - 1 < 32) return content.substr(q + 1, r - q - 1);
+                    }
+                }
+            }
+            return "";
+        }
         // MaaEnd: interface.json 的 version 字段
         std::string content;
         if (kind == "maaend") {
@@ -536,6 +586,13 @@ public:
         if (kind == "maa") return util::file_exists(path + "\\MaaCore.dll");
         if (kind == "maaend") return util::file_exists(path + "\\maafw\\MaaFramework.dll")
                                   && util::file_exists(path + "\\interface.json");
+        if (kind == "src") {
+            const bool python_ok = util::file_exists(path + "\\toolkit\\python.exe")
+                                || util::file_exists(path + "\\python.exe");
+            return util::file_exists(path + "\\src.py")
+                && util::file_exists(path + "\\module\\alas.py")
+                && python_ok;
+        }
         return false;
     }
 
@@ -1047,7 +1104,7 @@ private:
         for (auto& name : names) {
             // 目录名固定是 <kind>-<version>；先判 maaend，"maa-" 前缀才不会抢走它
             std::string kind;
-            for (const char* k : { "maaend", "maa" }) {
+            for (const char* k : { "maaend", "maa", "src" }) {
                 size_t n = strlen(k);
                 if (name.size() > n + 1 && name.compare(0, n, k) == 0 && name[n] == '-') {
                     kind = k;
@@ -1062,13 +1119,15 @@ private:
             c.kind = kind;
             c.path = path;
             c.version = probe_version(kind, path);
-            c.name = std::string(kind == "maa" ? "MAA 核心" : "MaaEnd 核心") + " " + c.version;
-            c.source = "download";
+            c.name = std::string(kind == "maa" ? "MAA 核心" : (kind == "maaend" ? "MaaEnd 核心" : "StarRailCopilot"))
+                   + (c.version.empty() ? "" : " " + c.version);
+            c.source = "import";
             c.created_at = util::now_sec();
             bool has_same_kind = std::any_of(cores_.begin(), cores_.end(), [&](const CoreInfo& x) {
                 return x.kind == kind;
             });
             c.is_default = !has_same_kind;
+            if (kind == "src" && c.core_ver.empty()) c.core_ver = c.version;
             cores_.push_back(c);
         }
         if (!cores_.empty()) save();

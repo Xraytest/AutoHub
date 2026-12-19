@@ -13,6 +13,7 @@
 #include "adapters/adapter.hpp"
 #include "adapters/maa_adapter.hpp"
 #include "adapters/maaend_adapter.hpp"
+#include "adapters/src_adapter.hpp"
 #include "json.hpp"
 #include "util.hpp"
 #include "worker_main.hpp"
@@ -24,6 +25,7 @@ namespace hub {
 static std::unique_ptr<IAdapter> make_adapter(const std::string& kind) {
     if (kind == "maa") return std::make_unique<MaaAdapter>();
     if (kind == "maaend") return std::make_unique<MaaEndAdapter>();
+    if (kind == "src") return std::make_unique<StarRailAdapter>();
     return nullptr;
 }
 
@@ -75,7 +77,7 @@ int worker_main(const std::string& kind, const mj::Value& input_cfg) {
     // Direct protocol callers retain their relative input semantics too. Only
     // this worker process changes cwd/environment, before any core is loaded.
     const auto cfg = util::resolve_worker_paths(input_cfg, util::absolute_path("."));
-    if (kind != "maa" && kind != "maaend") {
+    if (kind != "maa" && kind != "maaend" && kind != "src") {
         printf("{\"error\":\"unknown worker kind\"}\n");
         return 2;
     }
