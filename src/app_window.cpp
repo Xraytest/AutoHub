@@ -11,6 +11,7 @@
 #include <shellapi.h>   // r25：Shell_NotifyIcon（系统托盘注册）
 #include <fstream>
 #include <sstream>
+#include <cmath>
 #include <ctime>
 #include <gdiplus.h>
 #pragma comment(lib, "gdiplus.lib")   // 预览帧 PNG 解码
@@ -1464,7 +1465,6 @@ void MaaHubWindow::open_edit_executor(const std::string& id) {
         edit_end_sc_ = idx_of(sc, {"screendc", "framepool", "dxgidesktopdup", "gdi", "printwindow"}, 0);
         edit_end_mm_ = idx_of(mm, {"seize", "sendmessage", "postmessage", "legacyevent"}, 0);
         edit_end_km_ = idx_of(km, {"seize", "sendmessage", "postmessage", "legacyevent"}, 0);
-        edit_end_fit_ = e.connect.get_str("fit_window", "1280x720");
     }
     show_edit_exec_ = true;
 }
@@ -1515,7 +1515,7 @@ void MaaHubWindow::draw_edit_exec_overlay() {
     RECT cl = logical_client_rect();
     gui_.scrim(cl);
 
-    const int W = 400, H = (edit_exec_kind_ == "maa") ? 328 : 292;
+    const int W = 400, H = (edit_exec_kind_ == "maa") ? 328 : 260;
     RECT card{ (cl.right - W) / 2, (cl.bottom - H) / 2, (cl.right + W) / 2, (cl.bottom + H) / 2 };
     gui_.round_rect(card, gui_.theme.panel, gui_.theme.border, 6);
     std::wstring hdr = edit_exec_kind_ == "maa"
@@ -1578,8 +1578,6 @@ void MaaHubWindow::draw_edit_exec_overlay() {
                             edit_end_km_);
         if (kp >= 0) edit_end_km_ = kp;
         y += 32;
-        gui_.text(lx, y + 4, L"\u7a97\u53e3\u9002\u914d", gui_.theme.dim, gui_.font_small);
-        gui_.text_input("editexec-fit", { rx, y, rw, y + 24 }, edit_end_fit_, L"1280x720 / off");
     }
 
     {
@@ -9831,7 +9829,6 @@ void MaaHubWindow::action_save_edit_executor() {
         cpatch.set("screencap_method", kSc[std::clamp(edit_end_sc_, 0, 4)]);
         cpatch.set("mouse_method", kIn[std::clamp(edit_end_mm_, 0, 3)]);
         cpatch.set("keyboard_method", kIn[std::clamp(edit_end_km_, 0, 3)]);
-        cpatch.set("fit_window", edit_end_fit_.empty() ? "1280x720" : edit_end_fit_);
     }
 
     edit_saving_ = true;
@@ -10466,9 +10463,21 @@ void MaaHubWindow::page_settings(RECT content) {
             set_upd_source_   = st.update_source == "github" ? 1
                               : st.update_source == "mirrorchyan" ? 2 : 0;
             set_gh_token_     = st.github_token;
+            auto inf_idx = [](const std::string& v) {
+                return v == "cpu" ? 1 : v == "directml" ? 2 : v == "webgpu" ? 3 : 0;
+            };
+            set_inf_maa_ = inf_idx(st.inference_maa);
+            set_inf_maaend_ = inf_idx(st.inference_maaend);
             settings_loaded_ = true;
         }
     }
+
+    // 右侧固定设置分类快速跳转；左侧滚动区让出导航列宽度，避免文字被遮挡。
+    RECT full = content;
+    constexpr int SET_NAV_W = 96;
+    constexpr int SET_NAV_GAP = 6;
+    const bool show_nav = (full.right - full.left) > 320;
+    if (show_nav) content.right = full.right - SET_NAV_W - SET_NAV_GAP;
 
     int view_h = content.bottom - content.top;
     int& measured = content_h_["settings"];
@@ -10481,9 +10490,11 @@ void MaaHubWindow::page_settings(RECT content) {
     int y = y0;
     // 全页统一标签列宽：地址/代理/Mirror酱/GitHub Token/更新渠道/LLM 输入框同一条左对齐线
     const int FORM_LBL = 110;
-    auto group = [&](const wchar_t* title) {
+    std::map<std::string, int> anchors;
+    auto group = [&](const char* id, const wchar_t* title) {
         // 官方设置页是 HandyControl TitleElement：小节标题为普通加粗文字 + 分隔线，
         // 不是整块主色高亮条
+        if (id) anchors[id] = y - y0;
         gui_.text(content.left, y + 2, title, gui_.theme.text, gui_.font_bold);
         y += 22;
         gui_.divider({ content.left, y, rr, y + 1 });
@@ -10497,7 +10508,7 @@ void MaaHubWindow::page_settings(RECT content) {
     };
 
     // ---------------- 更新与代理 ----------------
-    group(L"\u66f4\u65b0\u4e0e\u4ee3\u7406");
+    group("proxy", L"\u66f4\u65b0\u4e0e\u4ee3\u7406");
     int mi = gui_.option_strip("set-proxy-mode",
                                { content.left, y, content.left + 330, y + 26 },
                                { L"\u4e0d\u4f7f\u7528\u4ee3\u7406", L"HTTP \u4ee3\u7406",
@@ -10534,15 +10545,37 @@ void MaaHubWindow::page_settings(RECT content) {
     note(L"\u7559\u7a7a\u5219\u6309 GitHub \u2192 gh-proxy \u2192 ghfast \u2192 moeyy \u987a\u5e8f\u56de\u9000");
 
     // ---------------- 连接设置 ----------------
-    group(L"\u8fde\u63a5\u8bbe\u7f6e");
-    note(L"\u5b98\u65b9\u5171 24 \u9879\u3002MaaHub \u5df2\u5b9e\u73b0\u5176\u6838\u5fc3\u90e8\u5206\uff1a"
-         L"\u81ea\u52a8\u68c0\u6d4b\u8fde\u63a5\u3001\u6bcf\u6b21\u91cd\u65b0\u68c0\u6d4b\u3001\u8fde\u63a5\u914d\u7f6e\u3001\u8fde\u63a5\u5730\u5740\u3001"
-         L"\u622a\u56fe\u65b9\u5f0f\u3001\u9f20\u6807\u8f93\u5165\u3001\u952e\u76d8\u8f93\u5165\u3001\u89e6\u63a7\u6a21\u5f0f\u3002\n"
-         L"\u8fd9\u4e9b\u9879\u76ee\u524d\u5728\u5404\u6267\u884c\u5668\u7684\u300c\u5f00\u59cb\u5524\u9192\u300d\u4efb\u52a1\u9762\u677f\u4e2d\u914d\u7f6e\uff08\u6bcf\u6267\u884c\u5668\u72ec\u7acb\uff09\uff1b"
+    group("connect", L"\u8fde\u63a5\u8bbe\u7f6e");
+    note(L"\u5b98\u65b9\u5171 24 \u9879\u3002MaaHub \u5df2\u5b9e\u73b0\u5176\u6838\u5fc3\u90e8\u5206\uff1a\n"
+         L"\u81ea\u52a8\u68c0\u6d4b\u8fde\u63a5\u3001\u6bcf\u6b21\u91cd\u65b0\u68c0\u6d4b\u3001"
+         L"\u8fde\u63a5\u914d\u7f6e\u3001\u8fde\u63a5\u5730\u5740\u3001\u622a\u56fe\u65b9\u5f0f\u3001\u9f20\u6807\u8f93\u5165\u3001\n"
+         L"\u952e\u76d8\u8f93\u5165\u3001\u89e6\u63a7\u6a21\u5f0f\u3002\n"
+         L"\u8fd9\u4e9b\u9879\u76ee\u524d\u5728\u5404\u6267\u884c\u5668\u7684\u300c\u5f00\u59cb\u5524\u9192\u300d\u4efb\u52a1\u9762\u677f\u4e2d\u914d\u7f6e\uff08\u6bcf\u6267\u884c\u5668\u72ec\u7acb\uff09\uff1b\n"
          L"\u5176\u4f59\u4e3a\u6a21\u62df\u5668\u4e13\u5c5e\uff08ADB \u66ff\u6362\u3001\u7a97\u53e3\u6062\u590d\u7b49\uff09\u3002");
 
+    // ---------------- 推理后端 ----------------
+    group("inference", L"\u63a8\u7406\u540e\u7aef");
+    {
+        const std::vector<std::wstring> inf_opts{ L"\u81ea\u52a8", L"CPU", L"DirectML", L"WebGPU" };
+        gui_.text(content.left, y + 4, L"MAA", gui_.theme.dim, gui_.font_small);
+        int im = gui_.option_strip("set-inf-maa",
+                                   { content.left + FORM_LBL, y, rr, y + 26 },
+                                   inf_opts, set_inf_maa_);
+        if (im >= 0) set_inf_maa_ = im;
+        y += 32;
+        gui_.text(content.left, y + 4, L"MaaEnd", gui_.theme.dim, gui_.font_small);
+        int ie = gui_.option_strip("set-inf-maaend",
+                                   { content.left + FORM_LBL, y, rr, y + 26 },
+                                   inf_opts, set_inf_maaend_);
+        if (ie >= 0) set_inf_maaend_ = ie;
+        y += 34;
+        note(L"MAA\uff1a\u8d70 MaaCore \u9759\u6001\u9009\u9879\uff08OCR\uff09\uff1b\u81ea\u52a8=\u6838\u5fc3\u9ed8\u8ba4\uff0cDirectML/WebGPU \u81ea\u52a8\u9009\u663e\u5361\u3002\n"
+             L"MaaEnd\uff1a\u8d70 MaaFramework \u8d44\u6e90\u9009\u9879\uff1b\u81ea\u52a8\u4f18\u5148 DirectML\u2192WebGPU\u2192CPU\u3002\n"
+             L"\u4fee\u6539\u540e\u81ea\u52a8\u91cd\u542f\u5bf9\u5e94\u7c7b\u578b\u7684\u6267\u884c\u5668\u751f\u6548\u3002");
+    }
+
     // ---------------- 界面设置 ----------------
-    group(L"\u754c\u9762\u8bbe\u7f6e");
+    group("ui", L"\u754c\u9762\u8bbe\u7f6e");
     {
         // 官方 界面设置-界面主题（light/dark/system）
         int cur = set_theme_ == "dark" ? 1 : (set_theme_ == "system" ? 2 : 0);
@@ -10578,7 +10611,7 @@ void MaaHubWindow::page_settings(RECT content) {
          L"\u65e5\u5fd7\u5361\u7247\u6837\u5f0f\u7b49\uff08MaaHub \u672a\u5b9e\u73b0\uff09");
 
             // ---------------- 启动设置（官方 9 项，MaaHub 实现可行子集）----------------
-    group(L"\u542f\u52a8\u8bbe\u7f6e");
+    group("startup", L"\u542f\u52a8\u8bbe\u7f6e");
     {
         // 值已在一次性回填里赋好；这里每帧重赋会覆盖用户勾选
         struct U { const char* key; const wchar_t* label; bool* val; };
@@ -10598,7 +10631,7 @@ void MaaHubWindow::page_settings(RECT content) {
     }
 
     // ---------------- 更新设置（对齐 MAA 官方 Update 组）----------------
-    group(L"\u66f4\u65b0\u8bbe\u7f6e");
+    group("update", L"\u66f4\u65b0\u8bbe\u7f6e");
     {
         // 值已在一次性回填里赋好；这里每帧重赋会覆盖用户勾选
         struct U { const char* key; const wchar_t* label; bool* val; };
@@ -10634,7 +10667,7 @@ void MaaHubWindow::page_settings(RECT content) {
 
 
 // ---------------- 智能规划（LLM）----------------
-    group(L"\u667a\u80fd\u89c4\u5212\uff08LLM\uff09");
+    group("llm", L"\u667a\u80fd\u89c4\u5212\uff08LLM\uff09");
     {
         CheckState es = set_llm_enabled_ ? CheckState::On : CheckState::Off;
         gui_.checkbox3("set-llm-enabled", { content.left, y, content.left + 240, y + 24 },
@@ -10683,6 +10716,67 @@ void MaaHubWindow::page_settings(RECT content) {
     measured = y - y0 + 12;
     if (measured < view_h) measured = view_h;
     gui_.end_scroll();
+    settings_nav_anchors_ = anchors;
+    if (show_nav) {
+        // 右侧固定分类导航：不随内容滚动，点击跳到对应分组顶部。
+        struct NavItem { const char* id; const wchar_t* label; };
+        static const NavItem kNav[] = {
+            { "proxy", L"\u66f4\u65b0\u4e0e\u4ee3\u7406" },
+            { "connect", L"\u8fde\u63a5\u8bbe\u7f6e" },
+            { "inference", L"\u63a8\u7406\u540e\u7aef" },
+            { "ui", L"\u754c\u9762\u8bbe\u7f6e" },
+            { "startup", L"\u542f\u52a8\u8bbe\u7f6e" },
+            { "update", L"\u66f4\u65b0\u8bbe\u7f6e" },
+            { "llm", L"\u667a\u80fd\u89c4\u5212" },
+        };
+        const int nav_n = (int)(sizeof(kNav) / sizeof(kNav[0]));
+        const int nav_x = full.right - SET_NAV_W;
+        RECT panel{ nav_x, full.top, full.right, (std::min)(full.bottom, full.top + 30 + nav_n * 27 + 8) };
+        gui_.round_rect(panel, gui_.theme.card_bg, gui_.theme.border, 4);
+        gui_.text(nav_x + 8, full.top + 8, L"\u8bbe\u7f6e\u5206\u7c7b", gui_.theme.dim, gui_.font_small);
+        int active = 0;
+        const int max_scroll = measured > view_h ? measured - view_h : 0;
+        bool keep_clicked = false;
+        if (!settings_nav_active_.empty() && settings_nav_target_scroll_ >= 0.0f &&
+            std::fabs(sy - settings_nav_target_scroll_) <= 4.0f) {
+            for (int i = 0; i < nav_n; ++i) {
+                if (settings_nav_active_ == kNav[i].id) {
+                    active = i;
+                    keep_clicked = true;
+                    break;
+                }
+            }
+        }
+        if (!keep_clicked) {
+            if (!settings_nav_active_.empty() &&
+                (settings_nav_target_scroll_ < 0.0f ||
+                 std::fabs(sy - settings_nav_target_scroll_) > 4.0f)) {
+                settings_nav_active_.clear();
+            }
+            if (max_scroll > 0 && sy >= (float)max_scroll - 2.0f) {
+                active = nav_n - 1;
+            } else {
+                for (int i = 0; i < nav_n; ++i) {
+                    auto it = anchors.find(kNav[i].id);
+                    if (it != anchors.end() && sy + 16.0f >= (float)it->second) active = i;
+                }
+            }
+        }
+        int ny = full.top + 28;
+        for (int i = 0; i < nav_n; ++i) {
+            RECT br{ nav_x + 6, ny, full.right - 6, ny + 24 };
+            const std::string bid = std::string("set-nav-") + kNav[i].id;
+            if (gui_.button(bid.c_str(), br, kNav[i].label, i == active ? 1 : 0)) {
+                auto it = anchors.find(kNav[i].id);
+                float target = it != anchors.end() ? (float)it->second : 0.0f;
+                if (target > (float)max_scroll) target = (float)max_scroll;
+                settings_nav_active_ = kNav[i].id;
+                settings_nav_target_scroll_ = target;
+                scroll_["settings"] = target;
+            }
+            ny += 27;
+        }
+    }
 }
 
 
@@ -10701,10 +10795,16 @@ void MaaHubWindow::action_save_settings() {
          upd_install = set_upd_install_;
     int upd_channel = set_upd_channel_, upd_source = set_upd_source_;
     std::string gh_token = set_gh_token_;
+    std::string inf_maa = set_inf_maa_ == 1 ? "cpu" : set_inf_maa_ == 2 ? "directml"
+                       : set_inf_maa_ == 3 ? "webgpu" : "auto";
+    std::string inf_maaend = set_inf_maaend_ == 1 ? "cpu" : set_inf_maaend_ == 2 ? "directml"
+                          : set_inf_maaend_ == 3 ? "webgpu" : "auto";
     post_action([this, mode, host, port, user, pass, cdk, enabled, url, key, model, theme,
                  auto_start, start_min, start_run,
-                 upd_check, upd_sched, upd_dl, upd_install, upd_channel, upd_source, gh_token] {
+                 upd_check, upd_sched, upd_dl, upd_install, upd_channel, upd_source, gh_token,
+                 inf_maa, inf_maaend] {
         // update 返回真实落盘结果；LLM 配置保存后立即生效
+        AppSettings prev = hub_->app_settings();
         bool ok = hub_->settings().update([&](AppSettings& s) {
             s.proxy_mode = mode;
             s.proxy_host = host;
@@ -10729,11 +10829,18 @@ void MaaHubWindow::action_save_settings() {
             s.update_source = upd_source == 1 ? "github"
                             : upd_source == 2 ? "mirrorchyan" : "auto";
             s.github_token = gh_token;
+            s.inference_maa = inf_maa;
+            s.inference_maaend = inf_maaend;
         });
         if (ok) {
             sync_auto_start_registry(auto_start);
             hub_->reload_llm_config();
-            set_notice("设置已保存");
+            const bool maa_changed = prev.inference_maa != inf_maa;
+            const bool end_changed = prev.inference_maaend != inf_maaend;
+            if (maa_changed) hub_->apply_inference_backend("maa");
+            if (end_changed) hub_->apply_inference_backend("maaend");
+            set_notice(maa_changed || end_changed ? "设置已保存，推理后端已应用"
+                                                  : "设置已保存");
         } else {
             // 写盘失败通常因为 state 目录被占用/只读（杀软、同步盘）
             set_notice("设置保存失败：无法写入 " + util::data_sub("state") + "\\settings.json");

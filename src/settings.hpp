@@ -52,6 +52,15 @@ struct AppSettings {
     bool copilot_operbox_assist = false;
     bool copilot_use_formation = false;
     int copilot_formation_index = 1;
+    // 推理后端（按核心类型区分）：auto | cpu | directml | webgpu
+    // MAA 走 MaaCore 静态选项（OCR），MaaEnd 走 MaaFramework 资源选项。
+    std::string inference_maa = "auto";
+    std::string inference_maaend = "auto";
+
+    static std::string normalize_inference_backend(const std::string& v) {
+        if (v == "cpu" || v == "directml" || v == "webgpu") return v;
+        return "auto";
+    }
 
     mj::Value to_json() const {
         mj::Value v = mj::Value::object();
@@ -97,6 +106,10 @@ struct AppSettings {
         cp.set("use_formation", copilot_use_formation);
         cp.set("formation_index", copilot_formation_index);
         v.set("copilot", std::move(cp));
+        mj::Value inf = mj::Value::object();
+        inf.set("maa", inference_maa);
+        inf.set("maaend", inference_maaend);
+        v.set("inference", std::move(inf));
         return v;
     }
 
@@ -144,6 +157,10 @@ struct AppSettings {
             s.copilot_use_formation = cp->get_bool("use_formation", false);
             s.copilot_formation_index = (int)cp->get_int("formation_index", 1);
             if (s.copilot_formation_index < 1 || s.copilot_formation_index > 4) s.copilot_formation_index = 1;
+        }
+        if (auto* inf = v.find("inference")) {
+            s.inference_maa = normalize_inference_backend(inf->get_str("maa", "auto"));
+            s.inference_maaend = normalize_inference_backend(inf->get_str("maaend", "auto"));
         }
         return s;
     }

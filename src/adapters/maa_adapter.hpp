@@ -5,6 +5,10 @@
 #include "../mumu_manager.hpp"
 
 #include <windows.h>
+#include <dxgi.h>
+#include <cctype>
+#include <cstdio>
+#pragma comment(lib, "dxgi.lib")
 
 namespace hub {
 
@@ -77,6 +81,7 @@ public:
             + util::worker_data_key("maa", exec_id);
         util::ensure_dir(user_dir);
         fn_.AsstSetUserDir(user_dir.c_str());
+        apply_inference_backend();
         if (!fn_.AsstLoadResource(st_.install_dir.c_str())) {
             st_.error = "AsstLoadResource failed";
             return false;
@@ -448,6 +453,66 @@ public:
     }
 
 private:
+    // MAA 的推理后端由 Hub 设置页下发（auto/cpu/directml/webgpu）。
+    // MaaCore 走进程级静态选项：1=cpu_ocr，2=gpu_ocr；GPU 选择器格式为
+    // "<directml|webgpu>:<index|luid:16位十六进制>"，与官方 GUI 的 Performance 设置一致。
+    // 这里默认选显存最大的非软件 DXGI 适配器（LUID 唯一对应，DirectML/WebGPU 通用）。
+    static std::string preferred_gpu_selector() {
+        IDXGIFactory1* factory = nullptr;
+        if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1),
+                                      reinterpret_cast<void**>(&factory))) || !factory) {
+            return "0";
+        }
+        bool found = false;
+        LONGLONG best_mem = -1;
+        DXGI_ADAPTER_DESC1 best{};
+        for (UINT i = 0;; ++i) {
+            IDXGIAdapter1* adapter = nullptr;
+            if (factory->EnumAdapters1(i, &adapter) != S_OK || !adapter) break;
+            DXGI_ADAPTER_DESC1 desc{};
+            if (SUCCEEDED(adapter->GetDesc1(&desc))) {
+                const bool software = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
+                const LONGLONG mem = static_cast<LONGLONG>(desc.DedicatedVideoMemory);
+                if (!software && (!found || mem > best_mem)) {
+                    best = desc;
+                    best_mem = mem;
+                    found = true;
+                }
+            }
+            adapter->Release();
+        }
+        factory->Release();
+        if (!found) return "0";
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "luid:%08X%08X",
+                      static_cast<unsigned>(best.AdapterLuid.HighPart),
+                      static_cast<unsigned>(best.AdapterLuid.LowPart));
+        return buf;
+    }
+
+    void apply_inference_backend() {
+        std::string backend = cfg_.get_str("inference_backend", "auto");
+        for (char& c : backend) c = (char)tolower((unsigned char)c);
+        if (backend != "cpu" && backend != "directml" && backend != "webgpu") backend = "auto";
+        if (backend == "auto") {
+            util::trace("maa inference backend=auto (core default)");
+            return;
+        }
+        if (!fn_.AsstSetStaticOption) {
+            util::trace("maa inference backend=" + backend + " skipped: AsstSetStaticOption missing");
+            return;
+        }
+        if (backend == "cpu") {
+            const bool ok = fn_.AsstSetStaticOption(1, "");
+            util::trace(std::string("maa inference backend=cpu ret=") + (ok ? "1" : "0"));
+            return;
+        }
+        const std::string selector = backend + ":" + preferred_gpu_selector();
+        const bool ok = fn_.AsstSetStaticOption(2, selector.c_str());
+        util::trace("maa inference backend=" + backend + " selector=" + selector
+                    + " ret=" + (ok ? "1" : "0"));
+    }
+
     // ------------------------------------------------------------ 符号
     struct Fn {
         void* (*AsstCreate)() = nullptr;

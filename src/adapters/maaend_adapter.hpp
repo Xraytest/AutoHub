@@ -5,6 +5,7 @@
 
 #include <windows.h>
 #include <atomic>
+#include <cstdint>
 #include <random>
 #include <algorithm>
 #include <set>
@@ -899,6 +900,7 @@ public:
         if (!tasker_) { st_.error = "MaaTaskerCreate failed"; return false; }
         res_ = fn_.MaaResourceCreate();
         if (!res_) { st_.error = "MaaResourceCreate failed"; return false; }
+        apply_inference_backend();
         std::string res_path = st_.install_dir + "\\resource";
         int64_t rid = fn_.MaaResourcePostBundle(res_, res_path.c_str());
         if (rid <= 0) { st_.error = "MaaResourcePostBundle failed"; return false; }
@@ -1126,12 +1128,34 @@ public:
         return def;
     }
 
-    bool parse_fit_window(int& fw, int& fh) const {
-        std::string fit = cfg_.get_path_str("connect.fit_window", "1280x720");
-        const size_t xp = fit.find('x');
-        fw = atoi(fit.c_str());
-        fh = xp == std::string::npos ? 0 : atoi(fit.c_str() + xp + 1);
-        return fit != "off" && fit != "none" && fw > 0 && fh > 0;
+    // 程序自适应的 PC 窗口基准：MaaFramework pipeline 模板按 1280x720 设计，
+    // 不再暴露「窗口适配」用户选项；窗口一旦被改动就自动拉回该基准。
+    static constexpr int kFitW = 1280;
+    static constexpr int kFitH = 720;
+
+    // 推理后端由 Hub 设置页按核心类型下发（自动/CPU/DirectML/WebGPU）。
+    // MaaFramework 走 MaaResourceSetOption：1=设备，2=执行提供器；必须在 PostBundle 前设置。
+    // 提供器枚举：Auto=0、CPU=1、DirectML=2、WebGPU=5；设备：Auto=-1、CPU=-2。
+    void apply_inference_backend() {
+        std::string backend = cfg_.get_str("inference_backend", "auto");
+        for (char& c : backend) c = (char)tolower((unsigned char)c);
+        if (backend != "cpu" && backend != "directml" && backend != "webgpu") backend = "auto";
+        int32_t ep = 0, dev = -1;
+        if (backend == "cpu") { ep = 1; dev = -2; }
+        else if (backend == "directml") { ep = 2; }
+        else if (backend == "webgpu") { ep = 5; }
+        bool ep_ok = true, dev_ok = true;
+        if (ep != 0 || dev != -1) {
+            if (!fn_.MaaResourceSetOption) {
+                util::trace("maaend inference backend=" + backend + " skipped: MaaResourceSetOption missing");
+                return;
+            }
+            if (ep != 0) ep_ok = fn_.MaaResourceSetOption(res_, 2, &ep, sizeof(ep)) != 0;
+            if (dev != -1) dev_ok = fn_.MaaResourceSetOption(res_, 1, &dev, sizeof(dev)) != 0;
+        }
+        util::trace("maaend inference backend=" + backend + " ep=" + std::to_string(ep)
+                    + " dev=" + std::to_string(dev) + " ep_ok=" + std::to_string(ep_ok ? 1 : 0)
+                    + " dev_ok=" + std::to_string(dev_ok ? 1 : 0));
     }
 
     static void ensure_endfield_registry_resolution(int w, int h) {
@@ -1166,8 +1190,6 @@ public:
     }
 
     void check_and_refit_window() const {
-        int fw = 0, fh = 0;
-        if (!parse_fit_window(fw, fh)) return;
         HWND hwnd = nullptr;
         double now = util::now_sec();
         {
@@ -1182,12 +1204,12 @@ public:
         if (!IsWindow(hwnd) || !GetClientRect(hwnd, &cr)) return;
         const int cur_w = (int)(cr.right - cr.left);
         const int cur_h = (int)(cr.bottom - cr.top);
-        if (cur_w == fw && cur_h == fh) return;
+        if (cur_w == kFitW && cur_h == kFitH) return;
 
-        ensure_endfield_registry_resolution(fw, fh);
+        ensure_endfield_registry_resolution(kFitW, kFitH);
         int cw = 0, ch = 0;
-        const bool fitted = util::fit_client_size(hwnd, fw, fh, &cw, &ch);
-        util::trace("maaend auto-refit client want=" + std::to_string(fw) + "x" + std::to_string(fh)
+        const bool fitted = util::fit_client_size(hwnd, kFitW, kFitH, &cw, &ch);
+        util::trace("maaend auto-refit client want=" + std::to_string(kFitW) + "x" + std::to_string(kFitH)
                     + " was=" + std::to_string(cur_w) + "x" + std::to_string(cur_h)
                     + " actual=" + std::to_string(cw) + "x" + std::to_string(ch)
                     + (fitted ? " ok" : " stuck"));
@@ -1226,7 +1248,6 @@ public:
             st_.last_error = "game window not found (class=" + cls + ", title~/" + title + "/). 请先启动终末地客户端。";
             return false;
         }
-        int fw = 0, fh = 0;
         int client_w = 0, client_h = 0;
         if (adb_mode) {
             // 模拟器：不做窗口校正，分辨率由设备自己给（1280x720 与模板基准一致）
@@ -1235,30 +1256,24 @@ public:
         // 客户区必须与 pipeline 基准尺寸一致。游戏被拉成 1280x768 这类非 16:9
         // 尺寸后，UI 图标相对模板整体缩放，模板匹配会静默失败——DailyRewards
         // 就是在这里空转的（WorldMenu 图标在 ROI 内却匹配不上）。
-        const bool do_fit = parse_fit_window(fw, fh);
-        if (do_fit) {
-            ensure_endfield_registry_resolution(fw, fh);
-            const bool fitted = util::fit_client_size(wi.hwnd, fw, fh, &client_w, &client_h);
-            util::trace("maaend fit client want=" + std::to_string(fw) + "x" + std::to_string(fh) +
-                        " actual=" + std::to_string(client_w) + "x" + std::to_string(client_h) +
-                        (fitted ? " ok" : " stuck"));
-            if (fitted) Sleep(500);   // 尺寸确实变了才需要等渲染跟上
-            // r25：只告警不拒连——实测部分任务在缩放图上仍能 ret=true
-            // （AutoCollectSchedule），拒连会把能跑的链路一起杀掉；但必须说清：
-            // 抓图会被等比缩放到基准高度（实测 1280x768 → 1200x720），
-            // x>1200 的模板 ROI 越界、识别静默失败（AutoEcoFarm 即栽在这里）。
-            if (client_w > 0 && client_h > 0
-                && (long long)client_w * fh != (long long)client_h * fw) {
-                util::trace("maaend WARN client " + std::to_string(client_w) + "x" + std::to_string(client_h)
-                    + " != fit target " + std::to_string(fw) + "x" + std::to_string(fh)
-                    + " : capture scales to ~" + std::to_string((long long)fh * client_w / client_h)
-                    + "x" + std::to_string(fh)
-                    + ", ROIs beyond will silently fail; set the game to 16:9"
-                    + " or match connect.fit_window to its real size");
-            }
-        } else {
-            RECT cr{};
-            if (GetClientRect(wi.hwnd, &cr)) { client_w = (int)(cr.right - cr.left); client_h = (int)(cr.bottom - cr.top); }
+        // 窗口适配已由程序自适应：始终拉回模板基准，不再读取用户配置。
+        ensure_endfield_registry_resolution(kFitW, kFitH);
+        const bool fitted = util::fit_client_size(wi.hwnd, kFitW, kFitH, &client_w, &client_h);
+        util::trace("maaend fit client want=" + std::to_string(kFitW) + "x" + std::to_string(kFitH) +
+                    " actual=" + std::to_string(client_w) + "x" + std::to_string(client_h) +
+                    (fitted ? " ok" : " stuck"));
+        if (fitted) Sleep(500);   // 尺寸确实变了才需要等渲染跟上
+        // r25：只告警不拒连——实测部分任务在缩放图上仍能 ret=true
+        // （AutoCollectSchedule），拒连会把能跑的链路一起杀掉；但必须说清：
+        // 抓图会被等比缩放到基准高度（实测 1280x768 → 1200x720），
+        // x>1200 的模板 ROI 越界、识别静默失败（AutoEcoFarm 即栽在这里）。
+        if (client_w > 0 && client_h > 0
+            && (long long)client_w * kFitH != (long long)client_h * kFitW) {
+            util::trace("maaend WARN client " + std::to_string(client_w) + "x" + std::to_string(client_h)
+                + " != fit target " + std::to_string(kFitW) + "x" + std::to_string(kFitH)
+                + " : capture scales to ~" + std::to_string((long long)kFitH * client_w / client_h)
+                + "x" + std::to_string(kFitH)
+                + ", ROIs beyond will silently fail; set the game to 16:9");
         }
         }
         uint64_t sc = method_value(cfg_, "connect.screencap_method", 32, screencap_names());
@@ -1733,6 +1748,7 @@ private:
         bool (*MaaTaskerAddContextSink)(void*, void*, void*) = nullptr;
         void* (*MaaResourceCreate)() = nullptr;
         void (*MaaResourceDestroy)(void*) = nullptr;
+        bool (*MaaResourceSetOption)(void*, int, void*, uint64_t) = nullptr;
         int64_t (*MaaResourcePostBundle)(void*, const char*) = nullptr;
         int (*MaaResourceWait)(void*, int64_t) = nullptr;
         int (*MaaResourceStatus)(void*, int64_t) = nullptr;
@@ -1796,6 +1812,7 @@ private:
         sym(fn_.MaaTaskerAddContextSink, "MaaTaskerAddContextSink");   // 旧核心可缺省
         ok &= sym(fn_.MaaResourceCreate, "MaaResourceCreate");
         ok &= sym(fn_.MaaResourceDestroy, "MaaResourceDestroy");
+        sym(fn_.MaaResourceSetOption, "MaaResourceSetOption");   // 手动指定推理后端用；旧核心缺省即跳过
         ok &= sym(fn_.MaaResourcePostBundle, "MaaResourcePostBundle");
         ok &= sym(fn_.MaaResourceWait, "MaaResourceWait");
         ok &= sym(fn_.MaaResourceStatus, "MaaResourceStatus");

@@ -498,7 +498,6 @@ private:
     int edit_end_sc_ = 0;                 // 0=screendc 1=framepool 2=dxgidesktopdup 3=gdi 4=printwindow
     int edit_end_mm_ = 0;                 // 0=seize 1=sendmessage 2=postmessage 3=legacyevent
     int edit_end_km_ = 0;                 // 0=seize 1=sendmessage 2=postmessage 3=legacyevent
-    std::string edit_end_fit_ = "1280x720";
     bool edit_confirm_del_ = false;
     // 绑定下拉在打开弹窗时冻结 id 与标签：快照变化不会让选项和保存值错位
     std::vector<std::wstring> edit_emu_labels_;
@@ -563,6 +562,11 @@ private:
     int  set_upd_source_ = 0;    // 0=自动 1=GitHub 2=Mirror酱
     std::string set_gh_token_;
     bool settings_loaded_ = false;
+    int set_inf_maa_ = 0;       // 0=自动 1=CPU 2=DirectML 3=WebGPU
+    int set_inf_maaend_ = 0;    // 同上（按核心类型分别保存）
+    std::map<std::string, int> settings_nav_anchors_;   // 设置分组 → 内容滚动偏移
+    std::string settings_nav_active_;                   // 点击跳转后保持选中的分类
+    float settings_nav_target_scroll_ = -1.0f;
     // 规划
     int planner_sel_ = 0;
     std::string goal_ = "清理所有执行器的今日日常，理智/体力富余时继续刷关";

@@ -2664,6 +2664,35 @@ public:
     // 保存设置后让 LLM 配置立即生效（llm_cfg_ 原先只在构造时读一次）
     void reload_llm_config() { load_llm_config(); }
 
+    // 推理后端设置变更后同步到对应核心类型的执行器配置；已启动的 worker 重启后生效。
+    void apply_inference_backend(const std::string& kind) {
+        if (kind != "maa" && kind != "maaend") return;
+        if (!settings_) return;
+        const AppSettings st = settings_->get();
+        const std::string desired = AppSettings::normalize_inference_backend(
+            kind == "maa" ? st.inference_maa : st.inference_maaend);
+        std::map<std::string, ExecutorEntry> changes;
+        std::vector<std::string> restart;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            for (const auto& kv : executors_) {
+                if (kv.second.kind != kind) continue;
+                if (kv.second.config.get_str("inference_backend", "auto") == desired) continue;
+                changes.emplace(kv.first, kv.second);
+            }
+            if (changes.empty()) return;
+            std::string err;
+            if (!commit_executor_edits_locked(changes, restart, err)) {
+                util::trace("[infer] sync " + kind + " failed: " + err);
+                return;
+            }
+        }
+        for (const auto& id : restart) {
+            util::trace("[infer] restart executor " + id + " kind=" + kind + " backend=" + desired);
+            restart_worker(id);
+        }
+    }
+
     // 后台线程：并行拉起所有执行器 worker
     // 串行时总耗时 = Σ(每个执行器 spawn+discover+load)，MaaEnd 的 load 要 ~6s，
     // 多执行器时启动被拖到 7s+。各执行器彼此独立，改为并发后总耗时 ≈ max(单个)。
@@ -3170,6 +3199,13 @@ private:
         wcfg.set("display_name", e.label);
         wcfg.set("game_window_class", "UnityWndClass");
         wcfg.set("game_window_title_regex", e.kind == "maa" ? "Arknights" : "Endfield");
+        std::string inf_backend = "auto";
+        if (settings_) {
+            const AppSettings st = settings_->get();
+            inf_backend = e.kind == "maa" ? st.inference_maa : st.inference_maaend;
+        }
+        wcfg.set("inference_backend",
+                 AppSettings::normalize_inference_backend(inf_backend));
         mj::Value conn = default_connect(e.kind);
         // 执行器上的覆盖项（UI/CLI 写入）逐键合并
         if (e.connect.is_object()) {

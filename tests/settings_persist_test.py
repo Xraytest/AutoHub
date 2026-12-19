@@ -28,6 +28,49 @@ LAYOUT_CASES = [
     ({"sched_layout": "bogus"}, "double"),
 ]
 
+# 推理后端按核心类型分别持久化；缺省/非法值回退 auto
+INFERENCE_CASES = [
+    (None, {"maa": "auto", "maaend": "auto"}),
+    ({"maa": "directml", "maaend": "webgpu"},
+     {"maa": "directml", "maaend": "webgpu"}),
+    ({"maa": "cpu", "maaend": "bogus"}, {"maa": "cpu", "maaend": "auto"}),
+]
+
+
+def run_inference_case(i, inf, expected, exe, state):
+    data = {
+        "proxy": {"mode": "none", "host": "127.0.0.1", "port": 7890,
+                  "user": "", "pass": ""},
+        "mirrorchyan_cdk": "",
+        "llm": {"enabled": False, "base_url": "https://api.deepseek.com",
+                "api_key": "", "model": "deepseek-chat"},
+        "startup_update": {},
+    }
+    if inf is not None:
+        data["inference"] = inf
+    state.parent.mkdir(parents=True, exist_ok=True)
+    state.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        r = subprocess.run([str(exe), "--settings-dump"], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=60, cwd=exe.parent,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(f"  推理用例 {i}: FAIL（{e}）")
+        return False
+    if r.returncode != 0:
+        print(f"  推理用例 {i}: FAIL（退出码 {r.returncode}）: {r.stderr.strip()}")
+        return False
+    try:
+        got = json.loads(r.stdout).get("inference")
+    except Exception as e:
+        print(f"  推理用例 {i}: FAIL（JSON 解析失败: {e}）")
+        return False
+    ok = got == expected
+    print(f"  推理用例 {i}: {'PASS' if ok else 'FAIL'}")
+    if not ok:
+        print(f"    inference: 期望 {expected} 实际 {got}")
+    return ok
+
 
 def run_layout_case(i, ui, expected, exe, state):
     data = {
@@ -118,6 +161,8 @@ def main():
         results = [run_case(i, su, exe, state) for i, su in enumerate(CASES, 1)]
         results += [run_layout_case(i, ui, exp, exe, state)
                     for i, (ui, exp) in enumerate(LAYOUT_CASES, 1)]
+        results += [run_inference_case(i, inf, exp, exe, state)
+                    for i, (inf, exp) in enumerate(INFERENCE_CASES, 1)]
     all_ok = all(results)
     print("\n" + ("ALL PASS" if all_ok else "FAILED"))
     return 0 if all_ok else 1
