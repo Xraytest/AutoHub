@@ -182,6 +182,26 @@ def run_suite(sandbox, exe):
         check("终末地实例 GPU auto 可用", rc_za == 0 and "GPU_SET" in out_za,
               (out_za + err_za).strip())
         emulators.write_bytes(original_gpu_bytes)
+    # 基础镜像冻结/隐藏/解绑/禁止调用回归
+    rc_f, out_f, err_f = cli("freeze", "emu-test1")
+    row_f = json.loads(emulators.read_bytes())["emulators"][0]
+    check("freeze 设置 is_base/frozen", rc_f == 0 and "FROZEN" in out_f and
+          row_f.get("is_base") is True and row_f.get("frozen") is True,
+          (out_f + err_f).strip())
+    rc_l, out_l, _ = cli("list")
+    check("默认模拟器列表隐藏冻结基础镜像", "emu-test1" not in out_l and "instances=0" in out_l,
+          out_l.strip()[:120])
+    rc_la, out_la, _ = cli("list", "--all")
+    check("--all 显示冻结基础镜像与 frozen=1", "emu-test1" in out_la and "frozen=1" in out_la,
+          out_la.strip()[:160])
+    rejected("冻结基础镜像不可启动", ("start", "emu-test1"), 1, "基础镜像已冻结")
+    rejected("冻结基础镜像不可修改 GPU", ("gpu", "emu-test1", "auto"), 1, "基础镜像已冻结")
+    rejected("冻结基础镜像不可绑定执行器", ("bind", "exec-maa1", "emu-test1"), 1, "冻结")
+    rc_u, out_u, err_u = cli("unfreeze", "emu-test1")
+    row_u = json.loads(emulators.read_bytes())["emulators"][0]
+    check("unfreeze 清除基础镜像标记", rc_u == 0 and "UNFROZEN" in out_u and
+          not row_u.get("is_base", False) and not row_u.get("frozen", False),
+          (out_u + err_u).strip())
     rc_auto, _, _ = cli("gpu", "emu-test1", "auto")
     check("GPU 恢复 auto 不影响后续删除测试", rc_auto == 0)
 
