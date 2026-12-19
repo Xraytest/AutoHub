@@ -1,5 +1,5 @@
-// 核心管理：MAA / MaaEnd 核心的登记、版本探测、检查更新、拉取与更新
-// - 核心 = 一个可用的 MAA/MaaEnd 程序目录（含 MaaCore.dll / MaaFramework.dll + resource）
+// 核心管理：MAA / MaaEnd / StarRailCopilot 核心的登记、版本探测、检查更新、拉取与更新
+// - 核心 = 一个可用的 MAA/MaaEnd/StarRailCopilot 程序目录
 // - 支持三种来源：adopt（收养本机已有安装）/ download（从官方源拉取）/ manual（手动登记）
 // - 下载走 WinHTTP，多源回退（直连 GitHub → gh-proxy → ghfast → moeyy → Mirror酱）
 // - 解包使用 Windows 自带 tar.exe（支持 zip），零第三方依赖
@@ -234,7 +234,7 @@ public:
             snapshot = cores_;
         }
         std::vector<CoreInfo> next;
-        for (const char* k : { "maa", "maaend" }) {
+        for (const char* k : { "maa", "maaend", "src" }) {
             CoreInfo chosen;
             for (const auto& c : snapshot) {
                 if (c.kind != k) continue;
@@ -242,11 +242,15 @@ public:
             }
             if (chosen.id.empty()) continue;
             chosen.is_default = true;
-            chosen.name = (std::string(k) == "maa") ? "MAA Core" : "MaaEnd Core";
+            chosen.name = (std::string(k) == "maa") ? "MAA Core"
+                        : (std::string(k) == "maaend" ? "MaaEnd Core" : "StarRailCopilot");
             if (std::string(k) == "maaend") {
                 std::string fv = read_version_from_files("maaend", chosen.path);
                 if (!fv.empty()) chosen.version = fv;
                 if (chosen.core_ver.empty()) chosen.core_ver = probe_dll_version("maaend", chosen.path);
+            } else if (std::string(k) == "src") {
+                if (chosen.version.empty()) chosen.version = read_version_from_files("src", chosen.path);
+                if (chosen.core_ver.empty()) chosen.core_ver = chosen.version;
             } else {
                 if (chosen.version.empty()) chosen.version = probe_version("maa", chosen.path);
                 if (chosen.core_ver.empty()) {
@@ -281,6 +285,9 @@ public:
     std::string sync_executor_core(const std::string& exec_id, const std::string& kind, bool force = false) {
         CoreInfo c = default_core(kind);
         if (c.id.empty() || c.path.empty() || exec_id.empty()) return "";
+        // StarRailCopilot 目录较大（含 toolkit/assets）且配置按执行器命名隔离，
+        // 直接共享核心目录，不再为每个执行器复制一份。
+        if (kind == "src") return c.path;
         std::string dst = cores_root_ + "\\executors\\" + exec_id;
         std::string marker_path = dst + "\\.core_sync";
         std::string want = c.id + "|" + c.version + "|" + c.core_ver + "|" + c.path;
@@ -395,11 +402,11 @@ public:
         c.id = "core-" + util::random_hex(8);
         c.kind = kind;
         c.path = dest;
-        c.name = (kind == "maa" ? "MAA Core" : "MaaEnd Core");
+        c.name = (kind == "maa" ? "MAA Core" : (kind == "maaend" ? "MaaEnd Core" : "StarRailCopilot"));
         c.source = "import";
         c.created_at = util::now_sec();
         c.version = version;
-        c.core_ver = probe_dll_version(kind, dest);
+        c.core_ver = (kind == "src") ? version : probe_dll_version(kind, dest);
         c.is_default = true;
         {
             std::lock_guard<std::mutex> lk(mtx_);
@@ -443,11 +450,15 @@ public:
     // ---------------------------------------------------------------- 版本探测
     // 子进程加载 DLL 查询真实版本（MaaCore Ver / MaaEnd Core Ver），失败返回空串
     static std::string probe_dll_version(const std::string& kind, const std::string& path) {
-        wchar_t exe[MAX_PATH];
-        GetModuleFileNameW(nullptr, exe, MAX_PATH);
-        std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --core-version "
+        const auto exe = util::exe_path();
+        if (exe.empty()) return {};
+        const auto wd = util::utf8_to_wide(util::runtime_dir());
+        const auto temp = util::utf8_to_wide(util::runtime_temp_dir());
+        auto env = util::make_env_block(L"", temp);
+        if (wd.empty() || temp.empty() || env.empty()) return {};
+        std::wstring cmd = L"\"" + exe + L"\" --core-version "
                            + util::utf8_to_wide(kind) + L" \""
-                           + util::utf8_to_wide(path) + L"\"";
+                           + util::utf8_to_wide(util::absolute_path(path)) + L"\"";
         SECURITY_ATTRIBUTES sa{};
         sa.nLength = sizeof(sa);
         sa.bInheritHandle = TRUE;
@@ -464,7 +475,8 @@ public:
             std::vector<wchar_t> cmdv(cmd.begin(), cmd.end());
             cmdv.push_back(L'\0');
             if (CreateProcessW(nullptr, cmdv.data(), nullptr, nullptr, TRUE,
-                               CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+                               CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, env.data(),
+                               wd.c_str(), &si, &pi)) {
                 CloseHandle(wp);
                 wp = nullptr;
                 std::string out;
@@ -495,6 +507,7 @@ public:
     }
 
     static std::string probe_version(const std::string& kind, const std::string& path) {
+        if (kind == "src") return read_version_from_files("src", path);
         if (kind == "maaend") {
             std::string fv = read_version_from_files(kind, path);
             if (!fv.empty()) return fv;
@@ -506,6 +519,48 @@ public:
     }
 
     static std::string read_version_from_files(const std::string& kind, const std::string& path) {
+        // StarRailCopilot: 可选 .maahub-src-version，否则从目录/上级路径提取语义化版本号
+        if (kind == "src") {
+            std::string hint;
+            if (util::read_file(path + "\\.maahub-src-version", hint)) {
+                hint = util::trim_ascii(hint);
+                if (!hint.empty()) return hint;
+            }
+            auto extract_from = [](const std::string& text) -> std::string {
+                for (size_t i = 0; i < text.size(); ++i) {
+                    if (text[i] < '0' || text[i] > '9') continue;
+                    if (i > 0 && ((text[i - 1] >= '0' && text[i - 1] <= '9') || text[i - 1] == '.')) continue;
+                    size_t j = i, dots = 0, digits = 0;
+                    while (j < text.size()) {
+                        if (text[j] >= '0' && text[j] <= '9') { ++digits; ++j; }
+                        else if (text[j] == '.' && dots < 2 && j + 1 < text.size()
+                                 && text[j + 1] >= '0' && text[j + 1] <= '9') { ++dots; ++j; }
+                        else break;
+                    }
+                    if (dots == 2 && digits >= 3 && (j >= text.size() || (text[j] < '0' || text[j] > '9'))) {
+                        if (j >= text.size() || text[j] != '.') return text.substr(i, j - i);
+                    }
+                }
+                return "";
+            };
+            // 优先看目录基名（如 src-0.5.8 / StarRailCopilot_0.5.8_full）
+            size_t slash = path.find_last_of("\\/");
+            std::string base = slash == std::string::npos ? path : path.substr(slash + 1);
+            std::string v = extract_from(base);
+            if (!v.empty()) return v;
+            std::string content;
+            if (util::read_file(path + "\\resources\\app.asar", content) && content.size() > 32) {
+                size_t pos = content.find("\"version\"");
+                if (pos != std::string::npos && pos < 2 * 1024 * 1024) {
+                    size_t q = content.find('"', pos + 10);
+                    if (q != std::string::npos && q + 1 < content.size()) {
+                        size_t r = content.find('"', q + 1);
+                        if (r != std::string::npos && r - q - 1 < 32) return content.substr(q + 1, r - q - 1);
+                    }
+                }
+            }
+            return "";
+        }
         // MaaEnd: interface.json 的 version 字段
         std::string content;
         if (kind == "maaend") {
@@ -531,6 +586,13 @@ public:
         if (kind == "maa") return util::file_exists(path + "\\MaaCore.dll");
         if (kind == "maaend") return util::file_exists(path + "\\maafw\\MaaFramework.dll")
                                   && util::file_exists(path + "\\interface.json");
+        if (kind == "src") {
+            const bool python_ok = util::file_exists(path + "\\toolkit\\python.exe")
+                                || util::file_exists(path + "\\python.exe");
+            return util::file_exists(path + "\\src.py")
+                && util::file_exists(path + "\\module\\alas.py")
+                && python_ok;
+        }
         return false;
     }
 
@@ -685,6 +747,13 @@ public:
         return http_get(url, timeout_ms, settings, headers);
     }
 
+    // POST JSON：返回 true 表示请求完成并收到响应（任意状态码；与官方评价接口一致），false 表示网络异常。
+    static bool post_json(const std::string& url, const std::string& body, std::string& response,
+                          int timeout_ms = 15000, const AppSettings* settings = nullptr,
+                          const std::vector<std::pair<std::string, std::string>>& headers = {}) {
+        return http_post_impl(url, body, response, timeout_ms, settings, headers);
+    }
+
     static bool download_file(const std::string& url, const std::string& dest,
                               std::atomic<int>* progress = nullptr,
                               const AppSettings* settings = nullptr) {
@@ -694,8 +763,12 @@ public:
     static bool extract_zip(const std::string& zip_path, const std::string& out_dir,
                             DWORD timeout_ms = 600000) {
         util::ensure_dir(out_dir);
-        std::wstring cmd = L"tar.exe -xf \"" + util::utf8_to_wide(zip_path) + L"\" -C \""
-                           + util::utf8_to_wide(out_dir) + L"\"";
+        const auto wd = util::utf8_to_wide(util::runtime_dir());
+        const auto temp = util::utf8_to_wide(util::runtime_temp_dir());
+        auto env = util::make_env_block(L"", temp);
+        if (wd.empty() || temp.empty() || env.empty()) return false;
+        std::wstring cmd = L"tar.exe -xf \"" + util::utf8_to_wide(util::absolute_path(zip_path)) + L"\" -C \""
+                           + util::utf8_to_wide(util::absolute_path(out_dir)) + L"\"";
         STARTUPINFOW si{};
         si.cb = sizeof(si);
         si.dwFlags = STARTF_USESHOWWINDOW;
@@ -704,7 +777,8 @@ public:
         std::vector<wchar_t> cmdv(cmd.begin(), cmd.end());
         cmdv.push_back(L'\0');
         if (!CreateProcessW(nullptr, cmdv.data(), nullptr, nullptr, FALSE,
-                            CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+                            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, env.data(),
+                            wd.c_str(), &si, &pi)) {
             return false;
         }
         DWORD wr = WaitForSingleObject(pi.hProcess, timeout_ms);
@@ -986,6 +1060,25 @@ private:
             for (auto& c : arr->items()) {
                 CoreInfo ci = CoreInfo::from_json(c);
                 if (ci.name != c.get_str("name", "")) healed = true;
+                // Only heal the specific prefix used by our old install layout.
+                // Do not touch external imports or a still usable legacy path.
+                const auto old_root = util::utf8_to_wide(util::exe_dir() + "\\cores\\");
+                auto old_path = util::utf8_to_wide(ci.path);
+                std::replace(old_path.begin(), old_path.end(), L'/', L'\\');
+                if (old_path.size() > old_root.size() &&
+                    _wcsnicmp(old_path.c_str(), old_root.c_str(), old_root.size()) == 0 &&
+                    !valid_core_dir(ci.kind, ci.path)) {
+                    const auto suffix = old_path.substr(old_root.size());
+                    const auto new_root = util::utf8_to_wide(cores_root_ + "\\");
+                    const auto candidate = util::absolute_path(util::wide_to_utf8(new_root + suffix));
+                    const auto wide_candidate = util::utf8_to_wide(candidate);
+                    if (wide_candidate.size() > new_root.size() &&
+                        _wcsnicmp(wide_candidate.c_str(), new_root.c_str(), new_root.size()) == 0 &&
+                        valid_core_dir(ci.kind, candidate)) {
+                        ci.path = candidate;
+                        healed = true;
+                    }
+                }
                 cores_.push_back(std::move(ci));
             }
         }
@@ -1011,7 +1104,7 @@ private:
         for (auto& name : names) {
             // 目录名固定是 <kind>-<version>；先判 maaend，"maa-" 前缀才不会抢走它
             std::string kind;
-            for (const char* k : { "maaend", "maa" }) {
+            for (const char* k : { "maaend", "maa", "src" }) {
                 size_t n = strlen(k);
                 if (name.size() > n + 1 && name.compare(0, n, k) == 0 && name[n] == '-') {
                     kind = k;
@@ -1026,13 +1119,15 @@ private:
             c.kind = kind;
             c.path = path;
             c.version = probe_version(kind, path);
-            c.name = std::string(kind == "maa" ? "MAA 核心" : "MaaEnd 核心") + " " + c.version;
-            c.source = "download";
+            c.name = std::string(kind == "maa" ? "MAA 核心" : (kind == "maaend" ? "MaaEnd 核心" : "StarRailCopilot"))
+                   + (c.version.empty() ? "" : " " + c.version);
+            c.source = "import";
             c.created_at = util::now_sec();
             bool has_same_kind = std::any_of(cores_.begin(), cores_.end(), [&](const CoreInfo& x) {
                 return x.kind == kind;
             });
             c.is_default = !has_same_kind;
+            if (kind == "src" && c.core_ver.empty()) c.core_ver = c.version;
             cores_.push_back(c);
         }
         if (!cores_.empty()) save();
@@ -1143,6 +1238,52 @@ private:
         while (WinHttpReadData(req, buf, sizeof(buf), &n) && n > 0) out.append(buf, n);
         WinHttpCloseHandle(req); WinHttpCloseHandle(conn); WinHttpCloseHandle(session);
         return out;
+    }
+
+    static bool http_post_impl(const std::string& url, const std::string& body, std::string& response,
+                               int timeout_ms, const AppSettings* settings,
+                               const std::vector<std::pair<std::string, std::string>>& headers) {
+        response.clear();
+        std::wstring host, path;
+        INTERNET_PORT port;
+        bool https;
+        parse_url(url, host, path, port, https);
+        HINTERNET session = open_session(timeout_ms, settings);
+        if (!session) return false;
+        HINTERNET conn = WinHttpConnect(session, host.c_str(), port, 0);
+        if (!conn) { WinHttpCloseHandle(session); return false; }
+        HINTERNET req = WinHttpOpenRequest(conn, L"POST", path.c_str(), nullptr,
+                                           WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                           https ? WINHTTP_FLAG_SECURE : 0);
+        if (!req) { WinHttpCloseHandle(conn); WinHttpCloseHandle(session); return false; }
+        DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+        WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect));
+        std::wstring header_block;
+        bool has_ct = false, has_accept = false;
+        for (auto& [hk, hv] : headers) {
+            std::string low = hk;
+            for (char& ch : low) if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+            if (low == "content-type") has_ct = true;
+            if (low == "accept") has_accept = true;
+            header_block += util::utf8_to_wide(hk) + L": " + util::utf8_to_wide(hv) + L"\r\n";
+        }
+        if (!has_ct) header_block += L"Content-Type: application/json\r\n";
+        if (!has_accept) header_block += L"Accept: application/json\r\n";
+        if (!WinHttpSendRequest(req, header_block.c_str(), (DWORD)-1L,
+                                (LPVOID)body.data(), (DWORD)body.size(),
+                                (DWORD)body.size(), 0)) {
+            WinHttpCloseHandle(req); WinHttpCloseHandle(conn); WinHttpCloseHandle(session);
+            return false;
+        }
+        if (!WinHttpReceiveResponse(req, nullptr)) {
+            WinHttpCloseHandle(req); WinHttpCloseHandle(conn); WinHttpCloseHandle(session);
+            return false;
+        }
+        char buf[16384];
+        DWORD n = 0;
+        while (WinHttpReadData(req, buf, sizeof(buf), &n) && n > 0) response.append(buf, n);
+        WinHttpCloseHandle(req); WinHttpCloseHandle(conn); WinHttpCloseHandle(session);
+        return true;
     }
 
     static bool http_download(const std::string& url, const std::string& dest,

@@ -41,9 +41,26 @@ struct AppSettings {
     std::string github_token;                    // GitHub API Token（提高限额）
     // 界面主题（官方 GuiSettings）：light | dark | system
     std::string theme = "light";
+    // 定时计划页布局样式：double = 双列（默认，选双列即恒为双列）| single = 单列
+    std::string sched_layout = "double";
     // 上次浏览页面与选中执行器记忆
     std::string last_page = "executor";
     std::string last_exec_id;
+    // 自动战斗（Copilot）官方持久化选项：一图流 Token/开关、使用编队、一图流辅助编队
+    std::string yituliu_token;
+    bool yituliu_enabled = false;
+    bool copilot_operbox_assist = false;
+    bool copilot_use_formation = false;
+    int copilot_formation_index = 1;
+    // 推理后端（按核心类型区分）：auto | cpu | directml | webgpu
+    // MAA 走 MaaCore 静态选项（OCR），MaaEnd 走 MaaFramework 资源选项。
+    std::string inference_maa = "auto";
+    std::string inference_maaend = "auto";
+
+    static std::string normalize_inference_backend(const std::string& v) {
+        if (v == "cpu" || v == "directml" || v == "webgpu") return v;
+        return "auto";
+    }
 
     mj::Value to_json() const {
         mj::Value v = mj::Value::object();
@@ -80,7 +97,19 @@ struct AppSettings {
         mj::Value ui = mj::Value::object();
         ui.set("last_page", last_page);
         ui.set("last_exec_id", last_exec_id);
+        ui.set("sched_layout", sched_layout);
         v.set("ui", std::move(ui));
+        mj::Value cp = mj::Value::object();
+        cp.set("yituliu_token", yituliu_token);
+        cp.set("yituliu_enabled", yituliu_enabled);
+        cp.set("operbox_assist", copilot_operbox_assist);
+        cp.set("use_formation", copilot_use_formation);
+        cp.set("formation_index", copilot_formation_index);
+        v.set("copilot", std::move(cp));
+        mj::Value inf = mj::Value::object();
+        inf.set("maa", inference_maa);
+        inf.set("maaend", inference_maaend);
+        v.set("inference", std::move(inf));
         return v;
     }
 
@@ -118,6 +147,20 @@ struct AppSettings {
         if (auto* ui = v.find("ui")) {
             s.last_page = ui->get_str("last_page", "executor");
             s.last_exec_id = ui->get_str("last_exec_id", "");
+            // 只认 single；缺省和异常值都回到默认双列
+            s.sched_layout = ui->get_str("sched_layout", "double") == "single" ? "single" : "double";
+        }
+        if (auto* cp = v.find("copilot")) {
+            s.yituliu_token = cp->get_str("yituliu_token", "");
+            s.yituliu_enabled = cp->get_bool("yituliu_enabled", false);
+            s.copilot_operbox_assist = cp->get_bool("operbox_assist", false);
+            s.copilot_use_formation = cp->get_bool("use_formation", false);
+            s.copilot_formation_index = (int)cp->get_int("formation_index", 1);
+            if (s.copilot_formation_index < 1 || s.copilot_formation_index > 4) s.copilot_formation_index = 1;
+        }
+        if (auto* inf = v.find("inference")) {
+            s.inference_maa = normalize_inference_backend(inf->get_str("maa", "auto"));
+            s.inference_maaend = normalize_inference_backend(inf->get_str("maaend", "auto"));
         }
         return s;
     }

@@ -21,7 +21,8 @@ public:
     BootDisplay(const BootDisplay&) = delete;
     BootDisplay& operator=(const BootDisplay&) = delete;
     ~BootDisplay();
-    bool begin(const std::string& root, const std::string& instance, int index, const std::string& uuid, std::string& error);
+    bool begin(const std::string& root, const std::string& instance, int index, const std::string& uuid,
+               bool force_dedicated, std::string& error);
     bool delivered() const;
 };
 }

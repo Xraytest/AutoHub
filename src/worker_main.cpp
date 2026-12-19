@@ -13,9 +13,11 @@
 #include "adapters/adapter.hpp"
 #include "adapters/maa_adapter.hpp"
 #include "adapters/maaend_adapter.hpp"
+#include "adapters/src_adapter.hpp"
 #include "json.hpp"
 #include "util.hpp"
 #include "worker_main.hpp"
+#include "worker_paths.hpp"
 
 namespace hub {
 
@@ -23,6 +25,7 @@ namespace hub {
 static std::unique_ptr<IAdapter> make_adapter(const std::string& kind) {
     if (kind == "maa") return std::make_unique<MaaAdapter>();
     if (kind == "maaend") return std::make_unique<MaaEndAdapter>();
+    if (kind == "src") return std::make_unique<StarRailAdapter>();
     return nullptr;
 }
 
@@ -65,11 +68,30 @@ static mj::Value status_to_json(const AppStatus& s, const mj::Value& cfg) {
     v.set("game_title", s.game_title);
     v.set("agents_alive", (int64_t)s.agents_alive);
     v.set("agents_total", (int64_t)s.agents_total);
+    v.set("offline_abort", s.offline_abort);
     if (!s.log_state.empty()) v.set("fw_log", s.log_state);
     return v;
 }
 
-int worker_main(const std::string& kind, const mj::Value& cfg) {
+int worker_main(const std::string& kind, const mj::Value& input_cfg) {
+    // Direct protocol callers retain their relative input semantics too. Only
+    // this worker process changes cwd/environment, before any core is loaded.
+    const auto cfg = util::resolve_worker_paths(input_cfg, util::absolute_path("."));
+    if (kind != "maa" && kind != "maaend" && kind != "src") {
+        printf("{\"error\":\"unknown worker kind\"}\n");
+        return 2;
+    }
+    const auto root = util::utf8_to_wide(util::runtime_dir());
+    const auto temp = util::utf8_to_wide(util::runtime_temp_dir());
+    const auto cwd = root + L"\\" + util::utf8_to_wide(
+        util::worker_data_key(kind.c_str(), cfg.get_str("exec_id", "")));
+    if (!root.empty()) CreateDirectoryW(cwd.c_str(), nullptr);
+    if (root.empty() || !util::ordinary_dir(cwd) || !util::ordinary_dir(temp) ||
+        !SetCurrentDirectoryW(cwd.c_str()) || !SetEnvironmentVariableW(L"TEMP", temp.c_str()) ||
+        !SetEnvironmentVariableW(L"TMP", temp.c_str())) {
+        printf("{\"error\":\"cannot initialize worker runtime\"}\n");
+        return 2;
+    }
     util::trace("worker start kind=" + kind);
     auto adapter = make_adapter(kind);
     if (!adapter) {
@@ -150,6 +172,10 @@ int worker_main(const std::string& kind, const mj::Value& cfg) {
                 mj::Value arr = mj::Value::array();
                 for (auto& t : adapter->task_catalog()) arr.push(t);
                 reply(true, std::move(arr));
+            } else if (cmd == "task_groups") {
+                reply(true, adapter->task_groups());
+            } else if (cmd == "task_presets") {
+                reply(true, adapter->task_presets());
             } else if (cmd == "override") {
                 mj::Value out = mj::Value::object();
                 bool ok = adapter->build_override(req.get_str("task", ""), req["params"], out);

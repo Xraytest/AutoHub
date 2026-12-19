@@ -5,6 +5,7 @@
 #include <atomic>
 #include "util.hpp"   // ProcHandle / util 辅助
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <set>
 #include <memory>
@@ -19,6 +20,7 @@
 #include "hub.hpp"
 #include "json.hpp"
 #include "stage_catalog.hpp"
+#include "pixel_paint.hpp"
 #include "util.hpp"
 #include "config_import.hpp"
 
@@ -50,9 +52,12 @@ public:
     void debug_select_task(const std::string& task);
     void debug_show_advanced() { advanced_view_ = true; }
     void debug_open_add_task();
+    void debug_open_end_preset();
+    void debug_apply_end_preset(const std::string& name);
     void debug_open_ctx_menu(const std::string& task);
     void debug_open_new_exec();
     void debug_open_new_emu();
+    void debug_open_edit_schedule(bool smart_agent);
     void debug_open_emu_preview(const std::string& id) { start_emu_preview(id); }
     static std::string task_type_name(const std::string& key);
     std::vector<std::string> debug_task_keys(const std::string& id);
@@ -106,6 +111,8 @@ private:
     void draw_add_task_overlay(RECT area, const std::string& id, const std::string& kind,
                                bool busy = false);
     void draw_post_action(RECT area, const std::string& id);
+    void draw_preset_overlay(RECT area, const std::string& id, bool busy);
+    bool apply_maaend_preset(const std::string& id, const mj::Value& preset, bool notify = true);
     void draw_task_ctx_menu();
     void draw_rename_box(RECT area, const std::string& id);
     void draw_new_exec_overlay();
@@ -167,14 +174,57 @@ private:
     bool resolve_copilot_params(const std::string& id, mj::Value& params,
                                 std::string& error) const;
     void action_fetch_copilot_code(const std::string& code_or_url);
+    void open_external_url(const std::string& url);
+    void copilot_sync_operbox(const std::string& exec_id);
+    void copilot_rate_web(int web_id, int rating);
+    void push_ui_log(const std::string& exec_id, const std::string& text, const char* category = "info");
 
     std::string copilot_path_;
     std::map<std::string, bool> copilot_opt_;
     std::string copilot_stage_;
     int copilot_type_ = 0;            // 0=Copilot 1=SSSCopilot 2=ParadoxCopilot
+    int copilot_tab_ = 0;             // 0=主线/故事集 1=保全派驻 2=悖论模拟 3=其他活动
     int copilot_loop_ = 1;
-    int copilot_support_ = 0;         // 0=不用 1=按需 2=随机
+    int copilot_support_ = 1;         // 0=不用 1=补漏(按需) 2=随机
+    bool copilot_use_support_ = false;// 借助战开关（对齐 MAA：勾选后才选策略）
     std::string copilot_support_name_;
+    bool copilot_use_list_ = false;   // 多作业模式
+    std::vector<std::string> cp_list_paths_;   // 作业列表（文件路径，按添加顺序）
+    std::vector<std::string> cp_list_names_;   // 对应「关卡名」覆盖（空 = 用 JSON 关卡名）
+    std::vector<bool> cp_list_checked_;        // 是否参与多作业执行（官方 IsChecked）
+    std::vector<bool> cp_list_raid_;           // 是否突袭（官方 IsRaid）
+    std::vector<bool> cp_list_nav_override_;   // 是否用名称覆盖导航名
+    int cp_list_sel_ = -1;
+    // 追加自定干员（官方 UserAdditional：name / skill 0..3 / module 0..4）
+    std::string cp_add_name_in_;
+    int cp_add_skill_in_ = 0;
+    int cp_add_module_in_ = 0;        // 0=不使用模组 1=χ 2=γ 3=α 4=Δ
+    bool cp_add_edit_ = false;
+    std::vector<std::string> cp_add_name_;
+    std::vector<int> cp_add_skill_;
+    std::vector<int> cp_add_module_;
+    // 官方 Copilot 剩余功能
+    bool copilot_use_formation_ = false;   // 使用编队
+    int copilot_formation_index_ = 1;      // 编队 1..4
+    bool copilot_enable_operbox_ = false;  // 使用一图流数据辅助编队
+    bool copilot_loop_enabled_ = false;    // 循环次数开关（保全/其他活动单作业）
+    int copilot_web_id_ = 0;               // 来自 PRTS 的作业 ID（>0 显示评价）
+    bool copilot_rated_ = false;           // 本次已评价
+    std::string copilot_video_url_;        // 视频链接（doc.details 中 BV/av）
+    std::string copilot_map_url_;          // 自动战斗地图坐标
+    std::string copilot_fetched_for_;      // 自动拉取防重复（路径框内的代码）
+    bool copilot_prefs_loaded_ = false;    // 首次进入 Copilot 页从设置载入
+    bool cp_list_loaded_ = false;          // 首次进入 Copilot 页加载作业列表
+    // 一图流辅助编队（设置写在 Copilot 页内，持久化到 settings.json）
+    bool yituliu_enabled_ = false;         // 从一图流获取干员数据（官方 EnableOperBoxYituliuApi）
+    std::string yituliu_token_;            // 一图流 OpenAPI Token
+    bool operbox_usable_ = false;          // data/OperBoxData.json 可用（source=yituliu 且有 skills）
+    std::string operbox_sync_text_;        // 上次同步时间 MM/dd HH:mm:ss
+    bool operbox_syncing_ = false;
+    bool operbox_cfg_open_ = false;        // 展开一图流配置区
+    bool operbox_state_inited_ = false;
+    double operbox_state_checked_ = 0.0;
+    std::string operbox_sync_note_;        // 同步结果提示
     bool copilot_clip_auto_ = false;
     std::string copilot_last_clip_;
     std::string copilot_scan_dir_;
@@ -187,19 +237,58 @@ private:
     std::string copilot_type_bound_path_;
     CopilotFileEntry copilot_preview_;
     std::string fetched_copilot_path_;   // msg_mtx_ 保护：神秘代码拉取回传给 UI 线程
+    int fetched_copilot_web_id_ = 0;     // msg_mtx_ 保护：拉取到的 PRTS 作业 ID
+    std::vector<std::string> fetched_copilot_set_paths_;   // msg_mtx_ 保护：作业集拉取结果
 
     // ToolboxView（小工具）
-    int toolbox_tab_ = 0;             // 0=公招 1=仓库与干员 2=生息演算 3=牛牛小游戏与视频识别
+    int toolbox_tab_ = 0;             // 0=公招 1=仓库与干员 2=生息演算 3=小游戏 4=视频识别
     int tb_ra_theme_ = 0;             // 0=Tales 1=Fire
     int tb_ra_mode_ = 0;              // 0=无存档 1=读档
     std::string tb_ra_tools_;
     int tb_ra_batches_ = 16;
     int tb_ra_inc_ = 0;
     bool tb_ra_clear_store_ = false;
-    int tb_mg_kind_ = 0;              // 0=活动商店 1=材料合成 2=自动升潜能 3=隐秘战线 4=视频识别
-    std::string tb_mg_shop_blacklist_;
-    bool tb_mg_use_normal_token_ = false;
-    std::string tb_mg_secret_event_;
+    // 小游戏（对齐 MAA GUI Toolbox → 小游戏：按官方分组选条目 + 对应选项）
+    std::string tb_mg_selected_ = "SS@Store@Begin";
+    std::string tb_mg_mid_for_;            // 中列缓存对应的小游戏条目（切换条目时复位滚动与高度）
+    bool tb_mg_shop_instrument_ = false;   // 活动商店常用黑名单：数据增补仪
+    bool tb_mg_shop_stick_ = false;        // 数据增补条
+    bool tb_mg_shop_lmd_ = false;          // 龙门币
+    bool tb_mg_shop_furniture_ = false;    // 家具零件
+    bool tb_mg_shop_other_ = false;        // 其他自定义商品
+    std::string tb_mg_shop_blacklist_;     // 其他自定义商品（分号分隔）
+    bool tb_mg_use_normal_token_ = false;  // 自动提升潜能：中坚信物不足时使用普通信物
+    int tb_mg_secret_ending_ = 0;          // 隐秘战线结局 A..E
+    std::string tb_mg_secret_event_;       // 隐秘战线优先系列事件（空/支援作战平台/游侠/诡影迷踪）
+    int tb_mg_sp_season_ = 1;              // 卫戍协议主题 0=盟约 1=规程
+    int tb_mg_sp_mode_ = 0;                // 0=刷角标 1=刷分
+    int tb_mg_sp_target_ = 0;              // 0=金色角标(3) 1=彩色角标(6)
+    int tb_mg_sp_runs_ = 60;               // 目标通关局数
+    // 小游戏·生息演算（官方 ReclamationUserControl 选项）
+    int tb_mg_ra_theme_ = 1;               // 0=Fire 1=Tales 2=RelaunchAnchor
+    int tb_mg_ra_mode_ = 1;                // 0=无存档 1=有存档 16=RA1 32=RA15 48=RA4
+    std::string tb_mg_ra_tools_;
+    int tb_mg_ra_inc_ = 0;                 // 0=连点 1=长按
+    int tb_mg_ra_batches_ = 16;
+    bool tb_mg_ra_clear_store_ = true;
+    // 小游戏·像素画自动填色
+    pixel_paint::Image pp_source_;
+    pixel_paint::Prepared pp_prepared_;
+    pixel_paint::Options pp_opts_;
+    pixel_paint::ConvertResult pp_result_;
+    bool pp_has_source_ = false;
+    bool pp_has_result_ = false;
+    std::string pp_status_;
+    HBITMAP pp_preview_bmp_ = nullptr;
+    bool pp_swipe_ = true;
+    int pp_grid_delay_ = 0;
+    bool pp_drag_active_ = false;
+    POINT pp_drag_start_{ 0, 0 };
+    float pp_drag_orig_x_ = 0, pp_drag_orig_y_ = 0, pp_drag_orig_w_ = 1, pp_drag_orig_h_ = 1;
+    std::string pp_pending_path_;          // 拖拽/剪贴板/文件选择后待载入
+    std::string pp_pending_text_;          // 剪贴板文字待渲染
+    bool pp_pending_clipboard_ = false;    // 待读取剪贴板图片/文件
+    int toolbox_log_w_ = 0;
     std::string tb_video_path_;
     int tb_depot_sub_ = 0;            // 0=仓库物品 1=干员Box
 
@@ -211,15 +300,21 @@ private:
     int edit_sched_exec_idx_ = 0;
     std::vector<std::string> edit_sched_exec_ids_;
     bool edit_sched_enabled_ = true;
+    bool edit_sched_agent_ = false;
     std::string edit_sched_times_ = "04:00";
     bool edit_sched_wd_[7] = { true, true, true, true, true, true, true };
     bool edit_sched_force_ = false;
     bool edit_sched_close_ = false;
     std::string edit_sched_config_ = "Default";
     std::string edit_sched_source_;
+    bool edit_sched_exec_orphan_ = false;    // 打开编辑时原执行器已不存在
+    bool edit_sched_exec_touched_ = false;   // 本次编辑中用户重新选过执行器
     void page_executors(RECT content);
     void page_cores(RECT content);
     void page_emulators(RECT content);
+    void draw_emu_management_overlay(RECT client);
+    void open_new_emu();
+    bool queue_emu_management(bool create, std::string game = {}, std::string name = {});
     void draw_emu_preview_overlay();
     void start_emu_preview(const std::string& id);
     void stop_emu_preview();
@@ -285,6 +380,11 @@ private:
     }
     void refresh_system_theme();
     std::vector<mj::Value> catalog_of(const std::string& kind) const;
+    // 执行器的官方预置任务分组（MaaEnd interface.json group；MAA 为空）
+    std::vector<mj::Value> task_groups_of(const std::string& id) const;
+    std::vector<mj::Value> task_presets_of(const std::string& id) const;
+    mj::Value snapshot_fields(std::initializer_list<const char*> keys) const;
+    mj::Value snapshot_exec_data(const std::string& id) const;
     // 取 executor 的 catalog 并按 task_order_（用户拖拽顺序）重排；
     // action_run_from / action_run_checked 共用同一排序口径（与左列显示一致）。
     std::vector<mj::Value> ordered_catalog_items(const std::string& id);
@@ -319,6 +419,8 @@ private:
     std::map<std::string, std::map<std::string, TaskUiState>> task_ui_;
     // 首次打开某执行器时按官方预设初始化勾选
     std::map<std::string, bool> task_ui_seeded_;
+    // 终末地「添加新任务」面板中折叠的官方分组（执行器 id → 折叠的分组名）
+    std::map<std::string, std::set<std::string>> task_group_collapsed_;
     // 任务面板参数同步控制（r24 P0：不再每帧从 Hub 拷贝参数并写回 task-params.json）
     std::string panel_synced_key_;      // 上次同步的 "exec|task"
     std::set<std::string> panel_loaded_; // 已从 Hub 同步过参数的 (exec,task)
@@ -365,6 +467,8 @@ private:
     std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
     // 「添加新任务」浮层（官方左列底部 TaskQueue.AddTask）
     bool show_add_task_ = false;
+    // MaaEnd「官方预设队列」浮层：基于 MaaEndCore 内置 tasks/preset 一键替换当前队列
+    bool show_preset_modal_ = false;
     // r32：帧初「有浮层开着」快照。用来区分「本帧刚按下打开浮层」的那次按键，
     // 否则浮层的「点外部关闭」会在同一帧把它自己关掉。
     bool modal_open_prev_ = false;
@@ -394,7 +498,6 @@ private:
     int edit_end_sc_ = 0;                 // 0=screendc 1=framepool 2=dxgidesktopdup 3=gdi 4=printwindow
     int edit_end_mm_ = 0;                 // 0=seize 1=sendmessage 2=postmessage 3=legacyevent
     int edit_end_km_ = 0;                 // 0=seize 1=sendmessage 2=postmessage 3=legacyevent
-    std::string edit_end_fit_ = "1280x720";
     bool edit_confirm_del_ = false;
     // 绑定下拉在打开弹窗时冻结 id 与标签：快照变化不会让选项和保存值错位
     std::vector<std::wstring> edit_emu_labels_;
@@ -407,8 +510,22 @@ private:
     // 每个执行器独立保留日志历史，避免 Hub 的全局事件缓冲被其他执行器挤掉。
     std::mutex log_mtx_;
     std::map<std::string, std::vector<mj::Value>> log_history_;
+    uint64_t last_log_event_seq_ = 0;   // 已并入 log_history_ 的 Hub 事件序号
     std::set<std::string> log_seen_;
     std::set<std::string> log_follow_tail_;
+    // 日志列行缓存：格式化与折行只对新增事件做一次，避免每帧重解析/重量宽。
+    // 仅 UI 线程读写（log_history_ 本身仍由 log_mtx_ 保护）。
+    struct LogRow { std::wstring time, text; COLORREF col = 0; int height = 26; };
+    struct LogRowsCache {
+        bool valid = false;
+        int maxw = -1;
+        COLORREF theme_bg = 0;
+        int64_t cleared_ts = 0;
+        size_t processed = 0;      // 已处理的历史事件条数
+        std::string last_id;       // 第 processed 条事件的 id，用于确认前缀未变
+        std::vector<LogRow> rows;
+    };
+    std::map<std::string, LogRowsCache> log_rows_cache_;
     // 右键「等待并停止」：等到本次 StageDrops 或 10 分钟上限。
     std::string wait_stop_exec_;
     double wait_stop_started_ = 0.0;
@@ -445,6 +562,11 @@ private:
     int  set_upd_source_ = 0;    // 0=自动 1=GitHub 2=Mirror酱
     std::string set_gh_token_;
     bool settings_loaded_ = false;
+    int set_inf_maa_ = 0;       // 0=自动 1=CPU 2=DirectML 3=WebGPU
+    int set_inf_maaend_ = 0;    // 同上（按核心类型分别保存）
+    std::map<std::string, int> settings_nav_anchors_;   // 设置分组 → 内容滚动偏移
+    std::string settings_nav_active_;                   // 点击跳转后保持选中的分类
+    float settings_nav_target_scroll_ = -1.0f;
     // 规划
     int planner_sel_ = 0;
     std::string goal_ = "清理所有执行器的今日日常，理智/体力富余时继续刷关";
@@ -482,7 +604,12 @@ private:
     std::string action_now_;
     int edit_save_state_ = 0;   // 0=无 1=成功 2=失败
     std::string edit_save_err_;
+    std::string emu_management_pending_;  // msg_mtx_
+    bool show_new_emu_ = false;
+    int new_emu_game_ = 0;
+    std::string new_emu_name_;
     std::string emu_confirm_del_;
+    std::string emu_confirm_name_;
     double last_emu_refresh_ = 0.0;
 
     // 模拟器画面预览：关闭只收起预览，模拟器继续在后台运行

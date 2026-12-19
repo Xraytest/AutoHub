@@ -1,12 +1,10 @@
-"""No admin, vendor downloads or live VM required. Run after build.bat release."""
+"""Run: python -B tests/mumu_core_test.py --exe <isolated-build>/MaaHub.exe."""
 import json
 import shutil
 import subprocess
-import tempfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-BUILD = ROOT / 'build'
+from emulator_manager_test import ROOT, artifact, isolated_directory
 
 
 def run(exe, *args, rc=0):
@@ -17,6 +15,7 @@ def run(exe, *args, rc=0):
 
 
 def main():
+    source = artifact(__doc__)
     for path in (ROOT / 'src').rglob('*'):
         if path.suffix not in ('.cpp', '.hpp'):
             continue
@@ -25,9 +24,9 @@ def main():
                         'find_mumu_manager_path', 'mumu-shell', '--show-mumu', 'mumu-setup-',
                         'draw_mumu_overlay', 'run_setup_action', 'control --vmindex'):
             assert keyword not in text, (keyword, path)
-    with tempfile.TemporaryDirectory(dir=BUILD, prefix='core-test-') as tmp:
+    with isolated_directory() as tmp:
         exe = Path(tmp) / 'MaaHub.exe'
-        shutil.copy2(BUILD / exe.name, exe)
+        shutil.copy2(source, exe)
         prefix = ('--cli', 'mumu')
         # Invalid private helper arguments must never enter GUI mode.
         vm_id = 'af3272ca-94c8-449e-9bb2-b10ef891226a'
@@ -45,6 +44,7 @@ def main():
         status = json.loads(run(exe, *prefix, 'status', '--json', rc=1))
         assert status['mode'] == 'core-only' and not status['installed']
         assert Path(status['root']) == exe.parent / 'MaaHubData' / 'emulators' / 'mumu-core'
+        assert Path(status['adb']) == exe.parent / 'MaaHubData' / 'emulators' / 'sdk' / 'platform-tools' / 'adb.exe'
         assert json.loads(run(exe, *prefix, 'list', rc=1))['instances'] == []
         for sub in ('install', 'plan', 'catalog', 'create', 'delete', 'rename', 'shell'):
             run(exe, *prefix, sub, 'shell', rc=2)
@@ -52,7 +52,7 @@ def main():
             run(exe, *prefix, sub, '0', rc=1)
             run(exe, *prefix, sub, '-1', rc=2)
         run(exe, *prefix, 'start', '0', '--wait', '0', rc=2)
-        assert not list(Path(tmp).rglob('*.exe'))[1:]
+        assert list(Path(tmp).rglob('*.exe')) == [exe]
         assert not Path(status['root']).exists()
         assert json.loads(run(exe, '--cli', 'emulators', 'status', '--json'))['instances'] == []
         image = Path(tmp) / 'emu.png'

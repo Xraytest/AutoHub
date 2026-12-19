@@ -5,6 +5,10 @@
 #include "../mumu_manager.hpp"
 
 #include <windows.h>
+#include <dxgi.h>
+#include <cctype>
+#include <cstdio>
+#pragma comment(lib, "dxgi.lib")
 
 namespace hub {
 
@@ -73,10 +77,11 @@ public:
         // MaaCore 各自的 asst.log（同一文件名）会因独占句柄竞争而集体静默丢日志
         // （2026-11-11 ENG01 实测：3 worker 共用 cache\maahub，仅 1 份日志幸存）。
         std::string exec_id = cfg_.get_str("exec_id", "");
-        std::string user_dir = st_.install_dir + "\\cache\\"
-            + (exec_id.empty() ? "maahub" : exec_id);
+        std::string user_dir = util::data_sub("state") + "\\worker-cache\\"
+            + util::worker_data_key("maa", exec_id);
         util::ensure_dir(user_dir);
         fn_.AsstSetUserDir(user_dir.c_str());
+        apply_inference_backend();
         if (!fn_.AsstLoadResource(st_.install_dir.c_str())) {
             st_.error = "AsstLoadResource failed";
             return false;
@@ -316,6 +321,9 @@ public:
             st_.ctrl_hwnd = 0;
             st_.run = "idle";
             chain_err_ = false;
+            offline_abort_ = false;
+            offline_abort_reason_.clear();
+            last_subtask_error_.clear();
         }
         if (old) {
             fn_.AsstStop(old);
@@ -364,6 +372,9 @@ public:
             st_.run = "running";
             st_.last_error.clear();
             chain_err_ = false;
+            offline_abort_ = false;
+            offline_abort_reason_.clear();
+            last_subtask_error_.clear();
         }
         out = tid;
         return true;
@@ -377,6 +388,8 @@ public:
             std::lock_guard<std::mutex> lk(st_mtx_);
             st_.run = "idle";
             chain_err_ = false;
+            offline_abort_ = false;
+            offline_abort_reason_.clear();
         }
         return ok;
     }
@@ -387,7 +400,14 @@ public:
     }
 
     AppStatus status() const override {
-        bool ctrl_alive = handle_ && fn_.AsstConnected && (fn_.AsstConnected(handle_) != 0);
+        // 未连接时不调用 AsstConnected：MaaCore 会对未初始化 controller 反复写
+        // “m_controller is not inited” ERR 日志（快照 0.4s 轮询会刷屏）。
+        bool conn_live = false;
+        {
+            std::lock_guard<std::mutex> lk(st_mtx_);
+            conn_live = (st_.conn == "connected");
+        }
+        bool ctrl_alive = handle_ && conn_live && fn_.AsstConnected && (fn_.AsstConnected(handle_) != 0);
         double now = util::now_sec();
         bool need_probe = false;
         {
@@ -408,6 +428,7 @@ public:
             if (win_alive && wi.hwnd) win_title = util::window_title(wi.hwnd);
         }
         std::lock_guard<std::mutex> lk(st_mtx_);
+        st_.offline_abort = offline_abort_;
         if (need_probe) {
             cached_win_running_ = win_alive;
             cached_win_title_ = win_title;
@@ -432,6 +453,66 @@ public:
     }
 
 private:
+    // MAA 的推理后端由 Hub 设置页下发（auto/cpu/directml/webgpu）。
+    // MaaCore 走进程级静态选项：1=cpu_ocr，2=gpu_ocr；GPU 选择器格式为
+    // "<directml|webgpu>:<index|luid:16位十六进制>"，与官方 GUI 的 Performance 设置一致。
+    // 这里默认选显存最大的非软件 DXGI 适配器（LUID 唯一对应，DirectML/WebGPU 通用）。
+    static std::string preferred_gpu_selector() {
+        IDXGIFactory1* factory = nullptr;
+        if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1),
+                                      reinterpret_cast<void**>(&factory))) || !factory) {
+            return "0";
+        }
+        bool found = false;
+        LONGLONG best_mem = -1;
+        DXGI_ADAPTER_DESC1 best{};
+        for (UINT i = 0;; ++i) {
+            IDXGIAdapter1* adapter = nullptr;
+            if (factory->EnumAdapters1(i, &adapter) != S_OK || !adapter) break;
+            DXGI_ADAPTER_DESC1 desc{};
+            if (SUCCEEDED(adapter->GetDesc1(&desc))) {
+                const bool software = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
+                const LONGLONG mem = static_cast<LONGLONG>(desc.DedicatedVideoMemory);
+                if (!software && (!found || mem > best_mem)) {
+                    best = desc;
+                    best_mem = mem;
+                    found = true;
+                }
+            }
+            adapter->Release();
+        }
+        factory->Release();
+        if (!found) return "0";
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "luid:%08X%08X",
+                      static_cast<unsigned>(best.AdapterLuid.HighPart),
+                      static_cast<unsigned>(best.AdapterLuid.LowPart));
+        return buf;
+    }
+
+    void apply_inference_backend() {
+        std::string backend = cfg_.get_str("inference_backend", "auto");
+        for (char& c : backend) c = (char)tolower((unsigned char)c);
+        if (backend != "cpu" && backend != "directml" && backend != "webgpu") backend = "auto";
+        if (backend == "auto") {
+            util::trace("maa inference backend=auto (core default)");
+            return;
+        }
+        if (!fn_.AsstSetStaticOption) {
+            util::trace("maa inference backend=" + backend + " skipped: AsstSetStaticOption missing");
+            return;
+        }
+        if (backend == "cpu") {
+            const bool ok = fn_.AsstSetStaticOption(1, "");
+            util::trace(std::string("maa inference backend=cpu ret=") + (ok ? "1" : "0"));
+            return;
+        }
+        const std::string selector = backend + ":" + preferred_gpu_selector();
+        const bool ok = fn_.AsstSetStaticOption(2, selector.c_str());
+        util::trace("maa inference backend=" + backend + " selector=" + selector
+                    + " ret=" + (ok ? "1" : "0"));
+    }
+
     // ------------------------------------------------------------ 符号
     struct Fn {
         void* (*AsstCreate)() = nullptr;
@@ -496,6 +577,44 @@ private:
 
     CallbackT make_callback() { return &MaaAdapter::trampoline; }
 
+public:
+    // 识别 MaaCore 在“资源载入异常/离线确认”弹窗上的中止特征：这类中止 MaaCore
+    // 仍会发 TaskChainCompleted，只能按子任务详情区分，不能当作成功完成。
+    // 正常完成时 StartUp 也会出现 “exec times exceeded”（task=StartUp），而正常停止
+    // （如理智不足的 Fight）的 action=Stop 并不匹配 OfflineConfirm.png，均不误判。
+    static std::string offline_confirm_abort_reason(const std::string& what,
+                                                    const mj::Value& details) {
+        const mj::Value* inner = details.find("details");
+        if (!inner || !inner->is_object()) return "";
+        const std::string itask = inner->get_str("task", "");
+        if (what == "SubTaskStart") {
+            const std::string action = inner->get_str("action", "");
+            const mj::Value* res = inner->find("result");
+            const std::string tmpl = (res && res->is_object()) ? res->get_str("template", "") : "";
+            if (action == "Stop" && tmpl == "OfflineConfirm.png")
+                return "资源载入异常弹窗（OfflineConfirm）中止了任务";
+        }
+        if (what == "ExceededLimit" || what == "SubTaskExtraInfo") {
+            const std::string w = details.get_str("what", "");
+            if ((what == "ExceededLimit" || w == "ExceededLimit") &&
+                itask.rfind("OfflineConfirm", 0) == 0)
+                return "资源载入异常弹窗重试超限（OfflineConfirmImpl），未能回到主界面";
+        }
+        return "";
+    }
+
+    static std::string subtask_error_summary(const std::string& raw,
+                                             const mj::Value& details) {
+        const mj::Value* inner = details.find("details");
+        std::string sub = details.get_str("subtask", "");
+        std::string cls = details.get_str("class", "");
+        if (sub.empty() && inner && inner->is_object()) sub = inner->get_str("subtask", "");
+        if (!sub.empty()) return sub + (cls.empty() ? "" : " (" + cls + ")");
+        std::string s = raw.substr(0, 240);
+        return s.empty() ? std::string("SubTaskError") : s;
+    }
+
+private:
     void on_callback(int msg, const std::string& raw) {
         if (!accepting_events_.load(std::memory_order_acquire)) return;
         static const std::map<int, std::pair<const char*, const char*>> kMsg = {
@@ -542,15 +661,38 @@ private:
             ev.what = fallback_what;
         }
         // 运行状态维护
+        const std::string offline_why = offline_confirm_abort_reason(ev.what, ev.details);
+        const std::string sub_err = ev.what == "SubTaskError"
+            ? subtask_error_summary(raw, ev.details) : std::string();
         std::lock_guard<std::mutex> lk(st_mtx_);
-        if (ev.what == "TaskChainStart") st_.run = "running";
+        if (ev.what == "TaskChainStart") {
+            offline_abort_ = false;
+            offline_abort_reason_.clear();
+            last_subtask_error_.clear();
+            st_.run = "running";
+        }
+        if (!offline_why.empty()) {
+            offline_abort_ = true;
+            offline_abort_reason_ = offline_why;
+        }
+        if (!sub_err.empty()) last_subtask_error_ = sub_err;
         if (ev.what == "TaskChainError") {
             chain_err_ = true;
             st_.run = "failed";
-            st_.last_error = raw.substr(0, 400);
+            const std::string chain = ev.task;
+            const std::string detail = last_subtask_error_.empty() ? raw.substr(0, 400)
+                                                                   : last_subtask_error_;
+            st_.last_error = chain.empty() ? detail : (chain + ": " + detail);
         }
-        if (ev.what == "TaskChainCompleted") st_.run = chain_err_ ? "failed" : "idle";
-        if (ev.what == "AllTasksCompleted") st_.run = chain_err_ ? "failed" : "idle";
+        if (ev.what == "TaskChainCompleted" || ev.what == "AllTasksCompleted") {
+            if (offline_abort_) {
+                st_.run = "failed";
+                st_.last_error = offline_abort_reason_.empty()
+                    ? std::string("资源载入异常弹窗导致任务中止") : offline_abort_reason_;
+            } else {
+                st_.run = chain_err_ ? "failed" : "idle";
+            }
+        }
         emit(std::move(ev));
     }
 
@@ -673,6 +815,10 @@ private:
     mutable std::string cached_win_title_;
     // MAA 报错链后紧跟 AllTasksCompleted，不锁住失败就会被冲成 idle，整串误报 done
     bool chain_err_ = false;
+    // 资源载入异常/OfflineConfirm 弹窗中止（MaaCore 仍发 TaskChainCompleted）需单独判失败
+    bool offline_abort_ = false;
+    std::string offline_abort_reason_;
+    std::string last_subtask_error_;
     mutable std::mutex st_mtx_;
     mutable std::mutex op_mtx_;
     std::atomic<bool> accepting_events_{ true };

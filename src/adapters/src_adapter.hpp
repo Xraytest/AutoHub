@@ -1,0 +1,728 @@
+// StarRailCopilot（崩坏：星穹铁道，Alas 框架）适配器。
+// MaaHub 负责配置/进程/日志/模拟器连接；具体任务识别与操作由核心目录中的
+// StarRailCopilot Python 运行时执行，通过内置桥接脚本以 JSON 行事件回传结果。
+#pragma once
+#include <atomic>
+#include <map>
+#include <mutex>
+#include <sstream>
+#include <thread>
+#include <vector>
+
+#include "adapter.hpp"
+#include "../util.hpp"
+
+namespace hub {
+
+class StarRailAdapter : public IAdapter {
+public:
+    StarRailAdapter() { kind_ = "src"; catalog_ = build_catalog(); groups_ = build_groups(); }
+
+    bool discover(const mj::Value& cfg) override {
+        cfg_ = cfg;
+        std::lock_guard<std::mutex> lk(st_mtx_);
+        st_ = AppStatus{};
+        st_.kind = "src";
+        st_.name = "StarRailCopilot";
+        st_.install_dir = cfg.get_str("install_dir", "");
+        st_.core_dll = "src.py";
+        st_.conn = "disconnected";
+        st_.run = "idle";
+        st_.task_count = (int64_t)catalog_.size();
+        src_dir_ = util::trim_ascii(st_.install_dir);
+        while (!src_dir_.empty() && (src_dir_.back() == '\\' || src_dir_.back() == '/')) src_dir_.pop_back();
+        python_exe_ = find_python(src_dir_);
+        bridge_ok_ = !src_dir_.empty() && util::file_exists(src_dir_ + "\\src.py") &&
+                     util::file_exists(src_dir_ + "\\module\\alas.py") && !python_exe_.empty();
+        st_.available = bridge_ok_;
+        if (!bridge_ok_) {
+            st_.error = "未找到有效的 StarRailCopilot 目录（需要 src.py、module/alas.py 与 toolkit/python.exe）";
+        } else {
+            std::string ver = cfg.get_str("core_version", "");
+            if (ver.empty()) ver = version_from_path(src_dir_);
+            st_.version = ver;
+        }
+        return bridge_ok_;
+    }
+
+    bool load() override {
+        if (cfg_.is_object() && !cfg_.get_str("install_dir", "").empty()) discover(cfg_);
+        if (!bridge_ok_) return false;
+        loaded_ = true;
+        std::string path = util::absolute_path("src_bridge.py");
+        if (!util::write_file(path, kBridgeScript)) {
+            std::lock_guard<std::mutex> lk(st_mtx_);
+            st_.last_error = "无法写入 StarRailCopilot 桥接脚本";
+            st_.error = st_.last_error;
+            loaded_ = false;
+            return false;
+        }
+        bridge_path_ = path;
+        config_name_ = make_config_name(cfg_.get_str("exec_id", "src"));
+        std::lock_guard<std::mutex> lk(st_mtx_);
+        st_.available = true;
+        st_.task_count = (int64_t)catalog_.size();
+        return true;
+    }
+
+    void unload() override {
+        stop();
+        if (reader_.joinable()) reader_.join();
+        loaded_ = false;
+        std::lock_guard<std::mutex> lk(st_mtx_);
+        st_.conn = "disconnected";
+        st_.run = "idle";
+    }
+
+    bool connect() override {
+        if (!loaded_ && !load()) return false;
+        if (!bridge_ok_) { set_conn_failed("未找到有效的 StarRailCopilot 核心目录"); return false; }
+        adb_path_ = cfg_.get_path_str("adb.adb_path", "");
+        address_ = cfg_.get_path_str("adb.address", "");
+        if (adb_path_.empty() || address_.empty()) {
+            set_conn_failed("未配置 ADB：请先绑定托管模拟器或填写 ADB 路径与连接地址");
+            return false;
+        }
+        if (!util::file_exists(adb_path_)) {
+            set_conn_failed("ADB 不存在: " + adb_path_);
+            return false;
+        }
+        package_ = cfg_.get_str("package_name", "");
+        server_ = cfg_.get_str("src_server", "");
+        if (server_.empty()) server_ = server_from_package(package_);
+        if (package_.empty()) package_ = package_from_server(server_);
+        if (package_.empty()) package_ = "com.miHoYo.hkrpg";
+        if (server_.empty()) server_ = "CN-Official";
+
+        std::string out;
+        const std::wstring adb_cmd = L"\"" + util::utf8_to_wide(adb_path_) + L"\" -s \"" +
+                                     util::utf8_to_wide(address_) + L"\" get-state";
+        if (!util::run_capture(adb_cmd, out, 8000) || util::trim_ascii(out) != "device") {
+            std::string why = util::trim_ascii(out);
+            set_conn_failed("模拟器 ADB 不可用" + (why.empty() ? std::string() : (": " + why)));
+            return false;
+        }
+        std::string pkgs;
+        const std::wstring pkg_cmd = L"\"" + util::utf8_to_wide(adb_path_) + L"\" -s \"" +
+                                     util::utf8_to_wide(address_) + L"\" shell pm list packages";
+        if (util::run_capture(pkg_cmd, pkgs, 10000)) {
+            const std::string needle = "package:" + package_;
+            bool installed = false;
+            std::istringstream lines(pkgs);
+            std::string row;
+            while (std::getline(lines, row)) {
+                if (util::trim_ascii(row) == needle) { installed = true; break; }
+            }
+            if (!installed) {
+                set_conn_failed("模拟器内未安装游戏包 " + package_ + "（" + server_ + "）");
+                return false;
+            }
+        }
+        std::string cfg_err;
+        if (!write_config("", mj::Value::object(), cfg_err)) {
+            set_conn_failed(cfg_err);
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lk(st_mtx_);
+            st_.conn = "connected";
+            st_.ctrl_mode = "adb";
+            st_.ctrl_hwnd = 0;
+            st_.last_error.clear();
+            st_.game_running = true;
+        }
+        return true;
+    }
+
+    void disconnect() override {
+        stop();
+        std::lock_guard<std::mutex> lk(st_mtx_);
+        st_.conn = "disconnected";
+    }
+
+    bool is_connected() override {
+        std::lock_guard<std::mutex> lk(st_mtx_);
+        return st_.conn == "connected";
+    }
+
+    bool run_task(const std::string& task, const mj::Value& params, int64_t& out_task_id) override {
+        out_task_id = 0;
+        std::lock_guard<std::mutex> op_lk(op_mtx_);
+        if (running_.load()) return false;
+        if (!is_connected()) return false;
+        if (!known_task(task)) { fail("StarRailCopilot 不支持任务: " + task); return false; }
+        std::string err;
+        if (!write_config(task, params, err)) { fail(err); return false; }
+        if (reader_.joinable()) reader_.join();
+        util::ProcHandle proc;
+        const std::wstring env = util::make_env_block(
+            util::utf8_to_wide(parent_dir(adb_path_)), util::utf8_to_wide(util::runtime_temp_dir()),
+            util::utf8_to_wide(adb_path_));
+        std::wstring cmd = L"\"" + util::utf8_to_wide(python_exe_) + L"\" -I -u -X utf8 \"" +
+                           util::utf8_to_wide(bridge_path_) + L"\" --src-dir \"" +
+                           util::utf8_to_wide(src_dir_) + L"\" --config \"" +
+                           util::utf8_to_wide(config_name_) + L"\" --task \"" +
+                           util::utf8_to_wide(task) + L"\" --adb \"" +
+                           util::utf8_to_wide(adb_path_) + L"\" --package \"" +
+                           util::utf8_to_wide(package_) + L"\" --server \"" +
+                           util::utf8_to_wide(server_) + L"\"";
+        if (!util::spawn_process(cmd, util::utf8_to_wide(src_dir_), env, proc, false)) {
+            fail("无法启动 StarRailCopilot Python 进程");
+            return false;
+        }
+        if (proc.stdin_write) { CloseHandle(proc.stdin_write); proc.stdin_write = nullptr; }
+        const int64_t tid = ++task_seq_;
+        {
+            std::lock_guard<std::mutex> lk(st_mtx_);
+            st_.run = "running";
+            st_.last_error.clear();
+        }
+        {
+            std::lock_guard<std::mutex> lk(proc_mtx_);
+            process_ = proc.process;
+            stdout_read_ = proc.stdout_read;
+        }
+        running_.store(true);
+        stop_requested_.store(false);
+        current_task_ = task;
+        current_task_id_ = tid;
+        out_task_id = tid;
+        emit_event("task", "SrcTaskStart", "开始执行 StarRailCopilot 任务: " + display_label(task),
+                   "StarRailCopilot 开始执行任务: " + display_label(task), tid, task);
+        reader_ = std::thread([this, task, tid] { read_loop(task, tid); });
+        return true;
+    }
+
+    bool stop() override {
+        stop_requested_.store(true);
+        {
+            std::lock_guard<std::mutex> lk(proc_mtx_);
+            if (process_) {
+                const DWORD pid = GetProcessId(process_);
+                if (pid) {
+                    std::string ignored;
+                    util::run_capture(L"taskkill /PID " + std::to_wstring(pid) + L" /T /F",
+                                      ignored, 5000);
+                }
+                TerminateProcess(process_, 1);
+            }
+        }
+        if (reader_.joinable() && reader_.get_id() != std::this_thread::get_id()) reader_.join();
+        if (running_.load()) {
+            running_.store(false);
+            std::lock_guard<std::mutex> lk(st_mtx_);
+            st_.run = "idle";
+        }
+        return true;
+    }
+
+    bool is_running() override { return running_.load(); }
+
+    AppStatus status() const override {
+        std::lock_guard<std::mutex> lk(st_mtx_);
+        return st_;
+    }
+
+    std::vector<mj::Value> task_catalog() const override { return catalog_; }
+    mj::Value task_groups() const override { return groups_; }
+    mj::Value task_presets() const override { return mj::Value::array(); }
+
+    std::vector<AdapterEvent> drain_events() override {
+        std::lock_guard<std::mutex> lk(ev_mtx_);
+        std::vector<AdapterEvent> out;
+        out.swap(events_);
+        return out;
+    }
+
+private:
+    static std::string parent_dir(const std::string& path) {
+        size_t p = path.find_last_of("\\/");
+        return p == std::string::npos ? path : path.substr(0, p);
+    }
+    static std::string find_python(const std::string& dir) {
+        if (dir.empty()) return "";
+        if (util::file_exists(dir + "\\toolkit\\python.exe")) return dir + "\\toolkit\\python.exe";
+        if (util::file_exists(dir + "\\python.exe")) return dir + "\\python.exe";
+        return "";
+    }
+    static std::string version_from_path(const std::string& path) {
+        std::string base = path;
+        size_t s = base.find_last_of("\\/");
+        if (s != std::string::npos) base = base.substr(s + 1);
+        for (size_t i = 0; i < base.size(); ++i) {
+            if (base[i] < '0' || base[i] > '9') continue;
+            if (i > 0 && ((base[i-1] >= '0' && base[i-1] <= '9') || base[i-1] == '.')) continue;
+            size_t j = i, dots = 0, digits = 0;
+            while (j < base.size()) {
+                if (base[j] >= '0' && base[j] <= '9') { ++digits; ++j; }
+                else if (base[j] == '.' && dots < 2 && j + 1 < base.size() &&
+                         base[j+1] >= '0' && base[j+1] <= '9') { ++dots; ++j; }
+                else break;
+            }
+            if (dots == 2 && digits >= 3 && (j >= base.size() || base[j] != '.')) return base.substr(i, j - i);
+        }
+        return "";
+    }
+    static std::string make_config_name(const std::string& exec_id) {
+        std::string out = "maahub_";
+        for (unsigned char c : exec_id) {
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
+                out += (char)std::tolower(c);
+            else if (!out.empty() && out.back() != '_') out += '_';
+        }
+        if (out.size() > 48) out.resize(48);
+        return out;
+    }
+    static std::string server_from_package(const std::string& pkg) {
+        if (pkg == "com.miHoYo.hkrpg") return "CN-Official";
+        if (pkg == "com.miHoYo.hkrpg.bilibili") return "CN-Bilibili";
+        if (pkg == "com.HoYoverse.hkrpgvn") return "VN-Official";
+        if (pkg == "com.HoYoverse.hkrpgoversea") return "OVERSEA-Asia";
+        return "";
+    }
+    static std::string package_from_server(const std::string& server) {
+        if (server == "CN-Official") return "com.miHoYo.hkrpg";
+        if (server == "CN-Bilibili") return "com.miHoYo.hkrpg.bilibili";
+        if (server == "VN-Official") return "com.HoYoverse.hkrpgvn";
+        if (server == "OVERSEA-America" || server == "OVERSEA-Asia" ||
+            server == "OVERSEA-Europe" || server == "OVERSEA-TWHKMO") return "com.HoYoverse.hkrpgoversea";
+        return "";
+    }
+    static std::string task_label(const std::string& name) {
+        if (name == "Dungeon") return "每日副本（刷开拓力）";
+        if (name == "Ornament") return "历战余响 / 内圈遗器";
+        if (name == "DailyQuest") return "每日实训";
+        if (name == "BattlePass") return "无名勋礼";
+        if (name == "Assignment") return "委托派遣";
+        if (name == "DataUpdate") return "更新资源数据";
+        if (name == "Freebies") return "兑换码 / 支援奖励";
+        if (name == "Weekly") return "历战余响（每周）";
+        if (name == "Rogue") return "模拟宇宙";
+        if (name == "Daemon") return "后台守护";
+        if (name == "PlannerScan") return "养成规划扫描";
+        if (name == "Start") return "启动游戏";
+        if (name == "Stop") return "关闭游戏";
+        if (name == "Restart") return "重启游戏";
+        return name;
+    }
+    std::string display_label(const std::string& name) const { return task_label(name); }
+    bool known_task(const std::string& name) const {
+        for (const auto& t : catalog_) if (t.get_str("name", "") == name) return true;
+        return false;
+    }
+    void fail(const std::string& why) {
+        std::lock_guard<std::mutex> lk(st_mtx_);
+        st_.last_error = why;
+    }
+    void set_conn_failed(const std::string& why) {
+        std::lock_guard<std::mutex> lk(st_mtx_);
+        st_.conn = "failed";
+        st_.last_error = why;
+    }
+    void emit_event(const char* category, const char* what, const std::string& raw,
+                    const std::string& details_text, int64_t task_id = 0,
+                    const std::string& task = "") {
+        AdapterEvent ev;
+        ev.app = "src";
+        ev.source = "src";
+        ev.category = category;
+        ev.what = what;
+        ev.task = task;
+        ev.task_id = task_id;
+        ev.raw = raw;
+        mj::Value d = mj::Value::object();
+        d.set("text", details_text.empty() ? raw : details_text);
+        ev.details = std::move(d);
+        emit(std::move(ev));
+    }
+    static std::string clean_line(const std::string& in) {
+        std::string out;
+        out.reserve(in.size());
+        for (size_t i = 0; i < in.size(); ++i) {
+            unsigned char c = (unsigned char)in[i];
+            if (c == 0x1b) {
+                if (i + 1 < in.size() && in[i + 1] == '[') {
+                    i += 2;
+                    while (i < in.size() && !((in[i] >= 'A' && in[i] <= 'Z') || (in[i] >= 'a' && in[i] <= 'z')))
+                        ++i;
+                    continue;
+                }
+                continue;
+            }
+            if (c == '\r') continue;
+            out += (char)c;
+        }
+        while (!out.empty() && (out.back() == ' ' || out.back() == '\t')) out.pop_back();
+        return out;
+    }
+    static bool set_db_path(mj::Value& doc, const std::string& path, const mj::Value& val) {
+        if (!doc.is_object()) return false;
+        mj::Value* cur = &doc;
+        size_t pos = 0;
+        while (true) {
+            size_t dot = path.find('.', pos);
+            std::string key = path.substr(pos, dot == std::string::npos ? std::string::npos : dot - pos);
+            if (key.empty()) return false;
+            if (dot == std::string::npos) {
+                cur->set(key, val);
+                return true;
+            }
+            auto& mem = cur->members();
+            auto it = mem.find(key);
+            if (it == mem.end() || !it->second.is_object()) {
+                cur->set(key, mj::Value::object());
+                it = cur->members().find(key);
+            }
+            if (it == cur->members().end() || !it->second.is_object()) return false;
+            cur = &it->second;
+            pos = dot + 1;
+        }
+    }
+    bool write_config(const std::string& task, const mj::Value& params, std::string& err) {
+        if (src_dir_.empty()) { err = "StarRailCopilot 目录为空"; return false; }
+        const std::string cfg_dir = src_dir_ + "\\config";
+        const std::string tpl = cfg_dir + "\\template.json";
+        const std::string path = cfg_dir + "\\" + config_name_ + ".json";
+        std::string content;
+        if (!util::read_file(path, content)) {
+            if (!util::read_file(tpl, content)) {
+                err = "StarRailCopilot 缺少 config/template.json";
+                return false;
+            }
+        }
+        mj::Value doc;
+        if (!mj::try_parse(content, doc) || !doc.is_object()) {
+            err = "StarRailCopilot 配置文件无法解析";
+            return false;
+        }
+        auto setv = [&](const char* p, mj::Value v) { set_db_path(doc, p, std::move(v)); };
+        setv("Alas.Emulator.Serial", mj::Value(address_));
+        setv("Alas.Emulator.GameClient", mj::Value("android"));
+        setv("Alas.Emulator.PackageName", mj::Value(server_));
+        setv("Alas.Emulator.GameLanguage", mj::Value("auto"));
+        setv("Alas.Emulator.ScreenshotMethod", mj::Value("scrcpy"));
+        setv("Alas.Emulator.ControlMethod", mj::Value("MaaTouch"));
+        setv("Alas.Emulator.CloudPriorQueue", mj::Value(false));
+        setv("Alas.Emulator.AdbRestart", mj::Value(false));
+        setv("Alas.EmulatorInfo.Emulator", mj::Value("MuMuPlayer12"));
+        setv("Alas.Error.Restart", mj::Value("game"));
+        setv("Alas.Optimization.WhenTaskQueueEmpty", mj::Value("goto_main"));
+        if (!task.empty()) {
+            auto apply_one = [&](const std::string& key, const mj::Value& v) {
+                std::string p;
+                if (task == "Dungeon") {
+                    if (key == "dungeon") p = "Dungeon.Dungeon.Name";
+                    else if (key == "team") p = "Dungeon.Dungeon.Team";
+                    else if (key == "use_fuel") p = "Dungeon.TrailblazePower.UseFuel";
+                    else if (key == "fuel_reserve") p = "Dungeon.TrailblazePower.FuelReserve";
+                } else if (task == "Ornament") {
+                    if (key == "dungeon") p = "Ornament.Ornament.Dungeon";
+                    else if (key == "use_stamina") p = "Ornament.Ornament.UseStamina";
+                    else if (key == "use_immersifier") p = "Ornament.Ornament.UseImmersifier";
+                } else if (task == "Assignment") {
+                    if (key == "claim_all") p = "Assignment.Assignment.ClaimAll";
+                    else if (key == "duration") p = "Assignment.Assignment.Duration";
+                    else if (key == "event") p = "Assignment.Assignment.Event";
+                } else if (task == "Freebies") {
+                    if (key == "support_reward") p = "Freebies.Freebies.SupportReward";
+                    else if (key == "mail_reward") p = "Freebies.Freebies.MailReward";
+                    else if (key == "redemption_code") p = "Freebies.Freebies.RedemptionCode";
+                } else if (task == "Weekly") {
+                    if (key == "weekly") p = "Weekly.Weekly.Name";
+                    else if (key == "team") p = "Weekly.Weekly.Team";
+                } else if (task == "Rogue") {
+                    if (key == "world") p = "Rogue.RogueWorld.World";
+                    else if (key == "path") p = "Rogue.RogueWorld.Path";
+                    else if (key == "bonus") p = "Rogue.RogueWorld.Bonus";
+                    else if (key == "use_immersifier") p = "Rogue.RogueWorld.UseImmersifier";
+                    else if (key == "weekly_farming") p = "Rogue.RogueWorld.WeeklyFarming";
+                    else if (key == "team") p = "Rogue.RogueWorld.Team";
+                } else if (task == "PlannerScan") {
+                    if (key == "result_add") p = "PlannerScan.PlannerScan.ResultAdd";
+                }
+                if (!p.empty()) set_db_path(doc, p, v);
+            };
+            if (params.is_object()) {
+                for (const auto& kv : params.members()) {
+                    if (kv.first == "overrides" && kv.second.is_object()) {
+                        for (const auto& ov : kv.second.members())
+                            if (ov.first.find('.') != std::string::npos) set_db_path(doc, ov.first, ov.second);
+                    } else {
+                        apply_one(kv.first, kv.second);
+                    }
+                }
+            }
+        }
+        if (!util::write_file(path, mj::Value::dump_pretty(doc))) {
+            err = "无法写入 StarRailCopilot 配置: " + path;
+            return false;
+        }
+        return true;
+    }
+    void read_loop(const std::string& task, int64_t tid) {
+        HANDLE out_read = nullptr, process = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(proc_mtx_);
+            out_read = stdout_read_;
+            process = process_;
+        }
+        std::string buf, line;
+        bool done_seen = false, done_ok = false;
+        std::string done_err;
+        char chunk[4096];
+        const std::string prefix = "@@MAAHUB@@";
+        auto handle_line = [&](const std::string& raw_line) {
+            if (raw_line.empty()) return;
+            if (raw_line.rfind(prefix, 0) == 0) {
+                mj::Value ev;
+                if (mj::try_parse(raw_line.substr(prefix.size()), ev)) {
+                    if (ev.get_str("event", "") == "done") {
+                        done_seen = true;
+                        done_ok = ev.get_bool("ok", false);
+                        done_err = ev.get_str("error", "");
+                    }
+                }
+                return;
+            }
+            std::string clean = clean_line(raw_line);
+            if (clean.empty()) return;
+            std::string low = clean;
+            for (char& c : low) c = (char)std::tolower((unsigned char)c);
+            const char* cat = (low.find("error") != std::string::npos || low.find("traceback") != std::string::npos
+                               || low.find("critical") != std::string::npos) ? "error"
+                            : (low.find("warning") != std::string::npos) ? "warning" : "info";
+            emit_event(cat, "SrcLog", clean, clean, tid, task);
+        };
+        while (out_read) {
+            DWORD n = 0;
+            BOOL ok = ReadFile(out_read, chunk, sizeof(chunk), &n, nullptr);
+            if (!ok || n == 0) break;
+            buf.append(chunk, n);
+            size_t pos;
+            while ((pos = buf.find('\n')) != std::string::npos) {
+                line = buf.substr(0, pos);
+                buf.erase(0, pos + 1);
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                handle_line(line);
+            }
+        }
+        if (!buf.empty()) handle_line(buf);
+        DWORD code = 1;
+        if (process) {
+            WaitForSingleObject(process, 30000);
+            GetExitCodeProcess(process, &code);
+        }
+        if (out_read) CloseHandle(out_read);
+        if (process) CloseHandle(process);
+        {
+            std::lock_guard<std::mutex> lk(proc_mtx_);
+            if (process_ == process) process_ = nullptr;
+            if (stdout_read_ == out_read) stdout_read_ = nullptr;
+        }
+        const bool ok = done_seen ? (done_ok && code == 0) : (code == 0 && !stop_requested_.load());
+        std::string why = done_err;
+        if (!ok && why.empty()) {
+            if (stop_requested_.load()) why = "已停止";
+            else if (!done_seen) why = "StarRailCopilot 进程异常退出（exit=" + std::to_string((unsigned)code) + "）";
+            else why = "StarRailCopilot 任务失败（exit=" + std::to_string((unsigned)code) + "）";
+        }
+        {
+            std::lock_guard<std::mutex> lk(st_mtx_);
+            st_.run = ok ? "idle" : "failed";
+            st_.last_error = ok ? std::string() : why;
+        }
+        if (ok) emit_event("task", "SrcTaskDone", "任务完成: " + display_label(task),
+                           "StarRailCopilot 任务完成: " + display_label(task), tid, task);
+        else emit_event("error", "SrcTaskError", "任务失败: " + display_label(task) + " (" + why + ")",
+                        "StarRailCopilot 任务失败: " + why, tid, task);
+        running_.store(false);
+    }
+
+    static mj::Value mk_param(const char* name, const char* type, mj::Value defv, const char* desc) {
+        mj::Value p = mj::Value::object();
+        p.set("name", mj::Value(name));
+        p.set("type", mj::Value(type));
+        p.set("required", mj::Value(false));
+        p.set("default", std::move(defv));
+        p.set("description", mj::Value(desc));
+        return p;
+    }
+    static std::vector<mj::Value> build_catalog() {
+        std::vector<mj::Value> v;
+        auto add = [&](const char* name, const char* group, int order, const char* desc,
+                       std::vector<mj::Value> params) {
+            mj::Value t = mj::Value::object();
+            t.set("app", mj::Value("src"));
+            t.set("name", mj::Value(name));
+            t.set("label", mj::Value(desc));
+            t.set("kind", mj::Value("task"));
+            t.set("description", mj::Value(desc));
+            t.set("group", mj::Value(group));
+            t.set("group_label", mj::Value(group == std::string("Daily") ? "每日" :
+                                           group == std::string("Weekly") ? "每周" :
+                                           group == std::string("Tool") ? "工具" : "系统"));
+            t.set("group_order", (int64_t)order);
+            t.set("params", mj::Value::array());
+            for (auto& p : params) t["params"].push(std::move(p));
+            v.push_back(std::move(t));
+        };
+        add("Dungeon", "Daily", 1, "每日副本（刷开拓力）", {
+            mk_param("dungeon", "string", mj::Value("Calyx_Golden_Treasures_Jarilo_VI"), "副本关卡名"),
+            mk_param("team", "number", mj::Value((int64_t)1), "使用编队"),
+            mk_param("use_fuel", "bool", mj::Value(false), "使用燃料补充开拓力"),
+            mk_param("fuel_reserve", "number", mj::Value((int64_t)5), "保留燃料数量"),
+        });
+        add("Ornament", "Daily", 1, "历战余响 / 内圈遗器", {
+            mk_param("dungeon", "string", mj::Value("Divergent_Universe_Eternal_Comedy"), "副本关卡名"),
+            mk_param("use_stamina", "bool", mj::Value(false), "使用开拓力"),
+            mk_param("use_immersifier", "bool", mj::Value(true), "使用沉浸器"),
+        });
+        add("DailyQuest", "Daily", 1, "每日实训", {});
+        add("BattlePass", "Daily", 1, "无名勋礼", {});
+        add("Assignment", "Daily", 1, "委托派遣", {
+            mk_param("claim_all", "bool", mj::Value(true), "一键领取"),
+            mk_param("duration", "number", mj::Value((int64_t)20), "委托时长（小时）"),
+            mk_param("event", "bool", mj::Value(true), "活动委托"),
+        });
+        add("DataUpdate", "Daily", 1, "更新资源数据", {});
+        add("Freebies", "Daily", 1, "兑换码 / 支援奖励", {
+            mk_param("support_reward", "bool", mj::Value(true), "支援奖励"),
+            mk_param("mail_reward", "bool", mj::Value(true), "邮件奖励"),
+            mk_param("redemption_code", "bool", mj::Value(true), "兑换码"),
+        });
+        add("Weekly", "Weekly", 2, "历战余响（每周）", {
+            mk_param("weekly", "string", mj::Value("Echo_of_War_The_Comedy_of_Doom"), "周本关卡名"),
+            mk_param("team", "number", mj::Value((int64_t)1), "使用编队"),
+        });
+        add("Rogue", "Weekly", 2, "模拟宇宙", {
+            mk_param("world", "string", mj::Value("Simulated_Universe_World_8"), "模拟宇宙世界"),
+            mk_param("path", "string", mj::Value("The_Hunt"), "命途"),
+            mk_param("bonus", "string", mj::Value("Blessing Universe"), "奖励类型"),
+            mk_param("use_immersifier", "bool", mj::Value(true), "使用沉浸器"),
+            mk_param("weekly_farming", "bool", mj::Value(false), "每周积分 farming"),
+            mk_param("team", "string", mj::Value(""), "使用编队"),
+        });
+        add("Daemon", "Tool", 3, "后台守护", {});
+        add("PlannerScan", "Tool", 3, "养成规划扫描", {
+            mk_param("result_add", "bool", mj::Value(false), "把扫描结果加入规划"),
+        });
+        add("Start", "System", 4, "启动游戏", {});
+        add("Stop", "System", 4, "关闭游戏", {});
+        add("Restart", "System", 4, "重启游戏", {});
+        return v;
+    }
+    static mj::Value build_groups() {
+        mj::Value arr = mj::Value::array();
+        auto add = [&](const char* name, const char* label, int order) {
+            mj::Value g = mj::Value::object();
+            g.set("name", mj::Value(name));
+            g.set("label", mj::Value(label));
+            g.set("order", (int64_t)order);
+            g.set("default_expand", mj::Value(true));
+            arr.push(std::move(g));
+        };
+        add("Daily", "每日", 1);
+        add("Weekly", "每周", 2);
+        add("Tool", "工具", 3);
+        add("System", "系统", 4);
+        return arr;
+    }
+
+    mj::Value cfg_ = mj::Value::object();
+    std::vector<mj::Value> catalog_;
+    mj::Value groups_ = mj::Value::array();
+    std::string src_dir_, python_exe_, bridge_path_, config_name_, adb_path_, address_, package_, server_;
+    bool bridge_ok_ = false;
+    bool loaded_ = false;
+    mutable std::mutex st_mtx_;
+    AppStatus st_;
+    std::mutex op_mtx_;
+    std::mutex proc_mtx_;
+    HANDLE process_ = nullptr;
+    HANDLE stdout_read_ = nullptr;
+    std::thread reader_;
+    std::atomic<bool> running_{ false };
+    std::atomic<bool> stop_requested_{ false };
+    int64_t task_seq_ = 0;
+    std::string current_task_;
+    int64_t current_task_id_ = 0;
+
+    static constexpr const char* kBridgeScript = R"PYSRC(
+import argparse, json, os, sys, traceback
+
+def emit(kind, **kw):
+    data = {"event": kind}
+    data.update(kw)
+    sys.stdout.write("@@MAAHUB@@" + json.dumps(data, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--src-dir", required=True)
+    ap.add_argument("--config", required=True)
+    ap.add_argument("--task", required=True)
+    ap.add_argument("--adb", default="")
+    ap.add_argument("--package", default="")
+    ap.add_argument("--server", default="")
+    args = ap.parse_args()
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    try:
+        sys.stderr = sys.stdout
+    except Exception:
+        pass
+    root = os.path.abspath(args.src_dir)
+    os.chdir(root)
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    if args.adb:
+        os.environ["ADBUTILS_ADB_PATH"] = args.adb
+        os.environ["ADB"] = args.adb.replace("\\", "/")
+        try:
+            from module.webui.setting import State
+            want_adb = args.adb.replace("\\", "/")
+            if State.deploy_config.AdbExecutable != want_adb:
+                State.deploy_config.AdbExecutable = want_adb
+        except Exception:
+            pass
+    ok = False
+    err = ""
+    try:
+        from module.config.config import name_to_function
+        from src import StarRailCopilot
+        from inflection import underscore
+        src = StarRailCopilot(config_name=args.config)
+        src.config.bind(name_to_function(args.task))
+        emit("start", task=args.task)
+        try:
+            res = src.run(underscore(args.task))
+            ok = bool(res)
+            if not ok:
+                err = "task returned False"
+        except SystemExit as e:
+            code = e.code
+            ok = code in (0, None)
+            if not ok:
+                err = "exit " + str(code)
+        except BaseException as e:
+            err = "%s: %s" % (type(e).__name__, e)
+            traceback.print_exc()
+    except SystemExit as e:
+        code = e.code
+        ok = code in (0, None)
+        if not ok:
+            err = "exit " + str(code)
+    except BaseException as e:
+        err = "%s: %s" % (type(e).__name__, e)
+        traceback.print_exc()
+    emit("done", task=args.task, ok=ok, error=err)
+    return 0 if ok else 1
+
+if __name__ == "__main__":
+    sys.exit(main())
+)PYSRC";
+};
+
+} // namespace hub

@@ -8,12 +8,14 @@
 #endif
 // GDI+ 需要完整 windows.h，不能定义 WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <shellapi.h>
 #include <gdiplus.h>
 #pragma comment(lib, "gdiplus.lib")
 #include <algorithm>
 #include <cstdio>
 #include <iostream>
 #include <atomic>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -83,13 +85,53 @@ static mj::Value load_config(const std::string& path) {
     return v;
 }
 
-static void crash_log(const char* why) {
-    FILE* f = nullptr;
-    fopen_s(&f, "maahub-crash.log", "a");
-    if (f) {
-        fprintf(f, "[%s] %s\n", util::now_str().c_str(), why);
-        fclose(f);
+static void crash_log(const char* why) noexcept {
+    // Do not initialize/migrate the normal data store from an exception handler.
+    // An early failure (including one during migration) must not fall back to CWD.
+    wchar_t path[32768];
+    const DWORD n = GetModuleFileNameW(nullptr, path, _countof(path));
+    if (n == 0 || n >= _countof(path)) return;
+    wchar_t* end = wcsrchr(path, L'\\');
+    if (!end) return;
+    const size_t remaining = _countof(path) - (end - path);
+    if (wcscpy_s(end, remaining, L"\\MaaHubData") != 0) return;
+    struct CrashDirectory {
+        HANDLE h = INVALID_HANDLE_VALUE;
+        ~CrashDirectory() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
+        bool open(const wchar_t* p) noexcept {
+            CreateDirectoryW(p, nullptr);
+            h = CreateFileW(p, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            BY_HANDLE_FILE_INFORMATION info{};
+            return h != INVALID_HANDLE_VALUE && GetFileInformationByHandle(h, &info) &&
+                (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+                !(info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE));
+        }
+    } root, state;
+    if (!root.open(path)) return;
+    if (wcscpy_s(end, remaining, L"\\MaaHubData\\state") != 0) return;
+    if (!state.open(path)) return;
+    if (wcscpy_s(end, remaining, L"\\MaaHubData\\state\\maahub-crash.log") != 0) return;
+    HANDLE file = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              nullptr, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return;
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (GetFileType(file) != FILE_TYPE_DISK || !GetFileInformationByHandle(file, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE))) {
+        CloseHandle(file);
+        return;
     }
+    SYSTEMTIME t{};
+    GetLocalTime(&t);
+    char line[256];
+    const int count = snprintf(line, sizeof(line), "[%04u-%02u-%02u %02u:%02u:%02u] %s\r\n",
+        (unsigned)t.wYear, (unsigned)t.wMonth, (unsigned)t.wDay, (unsigned)t.wHour,
+        (unsigned)t.wMinute, (unsigned)t.wSecond, why);
+    DWORD written = 0;
+    if (count > 0 && static_cast<size_t>(count) < sizeof(line)) {
+        WriteFile(file, line, static_cast<DWORD>(count), &written, nullptr);
+    }
+    CloseHandle(file);
 }
 
 // 子进程模式：加载核心 DLL 查询真实版本
@@ -177,13 +219,52 @@ static std::string cli_read_blob(const std::string& s) {
 static int run_cli(const std::vector<std::string>& args, const mj::Value& config) {
     std::string cmd = args.empty() ? "" : args[0];
     if (cmd.empty() || cmd == "help" || cmd == "--help" || cmd == "-h") {
-        printf("usage: MaaHub --cli ping|devices|tasks|import|sched-list|sched-run|sched-tick|serve|connect|run|seq|stop|events|get-connect|set-connect|override|accounts|add-account|use-account|link|core-check|core-update|emulators|mumu\n");
+        printf("usage: MaaHub --cli ping|devices|tasks|presets|import|sched-list|sched-tasks|sched-eval|sched-run|sched-tick|serve|connect|run|seq|stop|events|get-connect|set-connect|override|accounts|add-account|use-account|link|core-check|core-update|emulators|mumu\n");
         // help 显式请求返回 0；空命令保持 rc=2 兼容旧脚本
         return cmd.empty() ? 2 : 0;
     }
     if (cmd == "mumu") return MumuCore::cli(args);
-    Hub hub(config);
-    hub.ensure_default_executors();
+    if (cmd == "emulators") {
+        const auto sub = cli_arg(args, 1, "status");
+        if (sub == "help" || sub == "--help" || sub == "-h") {
+            printf("usage: MaaHub --cli emulators status|list|deploy|create|start|stop|restart|open|delete|install-apk|bind|gpu|gpus\n"
+                   "  deploy\n  create <endfield|arknights|starrail> <name>\n  delete <id> --confirm\n  bind <executor> <emulator|none|->\n"
+                   "  gpu <emulator> <auto|integrated|dedicated|<GPU名称>>\n  gpus [--json]\n"
+                   "  open <emulator> [--wait 90]\n");
+            return 0;
+        }
+        if (sub == "deploy" && args.size() != 2) {
+            fprintf(stderr, "usage: MaaHub --cli emulators deploy\n");
+            return 2;
+        }
+        if (sub == "create" && (args.size() != 4 || (args[2] != "endfield" && args[2] != "arknights" && args[2] != "starrail") ||
+            util::trim_ascii(args[3]).empty() || args[3].rfind("--", 0) == 0)) {
+            fprintf(stderr, "usage: MaaHub --cli emulators create <endfield|arknights|starrail> <name>\n");
+            return 2;
+        }
+        if (sub == "delete" && (args.size() != 4 || args[2].empty() ||
+            args[2].rfind("--", 0) == 0 || args[3] != "--confirm")) {
+            fprintf(stderr, "usage: MaaHub --cli emulators delete <id> --confirm\n");
+            return 2;
+        }
+        if (sub == "bind" && (args.size() != 4 || util::trim_ascii(args[2]).empty() ||
+            util::trim_ascii(args[3]).empty() || args[2].rfind("--", 0) == 0 || args[3].rfind("--", 0) == 0)) {
+            fprintf(stderr, "usage: MaaHub --cli emulators bind <executor> <emulator|none|->\n");
+            return 2;
+        }
+        if (sub == "gpu" && (args.size() != 4 || util::trim_ascii(args[2]).empty() ||
+            util::trim_ascii(args[3]).empty() || args[2].rfind("--", 0) == 0 || args[3].rfind("--", 0) == 0)) {
+            fprintf(stderr, "usage: MaaHub --cli emulators gpu <emulator> <auto|integrated|dedicated|<GPU名称>>\n");
+            return 2;
+        }
+        if (sub == "gpus" && args.size() > 2 && !(args.size() == 3 && args[2] == "--json")) {
+            fprintf(stderr, "usage: MaaHub --cli emulators gpus [--json]\n");
+            return 2;
+        }
+    }
+    // Emulator administration must not start the scheduler or provision executors.
+    Hub hub(config, cmd != "emulators");
+    if (cmd != "emulators") hub.ensure_default_executors();
 
     auto execs = hub.executors();
     auto resolve = [&](const std::string& key) -> std::string {
@@ -286,17 +367,24 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
         auto has_flag = [&](const std::string& f) {
             return std::find(args.begin() + 1, args.end(), f) != args.end();
         };
-        auto flag_str = [&](const std::string& name, const std::string& def) -> std::string {
-            std::string eq = name + "=";
-            for (size_t i = 2; i < args.size(); ++i) {
-                if (args[i] == name && i + 1 < args.size()) return args[i + 1];
-                if (args[i].rfind(eq, 0) == 0) return args[i].substr(eq.size());
-            }
-            return def;
-        };
         auto& em = hub.emulators();
-        AppSettings st = hub.app_settings();
 
+        if (sub == "deploy") {
+            std::string err;
+            if (!em.deploy(err)) { fprintf(stderr, "DEPLOY_FAILED %s\n", err.c_str()); return 1; }
+            printf("DEPLOYED\n");
+            return 0;
+        }
+        if (sub == "create") {
+            EmulatorInstance inst;
+            std::string err;
+            if (!em.create(args[2], args[3], inst, err)) {
+                fprintf(stderr, "CREATE_FAILED %s\n", err.c_str());
+                return 1;
+            }
+            printf("CREATED id=%s game=%s\n", inst.id.c_str(), inst.game.c_str());
+            return 0;
+        }
         if (sub == "status" || sub == "list") {
             em.refresh_status();
             EmulatorRuntimeStatus rt = em.runtime_status();
@@ -313,12 +401,44 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
             printf("RUNTIME root=%s adb_ready=%d core_ready=%d mode=mumu-core\n",
                    rt.root.c_str(), (int)rt.adb_ready, (int)rt.core_ready);
             for (const auto& inst : list) {
-                printf("%s\t%s\tstate=%s\tadb=%s\tonline=%d\tindex=%d\tgame=%s\t%dx%d\n",
+                printf("%s\t%s\tstate=%s\tadb=%s\tonline=%d\tindex=%d\tgame=%s\tgpu=%s\t%dx%d\n",
                        inst.id.c_str(), inst.name.c_str(), inst.state.c_str(),
                        inst.adb_serial().c_str(), (int)inst.adb_online, inst.index,
-                       inst.game.empty() ? "-" : inst.game.c_str(), inst.width, inst.height);
+                       inst.game.empty() ? "-" : inst.game.c_str(),
+                       inst.gpu.empty() ? "auto" : inst.gpu.c_str(), inst.width, inst.height);
             }
             printf("instances=%zu\n", list.size());
+            return 0;
+        }
+        if (sub == "gpus") {
+            const auto gpus = hub::gpu_info::devices(true);
+            if (has_flag("--json")) {
+                mj::Value arr = mj::Value::array();
+                for (const auto& gpu : gpus) arr.push(gpu.to_json());
+                printf("%s\n", mj::Value::dump_pretty(arr).c_str());
+                return 0;
+            }
+            for (size_t i = 0; i < gpus.size(); ++i) {
+                printf("%zu\t%s\t%s\tvendor=0x%04x\tdevice=0x%04x\n", i, gpus[i].name.c_str(),
+                       gpus[i].type_label().c_str(), gpus[i].vendor_id, gpus[i].device_id);
+            }
+            printf("gpus=%zu\n", gpus.size());
+            return gpus.empty() ? 1 : 0;
+        }
+        if (sub == "gpu") {
+            std::string key = cli_arg(args, 2);
+            EmulatorInstance inst;
+            if (!em.find_by_key(key, inst)) {
+                printf("emulator not found: %s\n", key.c_str());
+                return 1;
+            }
+            std::string err;
+            if (!em.set_gpu(inst.id, args[3], err)) {
+                fprintf(stderr, "GPU_FAILED %s\n", err.c_str());
+                return 1;
+            }
+            em.get(inst.id, inst);
+            printf("GPU_SET id=%s gpu=%s\n", inst.id.c_str(), inst.gpu.empty() ? "auto" : inst.gpu.c_str());
             return 0;
         }
         if (sub == "start" || sub == "restart") {
@@ -329,20 +449,43 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
                 return 1;
             }
             std::string err;
-            bool ok = (sub == "restart") ? em.restart(inst.id, err) : em.start(inst.id, err);
-            if (!ok) { printf("START_FAILED %s\n", err.c_str()); return 1; }
-            int wait_s = cli_flag_int(args, "--wait", 0);
-            if (wait_s > 0) {
-                if (!em.wait_boot(inst.id, wait_s, err)) {
-                    printf("BOOT_FAILED %s\n", err.c_str());
-                    return 1;
-                }
-            }
+            const int wait_s = cli_flag_int(args, "--wait", 120);
+            const int timeout = wait_s > 0 ? wait_s : 120;
+            const bool ok = sub == "restart" ? em.restart(inst.id, err, timeout)
+                                               : em.start(inst.id, err, timeout);
+            if (!ok) { fprintf(stderr, "START_FAILED %s\n", err.c_str()); return 1; }
             em.get(inst.id, inst);
             printf("STARTED id=%s state=%s adb=%s online=%d index=%d\n",
                    inst.id.c_str(), inst.state.c_str(), inst.adb_serial().c_str(),
                    (int)inst.adb_online, inst.index);
             return 0;
+        }
+        if (sub == "open") {
+            std::string key = cli_arg(args, 2);
+            EmulatorInstance inst;
+            if (!em.find_by_key(key, inst)) {
+                printf("emulator not found: %s\n", key.c_str());
+                return 1;
+            }
+            std::string message, err;
+            if (!em.launch_game(inst.id, message, err)) {
+                fprintf(stderr, "OPEN_FAILED %s\n", err.c_str());
+                return 1;
+            }
+            printf("OPENING %s\n", message.c_str());
+            const int wait_s = cli_flag_int(args, "--wait", 90);
+            const ULONGLONG deadline = GetTickCount64() + (ULONGLONG)(std::max)(wait_s, 1) * 1000ULL;
+            while (GetTickCount64() < deadline) {
+                em.poll_launches();
+                if (std::string notice = em.take_launch_notice(); !notice.empty()) {
+                    printf("LAUNCH_NOTICE %s\n", notice.c_str());
+                    if (notice.find("失败") != std::string::npos) return 1;
+                    if (notice.find("游戏已启动") != std::string::npos) return 0;
+                }
+                Sleep(500);
+            }
+            printf("OPEN_TIMEOUT\n");
+            return 1;
         }
         if (sub == "stop") {
             std::string key = cli_arg(args, 2);
@@ -358,15 +501,12 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
             return 0;
         }
         if (sub == "delete") {
-            std::string key = cli_arg(args, 2);
-            EmulatorInstance inst;
-            if (!em.find_by_key(key, inst)) {
-                printf("emulator not found: %s\n", key.c_str());
+            std::string err;
+            if (!hub.remove_emulator(args[2], err)) {
+                fprintf(stderr, "DELETE_FAILED %s\n", err.c_str());
                 return 1;
             }
-            if (!em.remove(inst.id)) { printf("DELETE_FAILED\n"); return 1; }
-            hub.clear_emulator_bindings(inst.id);
-            printf("DELETED id=%s\n", inst.id.c_str());
+            printf("DELETED id=%s\n", args[2].c_str());
             return 0;
         }
         if (sub == "install-apk") {
@@ -390,7 +530,7 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
             if (eid.empty()) { printf("executor not found: %s\n", cli_arg(args, 2).c_str()); return 1; }
             std::string emu_key = cli_arg(args, 3);
             std::string emu_id;
-            if (!emu_key.empty() && emu_key != "none" && emu_key != "-") {
+            if (emu_key != "none" && emu_key != "-") {
                 EmulatorInstance inst;
                 if (!em.find_by_key(emu_key, inst)) {
                     printf("emulator not found: %s\n", emu_key.c_str());
@@ -400,7 +540,11 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
             }
             mj::Value patch = mj::Value::object();
             patch.set("emulator_id", emu_id);
-            if (!hub.update_executor(eid, patch)) { printf("BIND_FAILED\n"); return 1; }
+            std::string err;
+            if (!hub.update_executor(eid, patch, mj::Value::object(), err)) {
+                fprintf(stderr, "BIND_FAILED %s\n", err.c_str());
+                return 1;
+            }
             printf("BOUND exec=%s emulator=%s\n", eid.c_str(), emu_id.empty() ? "none" : emu_id.c_str());
             return 0;
         }
@@ -433,6 +577,31 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
                                                 t.get_str("entry", "").c_str());
             printf("tasks=%zu\n", cat.items().size());
         }
+        return 0;
+    }
+    if (cmd == "presets") {
+        std::string id = resolve(cli_arg(args, 1));
+        if (id.empty()) { printf("executor not found: %s\n", cli_arg(args, 1).c_str()); return 1; }
+        hub.refresh_catalogs();
+        mj::Value ps = hub.executor_task_presets(id, 0.0);
+        for (size_t i = 2; i < args.size(); ++i) {
+            if (args[i] == "--json") {
+                printf("%s\n", mj::Value::dump(ps).c_str());
+                return 0;
+            }
+        }
+        if (!ps.is_array()) ps = mj::Value::array();
+        for (auto& p : ps.items()) {
+            const mj::Value* ts = p.find("tasks");
+            size_t total = (ts && ts->is_array()) ? ts->items().size() : 0;
+            size_t enabled = 0;
+            if (ts && ts->is_array())
+                for (auto& t : ts->items()) if (t.get_bool("enabled", true)) ++enabled;
+            printf("%s\t%s\t%zu/%zu enabled\t%s\n",
+                   p.get_str("name", "").c_str(), p.get_str("label", "").c_str(),
+                   enabled, total, p.get_str("description", "").c_str());
+        }
+        printf("presets=%zu\n", ps.is_array() ? ps.items().size() : 0);
         return 0;
     }
     if (cmd == "get-connect") {
@@ -545,11 +714,24 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
 
     // 调度命令（放在公共 id 解析之前——不针对单个执行器）
     if (cmd == "sched-list") {
-        mj::Value snap = hub.schedules_snapshot();
+        mj::Value snap = hub.schedules_display_snapshot();
         auto* entries = snap.find("entries");
         if (!entries || !entries->is_array()) { printf("schedules=0\n"); return 0; }
         printf("schedules=%zu\n", entries->items().size());
         for (auto& e : entries->items()) {
+            if (e.get_bool("smart_agent", false)) {
+                double na = 0;
+                if (auto* p = e.find("smart_next_at"); p && p->is_number()) na = p->as_double(0);
+                printf("%s\t%s\t%s\tenabled=%s\tsmart_agent\tdue=%d\treason=%s\tnext_at=%.0f\tnext_reason=%s\tlast=%s\n",
+                       e.get_str("exec_id", "?").c_str(), e.get_str("kind", "?").c_str(),
+                       e.get_str("label", "").c_str(),
+                       e.get_bool("enabled", false) ? "1" : "0",
+                       e.get_bool("smart_due", false) ? 1 : 0,
+                       e.get_str("smart_reason", "").c_str(), na,
+                       e.get_str("smart_next_reason", "").c_str(),
+                       e.get_str("last_run_date", "").c_str());
+                continue;
+            }
             // 统一模型：两种 kind 都有 weekdays + times（normalize 保证）
             std::string days;
             if (auto* w = e.find("weekdays"); w && w->is_array())
@@ -577,6 +759,38 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
                    e.get_bool("enabled", false) ? "1" : "0", when.c_str(),
                    e.get_str("last_run_date", "").c_str());
         }
+        return 0;
+    }
+    if (cmd == "sched-tasks") {
+        std::string target = cli_arg(args, 1);
+        if (target.empty()) { printf("executor required\n"); return 1; }
+        auto resolved = resolve(target);
+        if (resolved.empty()) { printf("executor not found: %s\n", target.c_str()); return 1; }
+        auto tasks = hub.schedule_tasks_for(resolved);
+        printf("exec=%s tasks=%zu\n", resolved.c_str(), tasks.size());
+        for (const auto& t : tasks) printf("  %s\n", t.c_str());
+        return 0;
+    }
+    if (cmd == "sched-eval") {
+        // 只读评估智能代理条目（隔离测试/排障用；不触发执行）
+        mj::Value snap = hub.schedules_display_snapshot();
+        auto* entries = snap.find("entries");
+        if (!entries || !entries->is_array()) { printf("smart_entries=0\n"); return 0; }
+        int n = 0;
+        for (auto& e : entries->items()) {
+            if (!e.get_bool("smart_agent", false)) continue;
+            mj::Value out = mj::Value::object();
+            for (auto* k : { "id", "exec_id", "kind", "label", "enabled",
+                             "smart_due", "smart_reason", "smart_trigger",
+                             "smart_next_at", "smart_next_reason", "smart_summary",
+                             "smart_sanity_current", "smart_sanity_projected",
+                             "smart_sanity_max", "smart_full_at", "smart_tasks_empty" }) {
+                if (auto* p = e.find(k)) out.set(k, *p);
+            }
+            printf("%s\n", mj::Value::dump(out).c_str());
+            ++n;
+        }
+        printf("smart_entries=%d\n", n);
         return 0;
     }
     if (cmd == "sched-run") {
@@ -812,23 +1026,37 @@ static void attach_parent_console_if_needed() {
     setvbuf(stdout, nullptr, _IONBF, 0);
 }
 
-int main(int argc, char** argv) {
-    if (argc >= 2 && std::string(argv[1]) == "--mumu-display") {
+int main() {
+    std::set_terminate([] {
+        crash_log("std::terminate (uncaught exception)");
+        abort();
+    });
+    // Keep mainCRTStartup, but do not use the CRT’s ANSI argv. Decode the
+    // original Windows arguments once, then own the UTF-8 strings until exit.
+    int argc = 0;
+    std::vector<std::string> argv;
+    {
+        std::unique_ptr<LPWSTR, decltype(&LocalFree)> wide(
+            CommandLineToArgvW(GetCommandLineW(), &argc), &LocalFree);
+        if (!wide) {
+            fprintf(stderr, "Failed to parse Windows command line\n");
+            return 2;
+        }
+        argv.reserve(argc);
+        for (int i = 0; i < argc; ++i) argv.push_back(util::wide_to_utf8(wide.get()[i]));
+    }
+    if (argc >= 2 && argv[1] == "--mumu-display") {
         if (argc != 6) return 2;
         const std::string idx = argv[3], parent = argv[4];
         if (idx.empty() || idx.size() > 3 || parent.empty() || parent.size() > 10 ||
             (idx + parent).find_first_not_of("0123456789") != std::string::npos) return 2;
-        return serve_mumu_display(argv[2], atoi(argv[3]), strtoul(argv[4], nullptr, 10), argv[5]);
+        return serve_mumu_display(argv[2], atoi(argv[3].c_str()), strtoul(argv[4].c_str(), nullptr, 10), argv[5]);
     }
     // GDI+ 是 GUI/离屏渲染才需要的依赖：以前在入口无条件 Startup 且从不 Shutdown，
     // --worker/--cli/--core-version 纯控制台进程也跟着加载 gdiplus（r24 修）。
     bool gdiplus_ready = false;
 
     setvbuf(stdout, nullptr, _IONBF, 0);
-    std::set_terminate([] {
-        crash_log("std::terminate (uncaught exception in thread)");
-        abort();
-    });
 
     std::string config_path;
     bool check_only = false;
@@ -836,10 +1064,14 @@ int main(int argc, char** argv) {
     bool startup_bench = false;
     bool offscreen = false;
     bool show_add_task = false;
+    bool show_preset = false;     // --show-preset：离屏渲染 MaaEnd 官方预设替换浮层
+    std::string apply_preset;     // --apply-preset <name>：直接应用官方预设（隔离测试/回归用）
     bool show_advanced = false;
     bool show_ctx_menu = false;
     bool show_new_exec = false;
 bool show_new_emu = false;   // --show-new-emu：离屏渲染「新建自托管模拟器」浮层
+bool show_edit_sched = false; // --show-edit-sched：离屏渲染定时编辑浮层
+bool edit_sched_smart = false; // --smart-sched：配合 --show-edit-sched 选中智能代理
 std::string open_preview_id; // --emu-preview <id>：启动后直接打开该实例的画面预览（联调 scrcpy 用）
     std::string ctx_menu_task;
     bool dump_render = false;
@@ -859,9 +1091,13 @@ std::string open_preview_id; // --emu-preview <id>：启动后直接打开该实
         else if (a == "--startup-bench") startup_bench = true;
         else if (a == "--offscreen") offscreen = true;
         else if (a == "--show-add-task") show_add_task = true;
+        else if (a == "--show-preset") show_preset = true;
+        else if (a == "--apply-preset" && i + 1 < argc) apply_preset = argv[++i];
         else if (a == "--advanced") show_advanced = true;
         else if (a == "--show-new-exec") show_new_exec = true;
         else if (a == "--show-new-emu") show_new_emu = true;
+        else if (a == "--show-edit-sched") show_edit_sched = true;
+        else if (a == "--smart-sched") edit_sched_smart = true;
                         else if (a == "--emu-preview" && i + 1 < argc) open_preview_id = argv[++i];
         else if (a == "--show-ctx-menu" && i + 1 < argc) {
             show_ctx_menu = true;
@@ -874,7 +1110,7 @@ std::string open_preview_id; // --emu-preview <id>：启动后直接打开该实
             if (i + 1 < argc && argv[i + 1][0] != '-') dump_task = argv[++i];
         }
         else if (a == "--dump-size" && i + 1 < argc) {
-            sscanf(argv[++i], "%dx%d", &dump_w, &dump_h);
+            sscanf(argv[++i].c_str(), "%dx%d", &dump_w, &dump_h);
         }
         else if (a == "--dump-update-demo") {
             dump_update_demo = true;   // 注入一条假更新结果，核对「更新检查」面板排版
@@ -1015,12 +1251,15 @@ std::string open_preview_id; // --emu-preview <id>：启动后直接打开该实
             ui.download_url = "https://example.invalid/core.zip";
             win.debug_set_update_info(ui);
         }
+        if (!apply_preset.empty()) win.debug_apply_end_preset(apply_preset);
         if (!dump_task.empty()) win.debug_select_task(dump_task);
         if (show_advanced) win.debug_show_advanced();
         if (show_add_task) win.debug_open_add_task();
+        if (show_preset) win.debug_open_end_preset();
         if (show_ctx_menu) win.debug_open_ctx_menu(ctx_menu_task);
         if (show_new_exec) win.debug_open_new_exec();
         if (show_new_emu) win.debug_open_new_emu();
+        if (show_edit_sched) win.debug_open_edit_schedule(edit_sched_smart);
         if (!open_preview_id.empty()) win.debug_open_emu_preview(open_preview_id);
         Sleep(200);   // 等面板切换过渡（PANEL_ANIM_MS=140）落定，否则截到滑入中途
         win.render_to_file(page, dump_render_path);
@@ -1150,6 +1389,36 @@ std::string open_preview_id; // --emu-preview <id>：启动后直接打开该实
                                 && hub.get_executor(tmp_id, tmp) && tmp.account_id == made.id);
         check("执行器删除", !tmp_id.empty() && hub.remove_executor(tmp_id)
                                 && !hub.get_executor(tmp_id, tmp));
+
+        // 4c. 定时与执行器绑定：失效 exec_id 按 label / source 安装标签 / 同类唯一 重绑
+        {
+            ExecutorEntry a; a.id = "exec-aaa"; a.kind = "maa"; a.label = "MAA 默认实例"; a.enabled = true;
+            ExecutorEntry b; b.id = "exec-bbb"; b.kind = "maa"; b.label = "MAA Default @MaaAssistantArknights_1"; b.enabled = true;
+            ExecutorEntry c; c.id = "exec-ccc"; c.kind = "maaend"; c.label = "MaaEnd 默认实例"; c.enabled = true;
+            std::vector<ExecutorEntry> ex{ a, b, c };
+            auto mk = [](const std::string& id, const std::string& kind, const std::string& label, const std::string& src) {
+                mj::Value v = mj::Value::object();
+                v.set("id", id); v.set("exec_id", "exec-gone"); v.set("kind", kind);
+                v.set("label", label); v.set("source", src);
+                return v;
+            };
+            mj::Value e1 = mk("sched-1", "maa", "MAA 默认实例", "x:Timer.Timer1");
+            bool ok1 = Hub::bind_schedule_entry_for_test(e1, ex) && e1.get_str("exec_id", "") == "exec-aaa";
+            mj::Value e2 = mk("sched-2", "maa", "旧名字", "MaaAssistantArknights_1:Timer.Timer1");
+            bool ok2 = Hub::bind_schedule_entry_for_test(e2, ex) && e2.get_str("exec_id", "") == "exec-bbb";
+            mj::Value e3 = mk("sched-3", "maaend", "旧末地", "unknown:Timer.Timer1");
+            bool ok3 = Hub::bind_schedule_entry_for_test(e3, ex) && e3.get_str("exec_id", "") == "exec-ccc";
+            mj::Value e4 = mk("sched-4", "maa", "未知", "unknown:Timer.Timer2");
+            bool ok4 = !Hub::bind_schedule_entry_for_test(e4, ex) && e4.get_str("exec_id", "") == "exec-gone";
+            mj::Value e5 = mk("sched-5", "maa", "MAA 默认实例", "x:Timer.Timer3");
+            e5.set("exec_id", "exec-bbb");
+            bool ok5 = !Hub::bind_schedule_entry_for_test(e5, ex) && e5.get_str("exec_id", "") == "exec-bbb";
+            check("定时绑定：同 kind+label", ok1, e1.get_str("exec_id", ""));
+            check("定时绑定：source 安装标签", ok2, e2.get_str("exec_id", ""));
+            check("定时绑定：同 kind 唯一执行器", ok3, e3.get_str("exec_id", ""));
+            check("定时绑定：同类多候选保持未绑定", ok4, e4.get_str("exec_id", ""));
+            check("定时绑定：已绑定不迁移", ok5, e5.get_str("exec_id", ""));
+        }
 
         // 5. 快照性能（连续 20 次）
         double ts = util::now_sec();

@@ -4,8 +4,11 @@
 #include "../util.hpp"
 
 #include <windows.h>
+#include <atomic>
+#include <cstdint>
 #include <random>
 #include <algorithm>
+#include <set>
 
 namespace hub {
 
@@ -330,6 +333,59 @@ public:
         return "string";
     }
 
+    // 预设 option 值转换为 UI 可读/可回显的规范值：
+    // switch/checkbox 的 "Yes"/"No" -> bool；select 的官方 case 名 -> 本地化 label
+    // （apply_option 的 case_hit 同时接受 case 名与 label，两种形态构造出的 override 相同；
+    //   面板控件按 label 匹配，未转换会显示成默认项）。input/checkbox 数组/嵌套对象保持原样。
+    static mj::Value normalize_preset_option(const mj::Value& all_opts, const std::string& task,
+                                             const std::string& key, const mj::Value& val) {
+        const mj::Value* spec = all_opts.is_object() ? all_opts.find(key) : nullptr;
+        if (!spec || !spec->is_object()) return val;
+        const std::string type = spec->get_str("type", "");
+        auto bool_like = [](const mj::Value& v, bool& out) -> bool {
+            if (v.is_bool()) { out = v.as_bool(); return true; }
+            if (!v.is_string()) return false;
+            std::string t;
+            for (char c : v.as_string()) {
+                if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+                t += (char)tolower((unsigned char)c);
+            }
+            if (t == "yes" || t == "true" || t == "on" || t == "1") { out = true; return true; }
+            if (t == "no" || t == "false" || t == "off" || t == "0") { out = false; return true; }
+            return false;
+        };
+        if (type == "switch") {
+            bool b = false;
+            if (bool_like(val, b)) return mj::Value(b);
+            return val;
+        }
+        if (type == "checkbox") {
+            if (val.is_array()) return val;
+            bool b = false;
+            if (bool_like(val, b)) return mj::Value(b);
+            return val;
+        }
+        if (type == "select") {
+            if (!val.is_string()) return val;
+            std::string want = val.as_string();
+            auto* cases = spec->find("cases");
+            if (!cases || !cases->is_array()) return val;
+            for (auto& cs : cases->items()) {
+                if (!cs.is_object()) continue;
+                std::string nm = cs.get_str("name", "");
+                if (nm.empty()) continue;
+                std::string lbl = zh_ref(cs.get_str("label", ""));
+                if (lbl.empty()) lbl = case_label(task, key, nm);
+                if (norm_case_key(nm) == norm_case_key(want)
+                    || (!lbl.empty() && (lbl == want || norm_case_key(lbl) == norm_case_key(want)))) {
+                    return mj::Value(lbl.empty() ? nm : lbl);
+                }
+            }
+            return val;
+        }
+        return val;
+    }
+
     std::vector<mj::Value> scan_tasks() {
         std::vector<mj::Value> out;
         std::vector<std::string> imports;
@@ -387,6 +443,27 @@ public:
         }
 
         std::vector<std::string> seen;
+        // 官方预置分组：interface.json 的 group 列表（界面顺序 + 语言包中文标签）。
+        // 任务自己的 group 数组指向这里；UI 按此顺序分类展示。
+        groups_ = mj::Value::array();
+        std::map<std::string, std::pair<std::string, int>> group_info;
+        if (auto* gs = interface_.find("group"); gs && gs->is_array()) {
+            int gi = 0;
+            for (auto& g : gs->items()) {
+                if (!g.is_object()) continue;
+                std::string gn = g.get_str("name", "");
+                if (gn.empty()) continue;
+                std::string gl = zh_ref(g.get_str("label", ""));
+                if (gl.empty()) gl = gn;
+                group_info[gn] = { gl, gi };
+                mj::Value gv = mj::Value::object();
+                gv.set("name", gn);
+                gv.set("label", gl);
+                gv.set("order", gi++);
+                gv.set("default_expand", g.get_bool("default_expand", true));
+                groups_.push(gv);
+            }
+        }
         for (auto& d : docs) {
             const std::string& rel = d.first;
             bool is_preset = rel.find("preset") != std::string::npos;
@@ -412,12 +489,70 @@ public:
                 // entry 是真正 post 给核心的 pipeline 节点名，展示名直接 post 会秒失败（#33）
                 tv.set("entry", mj::Value(rt.entry));
                 tv.set("params", task_option_specs(t, all_opts));
+                std::string gname, glabel;
+                int gorder = 100000;
+                if (auto* ga = t.find("group"); ga && ga->is_array() && !ga->items().empty()
+                    && ga->items()[0].is_string()) {
+                    gname = ga->items()[0].as_string();
+                    auto git = group_info.find(gname);
+                    if (git != group_info.end()) {
+                        glabel = git->second.first;
+                        gorder = git->second.second;
+                    } else {
+                        glabel = gname;
+                    }
+                }
+                tv.set("group", mj::Value(gname));
+                tv.set("group_label", mj::Value(glabel));
+                tv.set("group_order", (int64_t)gorder);
                 out.push_back(std::move(tv));
             }
         }
 
+        // 官方任务预设队列（tasks/preset/*.json 的 preset 数组）：
+        // UI 据此提供「官方预设替换现有队列」，包含顺序、enabled 初态与 option 覆盖值。
+        presets_ = mj::Value::array();
+        {
+            std::set<std::string> seen_preset;
+            for (auto& d : docs) {
+                auto* ps = d.second.find("preset");
+                if (!ps || !ps->is_array()) continue;
+                for (auto& p : ps->items()) {
+                    if (!p.is_object()) continue;
+                    std::string pn = p.get_str("name", "");
+                    if (pn.empty() || !seen_preset.insert(pn).second) continue;
+                    mj::Value pv = mj::Value::object();
+                    pv.set("name", pn);
+                    std::string pl = zh_ref(p.get_str("label", ""));
+                    pv.set("label", pl.empty() ? pn : pl);
+                    pv.set("description", zh_ref(p.get_str("description", "")));
+                    mj::Value ts = mj::Value::array();
+                    if (auto* pt = p.find("task"); pt && pt->is_array()) {
+                        for (auto& one : pt->items()) {
+                            if (!one.is_object()) continue;
+                            std::string tn = one.get_str("name", "");
+                            if (tn.empty()) continue;
+                            mj::Value tv = mj::Value::object();
+                            tv.set("name", tn);
+                            tv.set("enabled", one.get_bool("enabled", true));
+                            if (auto* op = one.find("option"); op && op->is_object()
+                                && !op->members().empty()) {
+                                mj::Value no = mj::Value::object();
+                                for (auto& kv : op->members())
+                                    no.set(kv.first, normalize_preset_option(all_opts, tn, kv.first, kv.second));
+                                if (!no.members().empty()) tv.set("option", std::move(no));
+                            }
+                            ts.push(std::move(tv));
+                        }
+                    }
+                    pv.set("tasks", std::move(ts));
+                    presets_.push(std::move(pv));
+                }
+            }
+        }
+
         // 官方预设（DailyFull 全套日常 / QuickDaily / RealtimeAssist / IndependentTasks）：
-        // 记下每个任务属于哪些预设，UI 用它给 MaaEnd 执行器铺默认勾选
+        // 记下每个任务属于哪些预设（含 enabled=false 的可选项），兼容旧调用方
         std::map<std::string, std::vector<std::string>> member_of;
         for (auto& d : docs) {
             auto* presets = d.second.find("preset");
@@ -429,7 +564,6 @@ public:
                 if (!pt || !pt->is_array()) continue;
                 for (auto& one : pt->items()) {
                     if (!one.is_object()) continue;
-                    if (one.has("enabled") && !one.get_bool("enabled", true)) continue;
                     std::string tn2 = one.get_str("name", "");
                     if (tn2.empty()) continue;
                     auto& v = member_of[tn2];
@@ -596,11 +730,24 @@ public:
         return tpl;
     }
 
+    // 官方 option 可带 controller 白名单（如 ClientVersionCloudLocked 仅 CloudADB）：
+    // 当前控制器不匹配时不得参与默认派发/覆盖，否则云游戏包名会覆盖 ADB 的 CN 客户端。
+    bool option_controller_ok(const mj::Value& spec) const {
+        auto* cs = spec.find("controller");
+        if (!cs || !cs->is_array() || cs->items().empty()) return true;
+        const std::string cur = cfg_.get_path_str("connect.mode", "win32") == "adb"
+                                    ? std::string("ADB") : std::string("Win32-Front");
+        for (auto& c : cs->items())
+            if (c.is_string() && c.as_string() == cur) return true;
+        return false;
+    }
+
     void apply_option(mj::Value& out, const std::string& task, const std::string& key,
                       const mj::Value* user, int depth, const mj::Value& params) const {
         if (depth > 8 || !user_null_ok(user)) return;
         const mj::Value* spec = all_opts_.find(key);
         if (!spec || !spec->is_object()) return;
+        if (!option_controller_ok(*spec)) return;
         std::string type = spec->get_str("type", "");
         if (type == "input" || type == "hotkey") {
             std::map<std::string, SubstVar> vals;
@@ -737,7 +884,7 @@ public:
         };
         st_.log_state = "rejected";
         {
-            std::string log_dir = st_.install_dir + "\\debug\\maahub-cpp";
+            std::string log_dir = worker_log_dir() + "\\framework";
             util::ensure_dir(log_dir);
             // LogDir 期望 UTF-8 char*。之前传 wchar_t* 会被当窄字符串在第一个 NUL
             // 截断成 "C"，框架只在 CWD 下建出个空目录 "C"，核心日志永远不落盘。
@@ -753,6 +900,7 @@ public:
         if (!tasker_) { st_.error = "MaaTaskerCreate failed"; return false; }
         res_ = fn_.MaaResourceCreate();
         if (!res_) { st_.error = "MaaResourceCreate failed"; return false; }
+        apply_inference_backend();
         std::string res_path = st_.install_dir + "\\resource";
         int64_t rid = fn_.MaaResourcePostBundle(res_, res_path.c_str());
         if (rid <= 0) { st_.error = "MaaResourcePostBundle failed"; return false; }
@@ -782,9 +930,11 @@ public:
             st_.error = "MaaTaskerBindResource failed";
             return false;
         }
-        // 事件 sink
+        // 事件 sink：Tasker sink 只收 Tasker.Task.*，Node/NextList 事件走 Context sink；
+        // 不注册 Context sink 时 MaaHub 日志只有每任务 2 行，远少于原生 Core 事件通知量。
         sink_ = make_sink();
         fn_.MaaTaskerAddSink(tasker_, sink_, nullptr);
+        if (fn_.MaaTaskerAddContextSink) fn_.MaaTaskerAddContextSink(tasker_, sink_, nullptr);
         util::trace("maaend load agents begin");
         // agent 子进程
         if (!start_agents()) {
@@ -890,7 +1040,7 @@ public:
                     if (slash != std::string::npos) stem = stem.substr(slash + 1);
                     if (stem.size() > 4 && stem.compare(stem.size() - 4, 4, ".exe") == 0)
                         stem.resize(stem.size() - 4);
-                    util::drain_proc_stdout(proc, st_.install_dir + "\\debug", stem);
+                    util::drain_proc_stdout(proc, worker_log_dir(), stem);
                 }
                 {
                     std::lock_guard<std::mutex> lk(proc_mtx_);
@@ -978,12 +1128,34 @@ public:
         return def;
     }
 
-    bool parse_fit_window(int& fw, int& fh) const {
-        std::string fit = cfg_.get_path_str("connect.fit_window", "1280x720");
-        const size_t xp = fit.find('x');
-        fw = atoi(fit.c_str());
-        fh = xp == std::string::npos ? 0 : atoi(fit.c_str() + xp + 1);
-        return fit != "off" && fit != "none" && fw > 0 && fh > 0;
+    // 程序自适应的 PC 窗口基准：MaaFramework pipeline 模板按 1280x720 设计，
+    // 不再暴露「窗口适配」用户选项；窗口一旦被改动就自动拉回该基准。
+    static constexpr int kFitW = 1280;
+    static constexpr int kFitH = 720;
+
+    // 推理后端由 Hub 设置页按核心类型下发（自动/CPU/DirectML/WebGPU）。
+    // MaaFramework 走 MaaResourceSetOption：1=设备，2=执行提供器；必须在 PostBundle 前设置。
+    // 提供器枚举：Auto=0、CPU=1、DirectML=2、WebGPU=5；设备：Auto=-1、CPU=-2。
+    void apply_inference_backend() {
+        std::string backend = cfg_.get_str("inference_backend", "auto");
+        for (char& c : backend) c = (char)tolower((unsigned char)c);
+        if (backend != "cpu" && backend != "directml" && backend != "webgpu") backend = "auto";
+        int32_t ep = 0, dev = -1;
+        if (backend == "cpu") { ep = 1; dev = -2; }
+        else if (backend == "directml") { ep = 2; }
+        else if (backend == "webgpu") { ep = 5; }
+        bool ep_ok = true, dev_ok = true;
+        if (ep != 0 || dev != -1) {
+            if (!fn_.MaaResourceSetOption) {
+                util::trace("maaend inference backend=" + backend + " skipped: MaaResourceSetOption missing");
+                return;
+            }
+            if (ep != 0) ep_ok = fn_.MaaResourceSetOption(res_, 2, &ep, sizeof(ep)) != 0;
+            if (dev != -1) dev_ok = fn_.MaaResourceSetOption(res_, 1, &dev, sizeof(dev)) != 0;
+        }
+        util::trace("maaend inference backend=" + backend + " ep=" + std::to_string(ep)
+                    + " dev=" + std::to_string(dev) + " ep_ok=" + std::to_string(ep_ok ? 1 : 0)
+                    + " dev_ok=" + std::to_string(dev_ok ? 1 : 0));
     }
 
     static void ensure_endfield_registry_resolution(int w, int h) {
@@ -1018,8 +1190,6 @@ public:
     }
 
     void check_and_refit_window() const {
-        int fw = 0, fh = 0;
-        if (!parse_fit_window(fw, fh)) return;
         HWND hwnd = nullptr;
         double now = util::now_sec();
         {
@@ -1034,12 +1204,12 @@ public:
         if (!IsWindow(hwnd) || !GetClientRect(hwnd, &cr)) return;
         const int cur_w = (int)(cr.right - cr.left);
         const int cur_h = (int)(cr.bottom - cr.top);
-        if (cur_w == fw && cur_h == fh) return;
+        if (cur_w == kFitW && cur_h == kFitH) return;
 
-        ensure_endfield_registry_resolution(fw, fh);
+        ensure_endfield_registry_resolution(kFitW, kFitH);
         int cw = 0, ch = 0;
-        const bool fitted = util::fit_client_size(hwnd, fw, fh, &cw, &ch);
-        util::trace("maaend auto-refit client want=" + std::to_string(fw) + "x" + std::to_string(fh)
+        const bool fitted = util::fit_client_size(hwnd, kFitW, kFitH, &cw, &ch);
+        util::trace("maaend auto-refit client want=" + std::to_string(kFitW) + "x" + std::to_string(kFitH)
                     + " was=" + std::to_string(cur_w) + "x" + std::to_string(cur_h)
                     + " actual=" + std::to_string(cw) + "x" + std::to_string(ch)
                     + (fitted ? " ok" : " stuck"));
@@ -1078,7 +1248,6 @@ public:
             st_.last_error = "game window not found (class=" + cls + ", title~/" + title + "/). 请先启动终末地客户端。";
             return false;
         }
-        int fw = 0, fh = 0;
         int client_w = 0, client_h = 0;
         if (adb_mode) {
             // 模拟器：不做窗口校正，分辨率由设备自己给（1280x720 与模板基准一致）
@@ -1087,30 +1256,24 @@ public:
         // 客户区必须与 pipeline 基准尺寸一致。游戏被拉成 1280x768 这类非 16:9
         // 尺寸后，UI 图标相对模板整体缩放，模板匹配会静默失败——DailyRewards
         // 就是在这里空转的（WorldMenu 图标在 ROI 内却匹配不上）。
-        const bool do_fit = parse_fit_window(fw, fh);
-        if (do_fit) {
-            ensure_endfield_registry_resolution(fw, fh);
-            const bool fitted = util::fit_client_size(wi.hwnd, fw, fh, &client_w, &client_h);
-            util::trace("maaend fit client want=" + std::to_string(fw) + "x" + std::to_string(fh) +
-                        " actual=" + std::to_string(client_w) + "x" + std::to_string(client_h) +
-                        (fitted ? " ok" : " stuck"));
-            if (fitted) Sleep(500);   // 尺寸确实变了才需要等渲染跟上
-            // r25：只告警不拒连——实测部分任务在缩放图上仍能 ret=true
-            // （AutoCollectSchedule），拒连会把能跑的链路一起杀掉；但必须说清：
-            // 抓图会被等比缩放到基准高度（实测 1280x768 → 1200x720），
-            // x>1200 的模板 ROI 越界、识别静默失败（AutoEcoFarm 即栽在这里）。
-            if (client_w > 0 && client_h > 0
-                && (long long)client_w * fh != (long long)client_h * fw) {
-                util::trace("maaend WARN client " + std::to_string(client_w) + "x" + std::to_string(client_h)
-                    + " != fit target " + std::to_string(fw) + "x" + std::to_string(fh)
-                    + " : capture scales to ~" + std::to_string((long long)fh * client_w / client_h)
-                    + "x" + std::to_string(fh)
-                    + ", ROIs beyond will silently fail; set the game to 16:9"
-                    + " or match connect.fit_window to its real size");
-            }
-        } else {
-            RECT cr{};
-            if (GetClientRect(wi.hwnd, &cr)) { client_w = (int)(cr.right - cr.left); client_h = (int)(cr.bottom - cr.top); }
+        // 窗口适配已由程序自适应：始终拉回模板基准，不再读取用户配置。
+        ensure_endfield_registry_resolution(kFitW, kFitH);
+        const bool fitted = util::fit_client_size(wi.hwnd, kFitW, kFitH, &client_w, &client_h);
+        util::trace("maaend fit client want=" + std::to_string(kFitW) + "x" + std::to_string(kFitH) +
+                    " actual=" + std::to_string(client_w) + "x" + std::to_string(client_h) +
+                    (fitted ? " ok" : " stuck"));
+        if (fitted) Sleep(500);   // 尺寸确实变了才需要等渲染跟上
+        // r25：只告警不拒连——实测部分任务在缩放图上仍能 ret=true
+        // （AutoCollectSchedule），拒连会把能跑的链路一起杀掉；但必须说清：
+        // 抓图会被等比缩放到基准高度（实测 1280x768 → 1200x720），
+        // x>1200 的模板 ROI 越界、识别静默失败（AutoEcoFarm 即栽在这里）。
+        if (client_w > 0 && client_h > 0
+            && (long long)client_w * kFitH != (long long)client_h * kFitW) {
+            util::trace("maaend WARN client " + std::to_string(client_w) + "x" + std::to_string(client_h)
+                + " != fit target " + std::to_string(kFitW) + "x" + std::to_string(kFitH)
+                + " : capture scales to ~" + std::to_string((long long)kFitH * client_w / client_h)
+                + "x" + std::to_string(kFitH)
+                + ", ROIs beyond will silently fail; set the game to 16:9");
         }
         }
         uint64_t sc = method_value(cfg_, "connect.screencap_method", 32, screencap_names());
@@ -1308,6 +1471,11 @@ public:
         return true;
     }
 
+    std::string worker_log_dir() const {
+        return util::data_sub("state") + "\\worker-logs\\"
+            + util::worker_data_key("maaend", cfg_.get_str("exec_id", ""));
+    }
+
     // 任务序列的第一段：游戏没起来才按 pretask 拉起。
     // 语义是"确保可执行现场"，游戏已在跑就跳过，不做无谓重启。
     // 5.x 的 adb 控制器由 MaaAdbControlUnit.dll 提供；框架不会自己去加载，
@@ -1501,6 +1669,22 @@ public:
             last_win_probe_ = now;
         }
         if (tasker_ && pending_task_ > 0 && st_.run == "running") {
+            // ISS-106：MaaFramework 先发 Tasker.Task.Succeeded/Failed，再等 post_inactive()
+            // 收尾；收尾卡住时 MaaTaskerStatus 会一直停在 2000。事件只在回调线程记下
+            // 结果（不加锁，避免与持有 st_mtx_ 的 status() 互锁），在这里统一落终态。
+            const int64_t ev_task = event_terminal_task_.load(std::memory_order_acquire);
+            if (ev_task == pending_task_) {
+                const bool ok = event_terminal_ok_.load(std::memory_order_acquire) != 0;
+                const std::string result = "task_id=" + std::to_string(pending_task_)
+                    + (ok ? " event=Tasker.Task.Succeeded" : " event=Tasker.Task.Failed");
+                util::trace("maaend terminal " + result);
+                st_.run = ok ? "idle" : "failed";
+                if (!ok) st_.last_error = result;
+                pending_task_ = 0;
+                event_terminal_task_.store(0, std::memory_order_release);
+            }
+        }
+        if (tasker_ && pending_task_ > 0 && st_.run == "running") {
             const int code = fn_.MaaTaskerStatus(tasker_, pending_task_);
             if (code != 1000 && code != 2000) { // pending / running
                 const std::string result = "task_id=" + std::to_string(pending_task_) + " status=" + std::to_string(code);
@@ -1526,6 +1710,8 @@ public:
     }
 
     std::vector<mj::Value> task_catalog() const override { return catalog_; }
+    mj::Value task_groups() const override { return groups_; }
+    mj::Value task_presets() const override { return presets_; }
 
     std::vector<AdapterEvent> drain_events() override {
         std::lock_guard<std::mutex> lk(ev_mtx_);
@@ -1559,8 +1745,10 @@ private:
         bool (*MaaTaskerInited)(void*) = nullptr;
         bool (*MaaTaskerRunning)(void*) = nullptr;
         bool (*MaaTaskerAddSink)(void*, void*, void*) = nullptr;
+        bool (*MaaTaskerAddContextSink)(void*, void*, void*) = nullptr;
         void* (*MaaResourceCreate)() = nullptr;
         void (*MaaResourceDestroy)(void*) = nullptr;
+        bool (*MaaResourceSetOption)(void*, int, void*, uint64_t) = nullptr;
         int64_t (*MaaResourcePostBundle)(void*, const char*) = nullptr;
         int (*MaaResourceWait)(void*, int64_t) = nullptr;
         int (*MaaResourceStatus)(void*, int64_t) = nullptr;
@@ -1621,8 +1809,10 @@ private:
         ok &= sym(fn_.MaaTaskerInited, "MaaTaskerInited");
         ok &= sym(fn_.MaaTaskerRunning, "MaaTaskerRunning");
         ok &= sym(fn_.MaaTaskerAddSink, "MaaTaskerAddSink");
+        sym(fn_.MaaTaskerAddContextSink, "MaaTaskerAddContextSink");   // 旧核心可缺省
         ok &= sym(fn_.MaaResourceCreate, "MaaResourceCreate");
         ok &= sym(fn_.MaaResourceDestroy, "MaaResourceDestroy");
+        sym(fn_.MaaResourceSetOption, "MaaResourceSetOption");   // 手动指定推理后端用；旧核心缺省即跳过
         ok &= sym(fn_.MaaResourcePostBundle, "MaaResourcePostBundle");
         ok &= sym(fn_.MaaResourceWait, "MaaResourceWait");
         ok &= sym(fn_.MaaResourceStatus, "MaaResourceStatus");
@@ -1692,7 +1882,14 @@ private:
                 ev.details.set("_raw", mj::Value(raw));
             }
         }
-        // Terminal state comes from MaaTaskerStatus for the posted id, not an unscoped callback.
+        // Terminal state for the posted id comes from MaaTaskerStatus or from the
+        // task-scoped Tasker.Task.Succeeded/Failed event (applied in status(), ISS-106).
+        if ((message == "Tasker.Task.Succeeded" || message == "Tasker.Task.Failed")
+            && ev.task_id > 0) {
+            event_terminal_task_.store(ev.task_id, std::memory_order_release);
+            event_terminal_ok_.store(message == "Tasker.Task.Succeeded" ? 1 : 0,
+                                     std::memory_order_release);
+        }
         if (message == "Node.PipelineNode.Starting") check_and_refit_window();
         emit(std::move(ev));
     }
@@ -1712,6 +1909,9 @@ private:
     void* tasker_ = nullptr;
     bool loaded_ = false;
     mutable int64_t pending_task_ = 0;
+    // 最近一次 Tasker.Task.Succeeded/Failed 事件（task_id + 结果），由 status() 消费。
+    mutable std::atomic<int64_t> event_terminal_task_{0};
+    mutable std::atomic<int> event_terminal_ok_{0};
     void* res_ = nullptr;
     void* ctrl_ = nullptr;
     SinkT sink_ = nullptr;
@@ -1724,6 +1924,8 @@ private:
     Fn fn_;
     AgentFn afn_;
     std::vector<mj::Value> catalog_;
+    mj::Value groups_ = mj::Value::array();   // 官方预置分组（interface.json group，中文标签）
+    mj::Value presets_ = mj::Value::array();  // 官方任务预设队列（tasks/preset，含 option 覆盖值）
     mj::Value all_opts_ = mj::Value::object();          // 合并后的 option 定义表
     std::map<std::string, TaskRoute> routes_;           // 任务名 → entry 节点 + 默认 override
     std::map<std::string, PreTask> pretasks_;           // pretask 名 → agent 子进程调用方式

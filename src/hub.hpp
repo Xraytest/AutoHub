@@ -22,11 +22,14 @@
 #include "adapters/adapter.hpp"
 #include "core_manager.hpp"
 #include "emulator_manager.hpp"
+#include "startup_retry.hpp"
 #include "json.hpp"
 #include "planner.hpp"
 #include "settings.hpp"
+#include "smart_agent.hpp"
 #include "util.hpp"
 #include "worker_client.hpp"
+#include "maa_login.hpp"
 
 namespace hub {
 
@@ -47,6 +50,7 @@ inline constexpr size_t kClientCount = 6;
 
 struct HubEvent {
     std::string id_;
+    uint64_t seq_ = 0;   // Hub 单调事件序号（UI 按 events_since 增量拉取，突发不丢行）
     double ts = 0;
     std::string exec_id;
     std::string exec_label;
@@ -62,6 +66,7 @@ struct HubEvent {
     mj::Value to_json() const {
         mj::Value v = mj::Value::object();
         v.set("id", id_);
+        v.set("seq", (int64_t)seq_);
         v.set("ts", ts);
         v.set("exec_id", exec_id);
         v.set("exec_label", exec_label);
@@ -90,6 +95,145 @@ inline const std::map<std::string, std::string>& data_keys() {
     return k;
 }
 
+// 事件负载收缩：MaaCore 的 OperBoxInfo 等业务回调会在一次任务中重复几十次、
+// 每次都带 80~96KB 的 details（如逐次增长的 all_opers 全量列表）。完整业务数据
+// 只需保留在 data_ 的最新一份里；事件环形缓冲、快照与界面日志只保留显示/识别
+// 所需的小字段，避免每 500ms 快照与每帧日志重绘反复深拷贝、反复解析大 JSON。
+inline constexpr size_t kHubEventRawMax = 2048;
+// 事件环形缓冲上限：原 500 条会在 MaaEnd 一次完整任务（~3k sink 事件）中把
+// 500ms 刷新间隔内较早的事件冲掉；按 20k 保留并由 UI 用 events_since 顺序拉取。
+inline constexpr size_t kHubEventsKeep = 20000;
+
+inline bool compact_event_json_value(const mj::Value& in, mj::Value& out,
+                                     int depth, size_t& budget) {
+    if (budget == 0) return false;
+    --budget;
+    if (in.is_object()) {
+        if (depth > 3 || in.members().size() > 24) return false;
+        mj::Value o = mj::Value::object();
+        for (const auto& kv : in.members()) {
+            if (budget == 0) break;
+            mj::Value cv;
+            if (compact_event_json_value(kv.second, cv, depth + 1, budget))
+                o.set(kv.first, std::move(cv));
+        }
+        out = std::move(o);
+        return true;
+    }
+    if (in.is_array()) {
+        if (depth > 3 || in.items().size() > 16) return false;
+        mj::Value a = mj::Value::array();
+        for (const auto& item : in.items()) {
+            if (budget == 0) break;
+            mj::Value cv;
+            if (compact_event_json_value(item, cv, depth + 1, budget)) a.push(std::move(cv));
+        }
+        out = std::move(a);
+        return true;
+    }
+    if (in.is_string()) {
+        const std::string& s = in.as_string();
+        constexpr size_t kMaxStr = 160;
+        if (s.size() > kMaxStr) {
+            size_t cut = kMaxStr;
+            while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0) == 0x80) --cut;
+            out = mj::Value(s.substr(0, cut) + "...");
+        } else {
+            out = in;
+        }
+        return true;
+    }
+    out = in;
+    return true;
+}
+
+inline std::string truncate_utf8_bytes(const std::string& s, size_t max_bytes) {
+    if (s.size() <= max_bytes) return s;
+    size_t cut = max_bytes;
+    while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0) == 0x80) --cut;
+    return s.substr(0, cut) + "...";
+}
+
+// raw 超限时：MAA 回调是 JSON，界面格式化要按字段读取，保留同结构的紧凑 JSON
+// （去掉大数组/长串）；MaaEnd 等日志直接展示 raw，改为 UTF-8 安全截断文本。
+inline void slim_event_payload(const std::string& app, const mj::Value& details,
+                               const std::string& raw, mj::Value& out_details,
+                               std::string& out_raw) {
+    if (raw.size() <= kHubEventRawMax) {
+        out_details = details;
+        out_raw = raw;
+        return;
+    }
+    mj::Value compact;
+    size_t budget = 256;
+    const bool has_obj = details.is_object() &&
+                         compact_event_json_value(details, compact, 0, budget);
+    out_details = has_obj ? compact : mj::Value::object();
+    if (!has_obj) out_details.set("_truncated", true);
+    if (app == "maa" && has_obj) {
+        std::string dumped = mj::Value::dump(compact);
+        if (!dumped.empty() && dumped.size() <= kHubEventRawMax) {
+            out_raw = std::move(dumped);
+            return;
+        }
+    }
+    out_raw = truncate_utf8_bytes(raw, app == "maa" ? kHubEventRawMax : 1024);
+}
+
+// 业务数据事件取舍：Depot/OperBox 只收完成事件，且拒绝空结果覆盖已有有效数据。
+// 12-18 12:00 失败运行里，卡在“资源载入异常”弹窗的 Depot/OperBox 仍发了 done=true 的
+// 空结果（data:"{}" / own_opers:[]），曾把 08:00 成功运行的有效数据覆盖掉。
+inline std::string trim_ascii_copy(const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (unsigned char)s[a] <= ' ') ++a;
+    while (b > a && (unsigned char)s[b - 1] <= ' ') --b;
+    return s.substr(a, b - a);
+}
+
+inline const mj::Value* data_event_inner(const mj::Value& ev_details) {
+    if (auto* d = ev_details.find("details"); d && d->is_object()) return d;
+    return &ev_details;
+}
+
+inline bool depot_data_meaningful(const mj::Value& ev_details) {
+    const mj::Value* inner = data_event_inner(ev_details);
+    if (!inner || !inner->is_object()) return false;
+    auto* data = inner->find("data");
+    if (!data) return false;
+    if (data->is_string()) {
+        const std::string s = trim_ascii_copy(data->as_string());
+        return !s.empty() && s != "{}" && s != "[]" && s != "null";
+    }
+    if (data->is_object()) return !data->members().empty();
+    if (data->is_array()) return !data->items().empty();
+    return false;
+}
+
+inline size_t operbox_own_count(const mj::Value& ev_details) {
+    const mj::Value* inner = data_event_inner(ev_details);
+    if (!inner || !inner->is_object()) return 0;
+    auto* own = inner->find("own_opers");
+    return (own && own->is_array()) ? own->items().size() : 0;
+}
+
+inline bool should_accept_data_event(const std::string& what, const mj::Value& ev_details,
+                                     const mj::Value* existing) {
+    if (what != "DepotInfo" && what != "OperBoxInfo") return true;
+    const mj::Value* inner = data_event_inner(ev_details);
+    if (auto* done = inner && inner->is_object() ? inner->find("done") : nullptr;
+        done && (done->is_bool() || done->is_number()) && !done->as_bool()) {
+        return false;  // 中间进度事件不覆盖/不落盘，只收最终结果
+    }
+    if (what == "DepotInfo") {
+        if (!depot_data_meaningful(ev_details))
+            return !(existing && depot_data_meaningful(*existing));
+        return true;
+    }
+    if (operbox_own_count(ev_details) == 0)
+        return !(existing && operbox_own_count(*existing) > 0);
+    return true;
+}
+
 struct ExecutorEntry {
     std::string id;
     std::string kind;          // maa | maaend
@@ -105,6 +249,8 @@ struct ExecutorEntry {
     // 运行时（不持久化）
     std::shared_ptr<WorkerClient> worker;
     mj::Value catalog = mj::Value::array();      // 目录缓存
+    mj::Value catalog_groups = mj::Value::array(); // 官方预置任务分组缓存
+    mj::Value catalog_presets = mj::Value::array(); // MaaEnd 官方任务预设队列缓存
     double catalog_ts = 0;                       // 目录缓存时间戳
     mj::Value status_cache = mj::Value::object();// 状态缓存
     double status_ts = 0;                        // 状态缓存时间戳
@@ -139,25 +285,31 @@ struct ExecutorEntry {
 
 class Hub {
 public:
-    explicit Hub(mj::Value config)
-        : config_(std::move(config)) {
+    explicit Hub(mj::Value config, bool full_runtime = true)
+        : config_(std::move(config)), full_runtime_(full_runtime) {
         std::string state_dir = util::data_sub("state");
         util::ensure_dir(state_dir);
-        accounts_ = std::make_unique<AccountStore>(state_dir);
-        cores_ = std::make_unique<CoreManager>(state_dir,
-                                               CoreManager::default_cores_root());
         emulators_ = std::make_unique<EmulatorManager>(state_dir,
                                                        EmulatorManager::default_emulators_root());
         emulators_->load();
+        if (!full_runtime_) {
+            load_executors(); // Binding and deletion need metadata only, not worker/core setup.
+            return;
+        }
+        accounts_ = std::make_unique<AccountStore>(state_dir);
+        cores_ = std::make_unique<CoreManager>(state_dir,
+                                               CoreManager::default_cores_root());
         settings_ = std::make_unique<SettingsStore>(state_dir);
         load_executors();
         load_task_params();
         load_schedules();
+        load_smart_state();
         load_llm_config();
         sched_thread_ = std::thread([this] { scheduler_loop(); });
     }
 
     ~Hub() {
+        if (!full_runtime_) return;
         // 通知执行线程退出，唤醒调度器，再并行关停 worker（让阻塞中的 RPC 立刻返回）
         util::trace("hub dtor begin");
         stopping_ = true;
@@ -245,7 +397,8 @@ public:
         ExecutorEntry e;
         e.id = "exec-" + util::random_hex(6);
         e.kind = kind;
-        e.label = label.empty() ? (kind == "maa" ? "MAA 实例" : "MaaEnd 实例") : label;
+        e.label = label.empty() ? (kind == "maa" ? "MAA 实例"
+                                 : (kind == "maaend" ? "MaaEnd 实例" : "StarRailCopilot 实例")) : label;
         e.account_id = account_id;
         e.core_id = core.id;
         e.created_at = util::now_sec();
@@ -253,10 +406,14 @@ public:
 
         {
             std::lock_guard<std::mutex> lk(mtx_);
-            executors_[e.id] = e;
+            auto staged = executors_;
+            if (!staged.emplace(e.id, e).second) return "";
+            std::string err;
+            if (!persist_executors_locked(staged, err)) return "";
+            executors_.emplace(e.id, e);
         }
-        // 不在这里 spawn：由 start_all() 统一并行启动，避免串行等待拖慢启动
-        save_executors();
+        rebind_schedules();
+        // 不在这里 spawn：由 start_all() 统一并行启动。
         return e.id;
     }
 
@@ -266,42 +423,23 @@ public:
             std::lock_guard<std::mutex> lk(mtx_);
             auto it = executors_.find(id);
             if (it == executors_.end()) return false;
+            auto staged = executors_;
+            staged.erase(id);
+            std::string err;
+            if (!persist_executors_locked(staged, err)) return false;
             old = it->second.worker;
-            it->second.worker.reset();
             executors_.erase(it);
-            save_executors_locked();
         }
-        // shutdown 会等 worker 线程退出，而 worker 事件回调也要拿 mtx_，必须在锁外调用
+        // Worker 回调需要 mtx_，在锁外关停。
         if (old) old->shutdown();
         CoreManager::remove_tree(cores_->cores_root() + "\\executors\\" + id);
+        rebind_schedules();
         return true;
     }
 
     bool update_executor(const std::string& id, const mj::Value& patch) {
-        bool emu_changed = false;
-        {
-            std::lock_guard<std::mutex> lk(mtx_);
-            auto it = executors_.find(id);
-            if (it == executors_.end()) return false;
-            if (patch.has("label")) it->second.label = patch.get_str("label", it->second.label);
-            if (patch.has("account_id")) it->second.account_id = patch.get_str("account_id", "");
-            if (patch.has("enabled")) it->second.enabled = patch.get_bool("enabled", true);
-            if (patch.has("emulator_id")) {
-                std::string next_emu = patch.get_str("emulator_id", "");
-                if (next_emu != it->second.emulator_id) {
-                    it->second.emulator_id = next_emu;
-                    emu_changed = true;
-                }
-            }
-            CoreInfo latest = cores_->default_core(it->second.kind);
-            if (!latest.id.empty()) it->second.core_id = latest.id;
-            it->second.config = build_worker_config(it->second);
-            save_executors_locked();
-        }
-        if (emu_changed && worker_of(id)) {
-            restart_worker(id);
-        }
-        return true;
+        std::string err;
+        return update_executor(id, patch, mj::Value::object(), err);
     }
 
     // 模拟器页是单选：替换当前全部绑定，空 executor_id 表示全部解绑。
@@ -311,13 +449,12 @@ public:
                               std::string& err) {
         err.clear();
         std::map<std::string, ExecutorEntry> changes;
+        std::vector<std::string> restart;
         {
             std::lock_guard<std::mutex> lk(mtx_);
             EmulatorInstance inst;
-            if (emu_id.empty() || !emulators_ || !emulators_->get(emu_id, inst)) {
-                err = "模拟器实例不存在: " + emu_id;
-                return false;
-            }
+            if (emu_id.empty()) { err = "请输入模拟器实例 ID"; return false; }
+            if (!emulators_->get_current(emu_id, inst, err)) return false;
             if (!executor_id.empty()) {
                 auto it = executors_.find(executor_id);
                 if (it == executors_.end()) {
@@ -335,9 +472,9 @@ public:
                     changes.emplace(kv.first, entry).first->second.emulator_id.clear();
                 }
             }
-            if (!commit_executor_edits_locked(changes, err)) return false;
+            if (!commit_executor_edits_locked(changes, restart, err)) return false;
         }
-        finish_executor_edits(changes);
+        for (const auto& worker_id : restart) restart_worker(worker_id);
         return true;
     }
 
@@ -350,6 +487,7 @@ public:
             return false;
         }
         std::map<std::string, ExecutorEntry> changes;
+        std::vector<std::string> restart;
         {
             std::lock_guard<std::mutex> lk(mtx_);
             auto it = executors_.find(id);
@@ -383,29 +521,37 @@ public:
             for (const auto& kv : connect_patch.members()) next.connect.set(kv.first, kv.second);
             if (mj::Value::dump(next.to_json()) == mj::Value::dump(it->second.to_json())) return true;
             changes.emplace(id, std::move(next));
-            if (!commit_executor_edits_locked(changes, err)) return false;
+            if (!commit_executor_edits_locked(changes, restart, err)) return false;
         }
-        finish_executor_edits(changes);
+        rebind_schedules();
+        for (const auto& worker_id : restart) restart_worker(worker_id);
         return true;
     }
 
-    // 删除模拟器后清掉指向它的执行器绑定，避免留下悬空 id
-    void clear_emulator_bindings(const std::string& emu_id) {
-        if (emu_id.empty()) return;
-        std::vector<std::string> touched;
-        {
-            std::lock_guard<std::mutex> lk(mtx_);
-            for (auto& kv : executors_) {
-                if (kv.second.emulator_id != emu_id) continue;
-                kv.second.emulator_id.clear();
-                kv.second.config = build_worker_config(kv.second);
-                touched.push_back(kv.first);
-            }
-            if (!touched.empty()) save_executors_locked();
+    // 不解绑、不改定时。与绑定写入共享本进程锁及跨进程锁。
+    bool remove_emulator(const std::string& id, std::string& err) {
+        err.clear();
+        if (id.empty()) { err = "请输入模拟器实例 ID"; return false; }
+        std::lock_guard<std::mutex> lk(mtx_);
+        ExecutorFileLock disk_lock;
+        if (!disk_lock) { err = "无法锁定执行器配置，请稍后重试"; return false; }
+        auto reject_binding = [&](const ExecutorEntry& e) {
+            if (e.emulator_id != id) return false;
+            err = "模拟器已绑定执行器 " + e.id + "，请先解绑";
+            return true;
+        };
+        for (const auto& kv : executors_) if (reject_binding(kv.second)) return false;
+        std::string bytes;
+        bool exists = false;
+        mj::Value disk;
+        if (!read_executor_file(bytes, exists, disk)) {
+            err = "无法核验磁盘上的执行器绑定，已取消删除";
+            return false;
         }
-        for (const auto& id : touched) {
-            if (worker_of(id)) restart_worker(id);
+        for (const auto& item : disk.items()) {
+            if (reject_binding(ExecutorEntry::from_json(item))) return false;
         }
+        return emulators_->remove(id, err);
     }
 
     void sync_executors_to_latest_core(const std::string& kind) {
@@ -433,13 +579,18 @@ public:
                 std::lock_guard<std::mutex> lk(mtx_);
                 auto it = executors_.find(id);
                 if (it == executors_.end()) continue;
-                it->second.core_id = latest.id;
-                it->second.config = build_worker_config(it->second);
-                it->second.catalog = mj::Value::array();
-                it->second.catalog_ts = 0;
+                auto staged = executors_;
+                auto& next = staged.at(id);
+                next.core_id = latest.id;
+                next.config = build_worker_config(next);
+                next.catalog = mj::Value::array();
+                next.catalog_groups = mj::Value::array();
+                next.catalog_presets = mj::Value::array();
+                next.catalog_ts = 0;
+                std::string err;
+                if (persist_executors_locked(staged, err)) it->second = std::move(next);
             }
         }
-        save_executors();
         for (const auto& id : ids) {
             spawn_worker(id);
         }
@@ -454,25 +605,16 @@ public:
 
     // 覆盖某执行器的连接参数（mode / adb_path / touch_mode / mouse_method …）并重启其 worker
     bool update_executor_connect(const std::string& id, const mj::Value& patch) {
-        if (!patch.is_object()) return false;
-        {
-            std::lock_guard<std::mutex> lk(mtx_);
-            auto it = executors_.find(id);
-            if (it == executors_.end()) return false;
-            for (auto& kv : patch.members()) it->second.connect.set(kv.first, kv.second);
-            it->second.config = build_worker_config(it->second);
-            save_executors_locked();
-        }
-        restart_worker(id);
-        return true;
+        std::string err;
+        return update_executor(id, mj::Value::object(), patch, err);
     }
 
     // ================================================================ 执行器操作
     bool connect_executor(const std::string& id) {
         ExecutorEntry cur;
         if (!get_executor(id, cur)) return false;
-        // MAA 与 MaaEnd 都走 adb 控制器；MaaEnd 只是换一套 pipeline（resource_adb）
-        if (cur.kind == "maa" || cur.kind == "maaend") {
+        // MAA / MaaEnd / StarRailCopilot 都走 adb 控制器；MaaEnd 多挂 resource_adb，SRC 由桥接脚本执行
+        if (cur.kind == "maa" || cur.kind == "maaend" || cur.kind == "src") {
             if (!cur.emulator_id.empty()) {
                 auto log_emu = [&](const std::string& msg) {
                     AdapterEvent ev;
@@ -485,6 +627,7 @@ public:
                 };
                 EmulatorInstance inst;
                 if (!emulators_ || !emulators_->get(cur.emulator_id, inst)) {
+                    util::trace("[emu] " + id + " not found: " + cur.emulator_id);
                     log_emu("托管模拟器不存在: " + cur.emulator_id);
                     return false;
                 }
@@ -492,35 +635,34 @@ public:
                     cur.config.get_path_str("connect.mode", "") != "adb" ||
                     cur.config.get_path_str("adb.address", "") != inst.adb_serial() ||
                     cur.config.get_path_str("adb.adb_path", "") != emulators_->adb_path()) {
+                    util::trace("[emu] " + id + " binding config stale: emu=" + cur.emulator_id
+                                + " mode=" + cur.config.get_path_str("connect.mode", "")
+                                + " addr=" + cur.config.get_path_str("adb.address", "")
+                                + " want=" + inst.adb_serial());
                     log_emu("托管模拟器连接配置已失效，请重新绑定: " + cur.emulator_id);
                     return false;
                 }
-                emulators_->refresh_status();
-                if (!emulators_->get(cur.emulator_id, inst)) {
-                    log_emu("托管模拟器不存在: " + cur.emulator_id);
+                log_emu("正在检查托管模拟器: " + inst.name + " (" + inst.adb_serial() + ")");
+                const auto wait_s = cur.config.get_path_int("connect.emulator_wait_sec", 120);
+                std::string err;
+                const double emu_t0 = util::now_sec();
+                const bool emu_ok = emulators_->start(cur.emulator_id, err, (int)std::clamp<int64_t>(wait_s, 30, 300));
+                const int emu_ms = (int)((util::now_sec() - emu_t0) * 1000.0);
+                if (!emu_ok) {
+                    // 拉起失败必须落 trace：此前只写内存事件，事后无从追查原因
+                    util::trace("[emu] " + id + " ensure failed " + std::to_string(emu_ms) + "ms: " + err);
+                    log_emu("托管模拟器未就绪: " + err);
                     return false;
                 }
-                if (!inst.adb_online) {
-                    log_emu("正在启动托管模拟器: " + inst.name + " (" + inst.adb_serial() + ")");
-                    std::string err;
-                    if (!emulators_->start(cur.emulator_id, err)) {
-                        log_emu("托管模拟器启动失败: " + err);
-                        return false;
-                    }
-                    int64_t wait_s = cur.config.get_path_int("connect.emulator_wait_sec", 120);
-                    if (!emulators_->wait_boot(cur.emulator_id, (int)std::clamp<int64_t>(wait_s, 30, 300), err)) {
-                        log_emu("托管模拟器未就绪: " + err);
-                        return false;
-                    }
-                    log_emu("托管模拟器已就绪: " + inst.adb_serial());
-                }
+                if (emu_ms >= 2000) util::trace("[emu] " + id + " ensure ok " + std::to_string(emu_ms) + "ms");
+                log_emu("托管模拟器已就绪: " + inst.adb_serial());
             }
             std::string mode = cur.config.get_path_str("connect.mode", "win32");
             std::string addr = cur.config.get_path_str("adb.address", "");
             if (mode == "adb" && !addr.empty()) {
                 for (const auto& other : executors()) {
                     if (other.id == id) continue;
-                    if (other.kind != "maa" && other.kind != "maaend") continue;
+                    if (other.kind != "maa" && other.kind != "maaend" && other.kind != "src") continue;
                     if (other.config.get_path_str("connect.mode", "win32") != "adb") continue;
                     if (other.config.get_path_str("adb.address", "") != addr) continue;
                     if (!running_task_of(other.id).empty()) continue;
@@ -528,30 +670,64 @@ public:
                 }
             }
         }
-        if (!ensure_worker(id)) return false;
-        ExecutorEntry latest;
-        if (!get_executor(id, latest) || !latest.worker ||
-            latest.emulator_id != cur.emulator_id) return false;
-        auto w = latest.worker;
-        if (!w) return false;
-        mj::Value r;
         // 连接超时 60s（原 180s 太长：期间 backend 线程被独占，
         // 用户其他点击全部排队，表现为界面"死机"）。
-        // 启用自动拉起模拟器时追加启动等待预算，否则 worker 还在等、hub 已判失败。
+        // 启用自动拉起模拟器或托管模拟器时追加启动等待预算，否则 worker 还在等、hub 已判失败。
         int64_t timeout_ms = 60000;
         {
             bool emu = false;
             if (const mj::Value* v = cur.config.find_path("connect.emulator_launch")) {
                 emu = (v->is_bool() && v->as_bool()) || (v->is_int() && v->as_int(0) != 0);
             }
-            if (emu) {
+            if (emu || !cur.emulator_id.empty()) {
                 int64_t wait_s = cur.config.get_path_int("connect.emulator_wait_sec", 90);
                 if (wait_s < 10) wait_s = 10;
                 if (wait_s > 300) wait_s = 300;
                 timeout_ms = 60000 + wait_s * 1000;
             }
         }
-        return w->call("connect", mj::Value::object(), (int)timeout_ms, r);
+        // 启动/连接失败自动重试：失败后立即重试（不退避）最多 2 次，总耗时不超过
+        // 原有连接超时预算；明确的配置/身份/权限错误不重试。
+        const StartupRetryPolicy policy;
+        const ULONGLONG deadline = GetTickCount64() + (ULONGLONG)timeout_ms;
+        std::string last_why = "no detail";
+        for (int attempt = 1; attempt <= policy.max_attempts; ++attempt) {
+            if (!ensure_worker(id)) {
+                last_why = "worker unavailable";
+                util::trace("[exec] connect attempt " + std::to_string(attempt) + "/"
+                            + std::to_string(policy.max_attempts) + " failed " + id + ": " + last_why);
+                if (attempt >= policy.max_attempts) break;
+                if ((int64_t)deadline - (int64_t)GetTickCount64() <= 500) break;
+                // 启动失败不退避：立即重试。
+                continue;
+            }
+            ExecutorEntry latest;
+            if (!get_executor(id, latest) || !latest.worker ||
+                latest.emulator_id != cur.emulator_id) return false;
+            auto w = latest.worker;
+            if (!w) { last_why = "worker unavailable"; continue; }
+            const int64_t left = (int64_t)deadline - (int64_t)GetTickCount64();
+            if (attempt > 1 && left < 500) break;
+            const int64_t call_timeout = attempt == 1 ? timeout_ms : (std::max<int64_t>)(left, 500);
+            mj::Value r;
+            const bool connected = w->call("connect", mj::Value::object(), (int)call_timeout, r);
+            if (connected) {
+                if (attempt > 1)
+                    util::trace("[exec] connect retry succeeded " + id + " attempt="
+                                + std::to_string(attempt) + "/" + std::to_string(policy.max_attempts));
+                return true;
+            }
+            std::string why = r.get_str("last_error", "");
+            if (why.empty()) why = "worker connect failed/timeout";
+            last_why = why;
+            util::trace("[exec] connect attempt " + std::to_string(attempt) + "/"
+                        + std::to_string(policy.max_attempts) + " failed " + id + ": " + why);
+            if (startup_error_permanent(why) || attempt >= policy.max_attempts) break;
+            if ((int64_t)deadline - (int64_t)GetTickCount64() <= 500) break;
+            // 启动失败不退避：立即重试。
+        }
+        util::trace("[exec] connect failed " + id + ": " + last_why);
+        return false;
     }
 
     void disconnect_executor(const std::string& id) {
@@ -641,6 +817,55 @@ public:
         return mj::Value::array();
     }
 
+    // 官方预置任务分组（MaaEnd 的 interface.json group）：同样按目录 TTL 缓存
+    mj::Value executor_task_groups(const std::string& id, double ttl_sec = 30.0) {
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            auto it = executors_.find(id);
+            if (it != executors_.end() && it->second.catalog_groups.is_array()
+                && !it->second.catalog_groups.items().empty()
+                && util::now_sec() - it->second.catalog_ts < ttl_sec) {
+                return it->second.catalog_groups;
+            }
+        }
+        auto w = worker_of(id);
+        if (!w) return mj::Value::array();
+        mj::Value r;
+        if (w->call("task_groups", mj::Value::object(), 15000, r) && r.is_array()) {
+            std::lock_guard<std::mutex> lk(mtx_);
+            auto it = executors_.find(id);
+            if (it != executors_.end()) it->second.catalog_groups = r;
+            return r;
+        }
+        return mj::Value::array();
+    }
+
+    // MaaEnd 官方任务预设队列（tasks/preset/*.json）：按目录 TTL 缓存
+    mj::Value executor_task_presets(const std::string& id, double ttl_sec = 30.0) {
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            auto it = executors_.find(id);
+            if (it != executors_.end() && it->second.catalog_presets.is_array()
+                && !it->second.catalog_presets.items().empty()
+                && util::now_sec() - it->second.catalog_ts < ttl_sec) {
+                return it->second.catalog_presets;
+            }
+        }
+        auto w = worker_of(id);
+        if (!w) return mj::Value::array();
+        mj::Value r;
+        if (w->call("task_presets", mj::Value::object(), 15000, r) && r.is_array()) {
+            std::lock_guard<std::mutex> lk(mtx_);
+            auto it = executors_.find(id);
+            if (it != executors_.end()) {
+                it->second.catalog_presets = r;
+                it->second.catalog_ts = util::now_sec();
+            }
+            return r;
+        }
+        return mj::Value::array();
+    }
+
     // 无头核对 entry + pipeline_override 的构造：只走映射，不连设备、不 post。
     // MaaEnd 的展示名/option 建模全靠这层，本地没游戏也能把 50 个任务全过一遍。
     mj::Value probe_override(const std::string& id, const std::string& task,
@@ -674,6 +899,72 @@ public:
         }
         for (auto& k : once_keys) out.set(k, mj::Value(true));
         return out;
+    }
+
+    // 仅这两个复合项不是 MaaCore 的任务类型。其它类型由已安装核心决定。
+    static bool maa_panel_task(const std::string& name) {
+        const auto base = task_base_name(name);
+        return base == "UserDataUpdate" || base == "DepotMaintain";
+    }
+
+    // nullptr 表示可执行（含可展开的更新数据）。与面板一样，未勾选即关闭。
+    static const char* maa_panel_skip_reason(const std::string& task, const mj::Value& params) {
+        if (!maa_panel_task(task)) return nullptr;
+        if (task_base_name(task) != "UserDataUpdate") return "暂未支持，已跳过";
+        const auto p = resolve_once_params(params);
+        if (const auto* interval = p.find("trigger_interval"); interval && interval->as_double(-1) != 0)
+            return "暂不支持触发间隔，已跳过；请将间隔设为 0";
+        if (!p.get_bool("update_oper_box", false) && !p.get_bool("update_depot", false))
+            return "未勾选干员或仓库识别，已跳过";
+        return nullptr;
+    }
+
+    struct MaaPanelNotice {
+        std::string exec_id, task, message;
+        bool skipped;
+    };
+
+    // 只改本次执行副本。先保留显式识别的位置与参数，再在复合项原位补缺。
+    static std::vector<MaaPanelNotice> expand_maa_steps(std::vector<PlanStep>& steps) {
+        if (std::none_of(steps.begin(), steps.end(), [](const PlanStep& s) {
+                return s.kind == "maa" && maa_panel_task(s.task);
+            })) return {};
+        std::set<std::pair<std::string, std::string>> scans;
+        for (auto& s : steps) {
+            if (s.kind != "maa") continue;
+            s.task = task_base_name(s.task);
+            if (s.task == "OperBox" || s.task == "Depot") scans.emplace(s.exec_id, s.task);
+        }
+        std::vector<MaaPanelNotice> notices;
+        std::vector<PlanStep> out;
+        out.reserve(steps.size());
+        for (auto& s : steps) {
+            if (s.kind != "maa" || !maa_panel_task(s.task)) {
+                out.push_back(std::move(s));
+                continue;
+            }
+            if (const char* why = maa_panel_skip_reason(s.task, s.params)) {
+                const auto p = resolve_once_params(s.params);
+                bool covered = s.task == "UserDataUpdate" && !p.get_bool("update_depot", false)
+                    && !p.get_bool("update_oper_box", false) && (!p.has("trigger_interval") || p.find("trigger_interval")->as_double(-1) == 0)
+                    && scans.count({s.exec_id, "Depot"}) && scans.count({s.exec_id, "OperBox"});
+                notices.push_back({s.exec_id, s.task, covered ? "无额外子项，沿用已选识别任务" : why, !covered});
+                continue;
+            }
+            const auto p = resolve_once_params(s.params);
+            auto add = [&](const char* name) {
+                if (!scans.emplace(s.exec_id, name).second) return;
+                PlanStep child = s;
+                child.task = name;
+                child.params = mj::Value::object();
+                out.push_back(std::move(child));
+            };
+            if (p.get_bool("update_oper_box", false)) add("OperBox");
+            if (p.get_bool("update_depot", false)) add("Depot");
+            notices.push_back({s.exec_id, s.task, "已合并到识别队列，以识别结果为准", false});
+        }
+        steps.swap(out);
+        return notices;
     }
 
     // 把 UI 面板的辅助键转换为 MaaCore/MaaEnd 真实参数名
@@ -913,23 +1204,41 @@ public:
             if (out.has("support_unit_name") && out.get_str("support_unit_name", "").empty()) {
                 out.members().erase("support_unit_name");
             }
+            // 多作业模式：catalog 默认值可能补出空 filename；MaaCore 只要发现 filename 键就走单文件分支
+            if ((out.has("copilot_list") || out.has("list")) && out.get_str("filename", "").empty()) {
+                out.members().erase("filename");
+            }
         }
         if (task == "Custom") {
             if (auto* v = in.find("task_names"); v && v->is_string()) {
                 out.set("task_names", split_tokens(v->as_string(), ",;"));
             }
+            // MaaCore Custom 的小游戏参数（event_shop / auto_raise_potential）必须放在 params 子对象里
+            mj::Value cp = out.has("params") && out["params"].is_object()
+                ? out["params"] : mj::Value::object();
             if (auto* eb = in.find("event_shop_blacklist"); eb && eb->is_string() && !eb->as_string().empty()) {
-                mj::Value es = out.has("event_shop") && out["event_shop"].is_object()
-                    ? out["event_shop"] : mj::Value::object();
+                mj::Value es = cp.has("event_shop") && cp["event_shop"].is_object()
+                    ? cp["event_shop"] : mj::Value::object();
                 es.set("blacklist", split_tokens(eb->as_string(), ";,"));
-                out.set("event_shop", std::move(es));
+                cp.set("event_shop", std::move(es));
+            }
+            if (auto* es_in = in.find("event_shop"); es_in && es_in->is_object()) {
+                cp.set("event_shop", *es_in);
             }
             if (in.find("use_normal_token")) {
-                mj::Value arp = out.has("auto_raise_potential") && out["auto_raise_potential"].is_object()
-                    ? out["auto_raise_potential"] : mj::Value::object();
+                mj::Value arp = cp.has("auto_raise_potential") && cp["auto_raise_potential"].is_object()
+                    ? cp["auto_raise_potential"] : mj::Value::object();
                 arp.set("use_normal_token", boolean("use_normal_token", false));
-                out.set("auto_raise_potential", std::move(arp));
+                cp.set("auto_raise_potential", std::move(arp));
             }
+            if (auto* arp_in = in.find("auto_raise_potential"); arp_in && arp_in->is_object()) {
+                cp.set("auto_raise_potential", *arp_in);
+            }
+            out.members().erase("event_shop_blacklist");
+            out.members().erase("event_shop");
+            out.members().erase("use_normal_token");
+            out.members().erase("auto_raise_potential");
+            if (cp.is_object() && !cp.members().empty()) out.set("params", std::move(cp));
         }
         if (task == "StartUp" || task == "CloseDown") {
             std::string ct;
@@ -979,14 +1288,23 @@ public:
         auto w = worker_of(id);
         if (!w) return 0;
         ExecutorEntry e;
-        get_executor(id, e);
+        if (!get_executor(id, e)) return 0;
+        mj::Value catalog;
+        if (e.kind == "maa") {
+            catalog = executor_catalog(id);
+            if (maa_panel_task(task)) {
+                util::trace("[exec] rejected unsupported MAA task: " + id + " " + task);
+                return 0;
+            }
+        }
         Account acc;
         bool has_acc = false;
         if (!e.account_id.empty()) has_acc = accounts_->get(e.account_id, acc);
         static const std::vector<std::string> aware_tasks = { "StartUp", "CloseDown", "AccountSwitch" };
         bool is_aware = std::find(aware_tasks.begin(), aware_tasks.end(), task) != aware_tasks.end();
-        mj::Value filled = e.kind == "maa" ? fill_defaults(executor_catalog(id), task, params)
-                                           : params;
+        if (e.kind == "src") catalog = executor_catalog(id);
+        mj::Value filled = (e.kind == "maa" || e.kind == "src")
+            ? fill_defaults(catalog, task, params) : params;
         mj::Value normalized = normalize_task_params(e.kind, task, filled);
         bool allow_acc = !(e.kind == "maa" && task == "StartUp"
                            && normalized.has("account_name_set")
@@ -1077,10 +1395,12 @@ public:
         for (auto& em : emulators_->list()) emus.push(em.to_json());
         v.set("emulators", std::move(emus));
         v.set("emulator_runtime", emulators_->runtime_status().to_json());
+        v.set("gpu_devices", gpu_info::snapshot_json());
         v.set("plans", mj::Value::array());
         v.set("events", mj::Value::array());
         v.set("data", mj::Value::object());
-        v.set("schedules", schedules_snapshot());
+        v.set("schedules", schedules_display_snapshot());
+        v.set("smart_agent", smart_state_snapshot());
         v.set("settings", settings_->get().to_json());
         return v;
     }
@@ -1125,6 +1445,8 @@ public:
             }
             // 任务目录（后台线程查询，UI 只读快照，绝不阻塞渲染）
             j.set("catalog", executor_catalog(id, 0));
+            j.set("task_groups", executor_task_groups(id, 0));
+            j.set("task_presets", executor_task_presets(id, 0));
             execs.push(std::move(j));
         }
         v.set("executors", std::move(execs));
@@ -1144,8 +1466,10 @@ public:
         for (auto& em : emulators_->list()) emus.push(em.to_json());
         v.set("emulators", std::move(emus));
         v.set("emulator_runtime", emulators_->runtime_status().to_json());
+        v.set("gpu_devices", gpu_info::snapshot_json());
         v.set("plans", plans(50));
         mj::Value evs = mj::Value::array();
+        evs.items().reserve(200);
         for (auto& e : recent_events(200)) evs.push(e->to_json());
         v.set("events", std::move(evs));
         mj::Value data = mj::Value::object();
@@ -1154,7 +1478,8 @@ public:
             for (auto& kv : data_) data.set(kv.first, kv.second);
         }
         v.set("data", std::move(data));
-        v.set("schedules", schedules_snapshot());
+        v.set("schedules", schedules_display_snapshot());
+        v.set("smart_agent", smart_state_snapshot());
         v.set("settings", settings_->get().to_json());
         return v;
     }
@@ -1162,8 +1487,6 @@ public:
     // ================================================================ 事件
     void on_worker_event(const std::string& exec_id, const AdapterEvent& ev) {
         auto he = std::make_shared<HubEvent>();
-        static std::atomic<int64_t> seq{ 0 };
-        he->id_ = std::to_string(++seq);
         he->ts = util::now_sec();
         he->exec_id = exec_id;
         ExecutorEntry e;
@@ -1174,21 +1497,40 @@ public:
         he->what = ev.what;
         he->task = ev.task;
         he->task_id = ev.task_id;
-        he->details = ev.details;
-        he->raw = ev.raw;
+        // 超限负载只保留紧凑副本；完整 details 仍按 data_keys 最新一份存入 data_（见下）。
+        if (ev.raw.size() > kHubEventRawMax)
+            slim_event_payload(ev.app, ev.details, ev.raw, he->details, he->raw);
+        else {
+            he->details = ev.details;
+            he->raw = ev.raw;
+        }
         {
             std::lock_guard<std::mutex> lk(ev_mtx_);
+            he->seq_ = ++event_seq_;
+            he->id_ = std::to_string(he->seq_);
             events_.push_back(he);
-            if (events_.size() > 500) events_.erase(events_.begin(), events_.begin() + 250);
+            if (events_.size() > kHubEventsKeep)
+                events_.erase(events_.begin(), events_.begin() + kHubEventsKeep / 2);
         }
         auto it = data_keys().find(ev.what);
         if (it != data_keys().end()) {
+            bool stored = false;
             {
                 std::lock_guard<std::mutex> lk(data_mtx_);
-                data_[exec_id][it->second] = ev.details;
+                mj::Value& slot = data_[exec_id];
+                const mj::Value* existing = slot.is_object() ? slot.find(it->second) : nullptr;
+                if (should_accept_data_event(ev.what, ev.details, existing)) {
+                    slot[it->second] = ev.details;
+                    stored = true;
+                }
             }
-            schedule_save();
+            if (stored) {
+                // Depot/OperBox 最终结果立即落盘，避免节流窗口吞掉尾写；其余保持节流。
+                if (ev.what == "DepotInfo" || ev.what == "OperBoxInfo") save_state();
+                else schedule_save();
+            }
         }
+        if (!e.id.empty()) update_smart_from_event(exec_id, e.kind, ev.what, ev.details);
     }
 
     std::vector<std::shared_ptr<HubEvent>> recent_events(int limit = 100,
@@ -1200,6 +1542,17 @@ public:
             out.push_back(e);
         }
         if ((int)out.size() > limit) out.erase(out.begin(), out.end() - limit);
+        return out;
+    }
+
+    // 严格按序号取 (after_seq, ...] 的全部事件（突发期间不截断），供 UI 日志历史增量并入。
+    std::vector<std::shared_ptr<HubEvent>> events_since(uint64_t after_seq,
+                                                        size_t limit = 50000) {
+        std::lock_guard<std::mutex> lk(ev_mtx_);
+        std::vector<std::shared_ptr<HubEvent>> out;
+        for (auto& e : events_)
+            if (e->seq_ > after_seq) out.push_back(e);
+        if (out.size() > limit) out.erase(out.begin(), out.end() - limit);
         return out;
     }
 
@@ -1246,7 +1599,7 @@ public:
     // 规范任务序（MAA 原生语义）：StartUp 恒第一（先拉起游戏），中段按官方日常链
     // Recruit→Infrast→Fight→Mall→Award 全序排列（与用户 TaskQueue 常见顺序一致），
     // CloseDown 恒最后；未识别任务保持相对次序、排在中段之后。
-    // maaend 的 CloseGamePC 同理排最后（先跑游戏内任务再关游戏）。
+    // maaend 的关游任务（CloseGamePC / 安卓端 CloseGame）同理排最后（先跑游戏内任务再关游戏）。
     // 背景：task-lists.json 由 std::set 字典序落盘（app_window save_task_list），
     // 不重排会变成 Award->Fight->...->StartUp，首任务找不到游戏直接失败；
     // 只提 StartUp/压 CloseDown 又会让 Award 抢在 Fight 前，与官方语义不符。
@@ -1270,17 +1623,30 @@ public:
             return tasks;
         }
         if (kind == "maaend") {
-            const std::string last = "CloseGamePC";
-            auto it = std::find_if(tasks.begin(), tasks.end(), [&](const std::string& t) {
-                return task_base_name(t) == last;
-            });
-            if (it != tasks.end() && it != tasks.end() - 1) {  // 存在且不在末位 -> 移到末尾
-                std::string moved = *it;
-                tasks.erase(it);
-                tasks.push_back(std::move(moved));
+            auto is_close = [](const std::string& t) {
+                const std::string base = task_base_name(t);
+                return base == "CloseGamePC" || base == "CloseGame";
+            };
+            if (!tasks.empty() && !is_close(tasks.back())) {
+                auto it = std::find_if(tasks.begin(), tasks.end(), is_close);
+                if (it != tasks.end()) {  // 存在且不在末位 -> 移到末尾
+                    std::string moved = *it;
+                    tasks.erase(it);
+                    tasks.push_back(std::move(moved));
+                }
             }
         }
         return tasks;
+    }
+
+    // 「完成后关游」追加的任务名。MAA 用 CloseDown；MaaEnd 在 ADB 托管模拟器上必须用
+    // 安卓端 CloseGame（CloseGamePC 是主机端动作，只会去结束主机 Endfield.exe 进程），
+    // 未绑模拟器的 Win32 执行器才用 CloseGamePC。
+    static std::string close_game_task_for(const ExecutorEntry& e) {
+        if (e.kind == "maa") return "CloseDown";
+        if (e.kind == "src") return "Stop";
+        if (e.config.get_path_str("connect.mode", "") == "adb") return "CloseGame";
+        return "CloseGamePC";
     }
 
     std::string run_task_sequence(const std::string& exec_id,
@@ -1292,6 +1658,8 @@ public:
             SeqGuard(Hub* hub, std::string exec) : h(hub), id(std::move(exec)) {
                 std::lock_guard<std::mutex> lk(h->tp_mtx_);
                 owns = h->seq_running_.insert(id).second;
+                // 新序列开始即清掉上一次「停止」留下的信号，否则整串会在第一步前被当作 stopped。
+                if (owns) h->exec_stop_flags_.erase(id);
             }
             ~SeqGuard() {
                 if (owns) {
@@ -1326,7 +1694,7 @@ public:
         }
         stop_flag_ = false;
         exec_worker(plan);   // 同步：CLI 直接等整串跑完
-        std::string status = "done";
+        std::string status = "failed";
         {
             std::lock_guard<std::mutex> lk(plans_mtx_);
             auto it = std::find_if(plans_.begin(), plans_.end(), [&](const Plan& p) { return p.id == plan.id; });
@@ -1379,11 +1747,7 @@ public:
                          on_done = std::move(on_done), done_flag]() mutable {
             std::string status = "failed";
             try {
-                if (auto_reload) {
-                    restart_worker(exec_id);
-                    connect_executor(exec_id);
-                }
-                exec_worker(plan);
+                exec_worker(plan, auto_reload);
                 {
                     std::lock_guard<std::mutex> lk(plans_mtx_);
                     auto it = std::find_if(plans_.begin(), plans_.end(),
@@ -1411,26 +1775,34 @@ public:
 
     // 异步派发单执行器任务串（调度器与「启动后直接运行」共用），
     // 不阻塞 scheduler_loop 的 10s tick，也不让多执行器互相延迟。
-    bool dispatch_sequence(const std::string& exec_id, std::vector<std::string> tasks) {
+    bool dispatch_sequence(const std::string& exec_id, std::vector<std::string> tasks,
+                           std::string schedule_id = std::string()) {
         if (stopping_ || exec_id.empty() || tasks.empty()) return false;
         {
             std::lock_guard<std::mutex> lk(tp_mtx_);
             if (!seq_running_.insert(exec_id).second) return false;
+            // 调度/启动序列同样以新一次派发为准：清掉旧的停止信号（force_start 先停后跑时，
+            // 旧序列已退出才走到这里）。
+            exec_stop_flags_.erase(exec_id);
             ++active_seq_count_;
         }
         auto done_flag = std::make_shared<std::atomic<bool>>(false);
-        std::thread thr([this, exec_id, tasks = std::move(tasks), done_flag]() mutable {
+        std::thread thr([this, exec_id, tasks = std::move(tasks), schedule_id = std::move(schedule_id),
+                         done_flag]() mutable {
+            std::string st = "failed";
             try {
-                std::string st = run_task_sequence(exec_id, std::move(tasks));
+                st = run_task_sequence(exec_id, std::move(tasks));
                 util::trace("[sched] " + exec_id + " -> " + st);
             } catch (const std::exception& e) {
                 util::trace("[sched] async seq exception: " + std::string(e.what()));
             } catch (...) {
                 util::trace("[sched] async seq unknown exception");
             }
+            if (!schedule_id.empty() && !stopping_) mark_schedule_result(schedule_id, st);
             {
                 std::lock_guard<std::mutex> lk(tp_mtx_);
                 seq_running_.erase(exec_id);
+                exec_stop_flags_.erase(exec_id);
                 if (active_seq_count_ > 0) --active_seq_count_;
             }
             seq_cv_.notify_all();
@@ -1536,27 +1908,54 @@ public:
         auto exec_list = executors();
         normalize_schedule_entry(entry_in, exec_list);
         std::string id = entry_in.get_str("id", "");
-        std::lock_guard<std::mutex> lk(sched_mtx_);
-        if (!schedules_.has("entries") || !schedules_["entries"].is_array())
-            schedules_.set("entries", mj::Value::array());
-        auto& arr = schedules_["entries"].items();
-        bool updated = false;
-        for (auto& ex : arr) {
-            if (ex.get_str("id", "") == id) {
-                std::string lrd = ex.get_str("last_run_date", "");
-                std::string lrt = ex.get_str("last_run_time", "");
-                mj::Value lrs = ex.find("last_run_slots") ? *ex.find("last_run_slots") : mj::Value();
-                ex = entry_in;
-                if (!lrd.empty() && ex.get_str("last_run_date", "").empty()) ex.set("last_run_date", lrd);
-                if (!lrt.empty() && ex.get_str("last_run_time", "").empty()) ex.set("last_run_time", lrt);
-                if (lrs.is_array() && !ex.has("last_run_slots")) ex.set("last_run_slots", lrs);
-                updated = true;
-                break;
+        std::string kind = entry_in.get_str("kind", "");
+        bool need_smart_baseline = false;
+        {
+            std::lock_guard<std::mutex> lk(sched_mtx_);
+            if (!schedules_.has("entries") || !schedules_["entries"].is_array())
+                schedules_.set("entries", mj::Value::array());
+            auto& arr = schedules_["entries"].items();
+            bool updated = false;
+            for (auto& ex : arr) {
+                if (ex.get_str("id", "") == id) {
+                    const bool was_active_smart = ex.get_bool("smart_agent", false)
+                                               && ex.get_bool("enabled", true);
+                    const bool now_active_smart = entry_in.get_bool("smart_agent", false)
+                                               && entry_in.get_bool("enabled", true);
+                    const std::string prior_exec = ex.get_str("exec_id", "");
+                    need_smart_baseline = now_active_smart
+                        && (!was_active_smart || prior_exec != exec_id);
+                    // 换了执行器或时段就视为新计划，不沿用旧 last_run_*，
+                    // 否则新目标同日到点会被 slot_already_ran 当作已跑而吞掉。
+                    const bool same_plan = ex.get_str("exec_id", "") == entry_in.get_str("exec_id", "")
+                        && mj::Value::dump(ex.find("times") ? *ex.find("times") : mj::Value())
+                           == mj::Value::dump(entry_in.find("times") ? *entry_in.find("times") : mj::Value());
+                    std::string lrd = same_plan ? ex.get_str("last_run_date", "") : "";
+                    std::string lrt = same_plan ? ex.get_str("last_run_time", "") : "";
+                    mj::Value lrs = (same_plan && ex.find("last_run_slots")) ? *ex.find("last_run_slots") : mj::Value();
+                    std::string lsr = ex.get_str("last_smart_reason", "");
+                    double lsa = 0;
+                    if (auto* p = ex.find("last_smart_at"); p && p->is_number()) lsa = p->as_double(0);
+                    ex = entry_in;
+                    if (!lrd.empty() && ex.get_str("last_run_date", "").empty()) ex.set("last_run_date", lrd);
+                    if (!lrt.empty() && ex.get_str("last_run_time", "").empty()) ex.set("last_run_time", lrt);
+                    if (lrs.is_array() && !lrs.items().empty() && !ex.has("last_run_slots")) ex.set("last_run_slots", lrs);
+                    if (!lsr.empty() && !ex.has("last_smart_reason")) ex.set("last_smart_reason", lsr);
+                    if (lsa > 0 && !ex.has("last_smart_at")) ex.set("last_smart_at", lsa);
+                    if (kind.empty()) kind = ex.get_str("kind", "");
+                    updated = true;
+                    break;
+                }
             }
+            if (!updated) {
+                need_smart_baseline = entry_in.get_bool("smart_agent", false)
+                                   && entry_in.get_bool("enabled", true);
+                arr.push_back(std::move(entry_in));
+            }
+            schedules_.set("version", 1);
+            save_schedules_locked();
         }
-        if (!updated) arr.push_back(std::move(entry_in));
-        schedules_.set("version", 1);
-        save_schedules_locked();
+        if (need_smart_baseline) initialize_smart_baseline(exec_id, kind);
         return true;
     }
 
@@ -1576,19 +1975,32 @@ public:
 
     bool toggle_schedule(const std::string& id, bool enabled) {
         if (id.empty()) return false;
-        std::lock_guard<std::mutex> lk(sched_mtx_);
-        if (!schedules_.has("entries") || !schedules_["entries"].is_array()) return false;
-        for (auto& e : schedules_["entries"].items()) {
-            if (e.get_str("id", "") == id) {
+        bool found = false;
+        bool init_baseline = false;
+        std::string init_exec, init_kind;
+        {
+            std::lock_guard<std::mutex> lk(sched_mtx_);
+            if (!schedules_.has("entries") || !schedules_["entries"].is_array()) return false;
+            for (auto& e : schedules_["entries"].items()) {
+                if (e.get_str("id", "") != id) continue;
+                const bool was = e.get_bool("enabled", false);
                 e.set("enabled", enabled);
+                if (enabled && !was && e.get_bool("smart_agent", false)) {
+                    init_baseline = true;
+                    init_exec = e.get_str("exec_id", "");
+                    init_kind = e.get_str("kind", "");
+                }
                 save_schedules_locked();
-                return true;
+                found = true;
+                break;
             }
         }
-        return false;
+        if (init_baseline) initialize_smart_baseline(init_exec, init_kind);
+        return found;
     }
 
     bool run_schedule_now(const std::string& id) {
+        rebind_schedules();
         mj::Value entry;
         {
             std::lock_guard<std::mutex> lk(sched_mtx_);
@@ -1602,10 +2014,10 @@ public:
         std::string exec_id = entry.get_str("exec_id", "");
         ExecutorEntry e;
         if (exec_id.empty() || !get_executor(exec_id, e)) return false;
-        std::vector<std::string> tasks = load_exec_task_list(exec_id);
+        std::vector<std::string> tasks = schedule_task_list_for(exec_id);
         if (tasks.empty()) return false;
         if (entry.get_bool("close_game_after", false)) {
-            std::string close_t = (e.kind == "maa") ? "CloseDown" : "CloseGamePC";
+            std::string close_t = close_game_task_for(e);
             if (std::none_of(tasks.begin(), tasks.end(), [&](const std::string& t) {
                     return task_base_name(t) == close_t;
                 })) tasks.push_back(close_t);
@@ -1613,7 +2025,7 @@ public:
         bool force = entry.get_bool("force_start", false);
         bool busy = !running_task_of(exec_id).empty() || is_seq_running(exec_id);
         if (busy && !force) return false;
-        if (!worker_of(exec_id)) spawn_worker(exec_id);
+        if (!ensure_worker(exec_id)) return false;
         if (busy && force) {
             request_stop_executor(exec_id);
             std::thread([this, exec_id, tasks = std::move(tasks)]() mutable {
@@ -1628,10 +2040,180 @@ public:
         return dispatch_sequence(exec_id, std::move(tasks));
     }
 
+    // 记录某次定时触发的最终结果（done/partial/failed/connect-failed/stopped）。
+    // 派发时先写 fired 防重入；序列结束后在此覆盖为真实结果，界面才能区分成败。
+    void mark_schedule_result(const std::string& schedule_id, const std::string& status) {
+        if (schedule_id.empty() || status.empty()) return;
+        std::lock_guard<std::mutex> lk(sched_mtx_);
+        mj::Value& live = schedules_["entries"];
+        if (!live.is_array()) return;
+        for (auto& e : live.items()) {
+            if (e.get_str("id", "") != schedule_id) continue;
+            e.set("last_run_status", status);
+            save_schedules_locked();
+            return;
+        }
+    }
+
     // schedules.json 只读快照（CLI sched-list / GUI 展示用）
     mj::Value schedules_snapshot() const {
         std::lock_guard<std::mutex> lk(sched_mtx_);
         return schedules_;
+    }
+
+    // ---------------------------------------------------------------- 智能代理
+    // 每执行器的关注数值（理智/调度券等）与触发基线，持久化 state\smart-agent.json
+    mj::Value smart_state_snapshot() const {
+        std::lock_guard<std::mutex> lk(smart_mtx_);
+        return smart_;
+    }
+
+    void load_smart_state() {
+        std::string content;
+        mj::Value v = mj::Value::object();
+        if (util::read_file(util::data_sub("state") + "\\smart-agent.json", content)) {
+            mj::Value parsed;
+            if (mj::try_parse(content, parsed) && parsed.is_object()) v = std::move(parsed);
+        }
+        if (!v.has("executors") || !v["executors"].is_object())
+            v.set("executors", mj::Value::object());
+        v.set("version", (int64_t)1);
+        std::lock_guard<std::mutex> lk(smart_mtx_);
+        smart_ = std::move(v);
+    }
+
+    static mj::Value read_task_lists_cache() {
+        mj::Value lists = mj::Value::object();
+        std::string content;
+        if (util::read_file(util::data_sub("state") + "\\task-lists.json", content)
+            && mj::try_parse(content, lists) && !lists.is_object()) {
+            lists = mj::Value::object();
+        }
+        return lists;
+    }
+
+    mj::Value smart_eval_fields(const mj::Value& entry, const mj::Value& lists,
+                                const mj::Value& smart_root, const SYSTEMTIME& now,
+                                double now_ts) const {
+        const std::string exec_id = entry.get_str("exec_id", "");
+        std::string kind = entry.get_str("kind", "");
+        if (kind.empty()) {
+            ExecutorEntry ex;
+            if (get_executor(exec_id, ex)) kind = ex.kind;
+        }
+        std::vector<std::string> tasks = schedule_task_list_for(exec_id, &lists);
+        mj::Value empty_state = mj::Value::object();
+        const mj::Value* st = &empty_state;
+        if (auto* exs = smart_root.find("executors"); exs && exs->is_object()) {
+            if (auto* p = exs->find(exec_id); p && p->is_object()) st = p;
+        }
+        smart::Decision d = smart::evaluate(kind, tasks, *st, now, now_ts);
+        mj::Value v = mj::Value::object();
+        v.set("kind", kind);
+        v.set("smart_due", d.due);
+        v.set("smart_reason", d.reason);
+        v.set("smart_trigger", d.trigger);
+        v.set("smart_next_at", d.next_at);
+        v.set("smart_next_reason", d.next_reason);
+        v.set("smart_summary", d.summary);
+        v.set("smart_sanity_current", (int64_t)d.sanity_current);
+        v.set("smart_sanity_projected", (int64_t)d.sanity_projected);
+        v.set("smart_sanity_max", (int64_t)d.sanity_max);
+        v.set("smart_full_at", d.sanity_full_at);
+        v.set("smart_tasks_empty", tasks.empty());
+        return v;
+    }
+
+    // GUI 快照：为智能代理条目附上当前评估（不打乱/不落盘原条目）
+    mj::Value schedules_display_snapshot(const SYSTEMTIME* now_override = nullptr) const {
+        mj::Value sched;
+        {
+            std::lock_guard<std::mutex> lk(sched_mtx_);
+            sched = schedules_;
+        }
+        if (!sched.has("entries") || !sched["entries"].is_array()) return sched;
+        bool any_smart = false;
+        for (auto& e : sched["entries"].items()) {
+            if (e.get_bool("smart_agent", false)) { any_smart = true; break; }
+        }
+        if (!any_smart) return sched;
+
+        SYSTEMTIME now;
+        if (now_override) now = *now_override;
+        else GetLocalTime(&now);
+        double now_ts = util::now_sec();
+        if (now_override) {
+            double e = 0;
+            if (smart::local_to_epoch(now, e)) now_ts = e;
+        }
+        mj::Value lists = read_task_lists_cache();
+        mj::Value smart_root = smart_state_snapshot();
+        for (auto& e : sched["entries"].items()) {
+            if (!e.get_bool("smart_agent", false)) continue;
+            mj::Value fields = smart_eval_fields(e, lists, smart_root, now, now_ts);
+            for (const auto& kv : fields.members()) e.set(kv.first, kv.second);
+        }
+        return sched;
+    }
+
+    // 单个计划条目的智能评估（CLI sched-eval / 测试用）
+    mj::Value evaluate_smart_entry(const mj::Value& entry, const SYSTEMTIME* now_override = nullptr) const {
+        SYSTEMTIME now;
+        if (now_override) now = *now_override;
+        else GetLocalTime(&now);
+        double now_ts = util::now_sec();
+        if (now_override) {
+            double e = 0;
+            if (smart::local_to_epoch(now, e)) now_ts = e;
+        }
+        mj::Value lists = read_task_lists_cache();
+        mj::Value smart_root = smart_state_snapshot();
+        mj::Value out = smart_eval_fields(entry, lists, smart_root, now, now_ts);
+        out.set("id", entry.get_str("id", ""));
+        out.set("exec_id", entry.get_str("exec_id", ""));
+        out.set("label", entry.get_str("label", ""));
+        return out;
+    }
+
+    void update_smart_from_event(const std::string& exec_id, const std::string& kind,
+                                 const std::string& what, const mj::Value& details) {
+        if (exec_id.empty() || (kind != "maa" && kind != "maaend")) return;
+        std::lock_guard<std::mutex> lk(smart_mtx_);
+        auto& st = smart_exec_locked(exec_id, kind);
+        if (smart::apply_event(st, kind, what, details, util::now_sec())) save_smart_locked();
+    }
+
+    // 新启用智能代理：从当前时刻起算基线，等下一次重置/数值条件
+    void initialize_smart_baseline(const std::string& exec_id, const std::string& kind) {
+        if (exec_id.empty()) return;
+        SYSTEMTIME now;
+        GetLocalTime(&now);
+        double now_ts = util::now_sec();
+        std::lock_guard<std::mutex> lk(smart_mtx_);
+        auto& st = smart_exec_locked(exec_id, kind);
+        smart::initialize_baseline(st, kind, now, now_ts);
+        save_smart_locked();
+    }
+
+    mj::Value& smart_exec_locked(const std::string& exec_id, const std::string& kind) {
+        if (!smart_.is_object()) smart_ = mj::Value::object();
+        if (!smart_.has("executors") || !smart_["executors"].is_object())
+            smart_.set("executors", mj::Value::object());
+        mj::Value& ex = smart_["executors"];
+        if (!ex.has(exec_id) || !ex[exec_id].is_object())
+            ex.set(exec_id, mj::Value::object());
+        mj::Value& st = ex[exec_id];
+        if (!st.has("kind") || !st["kind"].is_string()) {
+            if (!kind.empty()) st.set("kind", kind);
+        }
+        return st;
+    }
+
+    void save_smart_locked() {
+        if (!smart_.is_object()) smart_ = mj::Value::object();
+        smart_.set("version", (int64_t)1);
+        util::write_file(util::data_sub("state") + "\\smart-agent.json",
+                         mj::Value::dump_pretty(smart_));
     }
 
     // 到点判定（纯函数，测试直测）：
@@ -1640,6 +2222,7 @@ public:
     static std::string schedule_due_slot(const mj::Value& entry, const SYSTEMTIME& st,
                                          const std::string& today) {
         if (!entry.get_bool("enabled", false)) return "";
+        if (entry.get_bool("smart_agent", false)) return "";   // 智能代理不走手动时刻
         const int cur_m = (int)st.wHour * 60 + (int)st.wMinute;
         auto match_slot = [&](int h, int m, std::string& slot_out) -> bool {
             if (h < 0 || h > 23 || m < 0 || m > 59) return false;
@@ -1704,6 +2287,7 @@ public:
     // 扩展：多时段 times[]、星期 weekdays[]（空=每天）、完后关游 close_game_after。
     int scheduler_tick(bool async_exec = false, const SYSTEMTIME* now = nullptr) {
         if (stopping_) return 0;
+        rebind_schedules();
         mj::Value sched;
         {
             std::lock_guard<std::mutex> lk(sched_mtx_);
@@ -1716,8 +2300,14 @@ public:
         SYSTEMTIME st;
         if (now) st = *now; else GetLocalTime(&st);
         std::string today = util::today_str();
+        double now_ts = util::now_sec();
+        if (now) {
+            double e = 0;
+            if (smart::local_to_epoch(st, e)) now_ts = e;
+        }
+        mj::Value smart_root = smart_state_snapshot();
 
-        // 任务序列：GUI 一键长草选择是唯一权威（state\task-lists.json）
+        // 任务序列：GUI 一键长草勾选（task-checks）为权威，队列顺序取 task-lists
         mj::Value lists = mj::Value::object();
         {
             std::string content;
@@ -1727,8 +2317,11 @@ public:
             }
         }
 
-        struct Fire { std::string exec_id; std::vector<std::string> tasks; bool force_stop = false; };
-        struct Due { size_t idx; std::string id; std::string key; std::string slot; bool skipped = false; };
+        struct Fire { std::string exec_id; std::vector<std::string> tasks; bool force_stop = false;
+                      bool is_smart = false; std::string smart_trigger; std::string smart_reason;
+                      std::string smart_kind; std::string schedule_id; };
+        struct Due { size_t idx; std::string id; std::string key; std::string slot; bool skipped = false;
+                     bool is_smart = false; std::string smart_reason; };
         std::vector<Fire> fires;
         std::vector<Due> due;
         std::set<std::string> queued_execs;
@@ -1739,6 +2332,44 @@ public:
             if (!entry.get_bool("enabled", false)) continue;
             const std::string exec_id = entry.get_str("exec_id", "");
             if (exec_id.empty()) continue;
+
+            // 智能代理：按游戏关注数值/周期决定，忽略手动时刻、星期与强制触发
+            if (entry.get_bool("smart_agent", false)) {
+                ExecutorEntry se;
+                if (!get_executor(exec_id, se) || !se.enabled) continue;
+                std::string skind = entry.get_str("kind", "");
+                if (skind.empty()) skind = se.kind;
+                std::vector<std::string> stasks = schedule_task_list_for(exec_id, &lists);
+                if (stasks.empty()) continue;
+                mj::Value empty_state = mj::Value::object();
+                const mj::Value* sst = &empty_state;
+                if (auto* sex = smart_root.find("executors"); sex && sex->is_object()) {
+                    if (auto* p = sex->find(exec_id); p && p->is_object()) sst = p;
+                }
+                smart::Decision sd = smart::evaluate(skind, stasks, *sst, st, now_ts);
+                if (!sd.due) continue;
+                // 智能代理不强制打断，忙时等下一次 tick 重试
+                bool sbusy = !running_task_of(exec_id).empty() || is_seq_running(exec_id);
+                if (sbusy) continue;
+                if (entry.get_bool("close_game_after", false)) {
+                    std::string close_t = close_game_task_for(se);
+                    if (std::none_of(stasks.begin(), stasks.end(), [&](const std::string& t) {
+                            return task_base_name(t) == close_t;
+                        })) stasks.push_back(close_t);
+                }
+                if (!queued_execs.insert(exec_id).second) continue;
+                if (stopping_) return 0;
+                char sbuf[8];
+                snprintf(sbuf, sizeof(sbuf), "%02d:%02d", (int)st.wHour, (int)st.wMinute);
+                util::trace("[sched] smart " + exec_id + " trigger=" + sd.trigger
+                            + " reason=" + sd.reason);
+                due.push_back({ i, entry.get_str("id", ""),
+                                exec_id + "\x1f" + entry.get_str("source", ""),
+                                sbuf, false, true, sd.reason });
+                fires.push_back({ exec_id, std::move(stasks), false, true,
+                                  sd.trigger, sd.reason, skind, entry.get_str("id", "") });
+                continue;
+            }
 
             // 到点判定（纯函数 schedule_due_slot：精确分钟 + 去重 + 星期）
             std::string matched_slot = schedule_due_slot(entry, st, today);
@@ -1760,12 +2391,20 @@ public:
                 continue;
             }
 
-            std::vector<std::string> tasks = load_exec_task_list(exec_id, &lists);
-            if (tasks.empty()) continue;
+            std::vector<std::string> tasks = schedule_task_list_for(exec_id, &lists);
+            if (tasks.empty()) {
+                util::trace("[sched] skip " + entry.get_str("id", "") + " exec=" + exec_id
+                            + " (no task list)");
+                continue;
+            }
             ExecutorEntry e;
-            if (!get_executor(exec_id, e) || !e.enabled) continue;
+            if (!get_executor(exec_id, e) || !e.enabled) {
+                util::trace("[sched] skip " + entry.get_str("id", "") + " exec=" + exec_id
+                            + " (executor missing or disabled)");
+                continue;
+            }
             if (entry.get_bool("close_game_after", false)) {
-                std::string close_t = (e.kind == "maa") ? "CloseDown" : "CloseGamePC";
+                std::string close_t = close_game_task_for(e);
                 if (std::none_of(tasks.begin(), tasks.end(), [&](const std::string& t) {
                         return task_base_name(t) == close_t;
                     })) {
@@ -1774,26 +2413,57 @@ public:
             }
             if (!queued_execs.insert(exec_id).second) continue; // 同执行器同轮不重复入队
             if (stopping_) return 0;
-            if (!worker_of(exec_id)) spawn_worker(exec_id);
             due.push_back({ i, entry.get_str("id", ""),
                             exec_id + "\x1f" + entry.get_str("source", ""),
                             matched_slot, /*skipped=*/false });
-            fires.push_back({ exec_id, std::move(tasks), busy && force_start });
+            fires.push_back({ exec_id, std::move(tasks), busy && force_start,
+                              false, "", "", "", entry.get_str("id", "") });
         }
-        if (fires.empty() || stopping_) return 0;
+        if (stopping_) return 0;
 
-        // 先标记当日+时段已触发再 fire：长任务期间 10 秒 tick 不会重复入队
+        // 智能代理：派发前先消费触发条件（每日/冷却/理智基准），防止长任务期间重复入队
         {
-            std::lock_guard<std::mutex> lk(sched_mtx_);
-            mj::Value& live = schedules_["entries"];
-            if (live.is_array()) {
-                auto& arr = live.items();
-                for (auto& d : due) {
-                    if (d.idx >= arr.size()) continue;
-                    mj::Value& e2 = arr[d.idx];
-                    bool match = (!d.id.empty() && e2.get_str("id", "") == d.id)
-                              || (e2.get_str("exec_id", "") + "\x1f" + e2.get_str("source", "") == d.key);
-                    if (match) {
+            std::lock_guard<std::mutex> lk(smart_mtx_);
+            bool dirty = false;
+            for (auto& f : fires) {
+                if (!f.is_smart) continue;
+                auto& sst = smart_exec_locked(f.exec_id, f.smart_kind);
+                smart::Decision d;
+                d.due = true;
+                d.trigger = f.smart_trigger;
+                d.reason = f.smart_reason;
+                smart::apply_dispatch(sst, f.smart_kind, f.tasks, d, st, now_ts);
+                dirty = true;
+            }
+            if (dirty) save_smart_locked();
+        }
+
+        if (!due.empty()) {
+            // 先标记当日+时段已触发/已作废再 fire：长任务期间 10 秒 tick 不会重复入队。
+            // 全部命中都是忙作废（fires 为空）时也要落盘 skipped_busy——Core 语义是
+            // 该分钟在第一次评估时就被一次性消费，同分钟后续 tick 不再重试。
+            {
+                std::lock_guard<std::mutex> lk(sched_mtx_);
+                mj::Value& live = schedules_["entries"];
+                if (live.is_array()) {
+                    auto& arr = live.items();
+                    for (auto& d : due) {
+                        if (d.idx >= arr.size()) continue;
+                        mj::Value& e2 = arr[d.idx];
+                        bool match = (!d.id.empty() && e2.get_str("id", "") == d.id)
+                                  || (e2.get_str("exec_id", "") + "\x1f" + e2.get_str("source", "") == d.key);
+                        if (!match) continue;
+                        if (d.is_smart) {
+                            char sdate[16];
+                            snprintf(sdate, sizeof(sdate), "%04d-%02d-%02d",
+                                     (int)st.wYear, (int)st.wMonth, (int)st.wDay);
+                            e2.set("last_run_date", std::string(sdate));
+                            e2.set("last_run_time", d.slot);
+                            e2.set("last_run_status", "smart_fired");
+                            e2.set("last_smart_reason", d.smart_reason);
+                            e2.set("last_smart_at", now_ts);
+                            continue;
+                        }
                         e2.set("last_run_date", today);
                         e2.set("last_run_time", d.slot);
                         // 只保留今天的 slot 记录（每天重置，天然有界）
@@ -1815,8 +2485,9 @@ public:
                     }
                 }
             }
+            save_schedules();
         }
-        save_schedules();
+        if (fires.empty() || stopping_) return 0;
 
         int fired = 0;
         for (auto& f : fires) {
@@ -1824,12 +2495,16 @@ public:
             if (f.force_stop) {
                 request_stop_executor(f.exec_id);
                 if (async_exec) {
-                    std::thread([this, exec_id = f.exec_id, tasks = std::move(f.tasks)]() mutable {
+                    std::thread([this, exec_id = f.exec_id, tasks = std::move(f.tasks),
+                                 sched_id = f.schedule_id]() mutable {
                         for (int k = 0; k < 40 && !stopping_; ++k) {
                             if (running_task_of(exec_id).empty() && !is_seq_running(exec_id)) break;
                             Sleep(150);
                         }
-                        if (!stopping_) dispatch_sequence(exec_id, std::move(tasks));
+                        if (!stopping_) {
+                            if (!dispatch_sequence(exec_id, std::move(tasks), sched_id))
+                                mark_schedule_result(sched_id, "dispatch_failed");
+                        }
                     }).detach();
                     ++fired;
                     continue;
@@ -1840,10 +2515,14 @@ public:
                 }
             }
             if (async_exec) {
-                if (dispatch_sequence(f.exec_id, std::move(f.tasks))) ++fired;
+                if (dispatch_sequence(f.exec_id, std::move(f.tasks), f.schedule_id)) ++fired;
+                else mark_schedule_result(f.schedule_id, "dispatch_failed");
             } else {
+                if (f.is_smart) util::trace("[sched] smart dispatch " + f.exec_id
+                                            + " trigger=" + f.smart_trigger + " reason=" + f.smart_reason);
                 std::string status = run_task_sequence(f.exec_id, f.tasks);
                 util::trace("[sched] " + f.exec_id + " -> " + status);
+                mark_schedule_result(f.schedule_id, status);
                 ++fired;
             }
         }
@@ -1960,6 +2639,25 @@ public:
     }
 
 
+    // 一键替换某执行器的全部任务参数（MaaEnd 官方预设）：清掉旧任务/旧键的残留，
+    // 只保留本次预设任务的 option 覆盖值，并立即落盘。
+    void replace_executor_task_params(const std::string& exec_id, const mj::Value& tasks) {
+        {
+            std::lock_guard<std::mutex> lk(tp_mtx_);
+            task_params_.erase(exec_id);
+            if (tasks.is_object()) {
+                auto& dst = task_params_[exec_id];
+                for (auto& t : tasks.members()) {
+                    if (!t.second.is_object()) continue;
+                    for (auto& kv : t.second.members()) dst[t.first][kv.first] = kv.second;
+                }
+            }
+            last_tp_save_ = GetTickCount64();
+            tp_pending_ = false;
+            save_task_params_locked();
+        }
+    }
+
     AccountStore& accounts() { return *accounts_; }
     CoreManager& cores() { return *cores_; }
     EmulatorManager& emulators() { return *emulators_; }
@@ -1968,6 +2666,35 @@ public:
     AppSettings app_settings() const { return settings_->get(); }
     // 保存设置后让 LLM 配置立即生效（llm_cfg_ 原先只在构造时读一次）
     void reload_llm_config() { load_llm_config(); }
+
+    // 推理后端设置变更后同步到对应核心类型的执行器配置；已启动的 worker 重启后生效。
+    void apply_inference_backend(const std::string& kind) {
+        if (kind != "maa" && kind != "maaend") return;
+        if (!settings_) return;
+        const AppSettings st = settings_->get();
+        const std::string desired = AppSettings::normalize_inference_backend(
+            kind == "maa" ? st.inference_maa : st.inference_maaend);
+        std::map<std::string, ExecutorEntry> changes;
+        std::vector<std::string> restart;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            for (const auto& kv : executors_) {
+                if (kv.second.kind != kind) continue;
+                if (kv.second.config.get_str("inference_backend", "auto") == desired) continue;
+                changes.emplace(kv.first, kv.second);
+            }
+            if (changes.empty()) return;
+            std::string err;
+            if (!commit_executor_edits_locked(changes, restart, err)) {
+                util::trace("[infer] sync " + kind + " failed: " + err);
+                return;
+            }
+        }
+        for (const auto& id : restart) {
+            util::trace("[infer] restart executor " + id + " kind=" + kind + " backend=" + desired);
+            restart_worker(id);
+        }
+    }
 
     // 后台线程：并行拉起所有执行器 worker
     // 串行时总耗时 = Σ(每个执行器 spawn+discover+load)，MaaEnd 的 load 要 ~6s，
@@ -1995,11 +2722,17 @@ public:
         bool has_end = std::any_of(existing.begin(), existing.end(), [](const ExecutorEntry& e) {
             return e.kind == "maaend";
         });
+        bool has_src = std::any_of(existing.begin(), existing.end(), [](const ExecutorEntry& e) {
+            return e.kind == "src";
+        });
         if (!has_maa && !cores_->default_core("maa").id.empty()) {
             create_executor("maa", "MAA 默认实例");
         }
         if (!has_end && !cores_->default_core("maaend").id.empty()) {
             create_executor("maaend", "MaaEnd 默认实例");
+        }
+        if (!has_src && !cores_->default_core("src").id.empty()) {
+            create_executor("src", "StarRailCopilot 默认实例");
         }
     }
 
@@ -2021,6 +2754,16 @@ public:
         last_tp_save_ = GetTickCount64();
         tp_pending_ = false;
         save_task_params_locked();
+    }
+
+    // 自检/回归用：定时条目与执行器的绑定规则（纯函数，不写盘）
+    static bool bind_schedule_entry_for_test(mj::Value& e, const std::vector<ExecutorEntry>& execs,
+                                             std::string* rule = nullptr) {
+        return bind_schedule_executor(e, execs, rule);
+    }
+    // 调度口径的任务序列（task-lists 优先，缺则回退 task-checks）；CLI sched-tasks 与测试用
+    std::vector<std::string> schedule_tasks_for(const std::string& exec_id) const {
+        return schedule_task_list_for(exec_id);
     }
 
 private:
@@ -2057,6 +2800,16 @@ private:
         std::string ld = mj::Value::dump(r);
         if (ld.size() > 300) ld = ld.substr(0, 300);
         util::trace("spawn_worker id=" + id + " load_ok=" + (loaded ? "1" : "0") + " reply=" + ld);
+        if (!loaded) {
+            // 核心加载失败的半成品 worker 视为不存在，下一次 ensure_worker 可重试，
+            // 否则 alive()==true 会让之后所有定时都直接 connect-failed。
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                auto it = executors_.find(id);
+                if (it != executors_.end() && it->second.worker == w) it->second.worker.reset();
+            }
+            w->shutdown();
+        }
     }
 
     bool is_exec_stopped(const std::string& exec_id) const {
@@ -2067,7 +2820,7 @@ private:
     std::string device_key_for(const std::string& exec_id) const {
         ExecutorEntry e;
         if (!get_executor(exec_id, e)) return "unknown:" + exec_id;
-        if (e.kind == "maa" && e.config.get_path_str("connect.mode", "win32") == "adb") {
+        if ((e.kind == "maa" || e.kind == "src") && e.config.get_path_str("connect.mode", "win32") == "adb") {
             return "adb:" + e.config.get_path_str("adb.address", "default");
         }
         return "win32:" + e.kind;
@@ -2112,7 +2865,7 @@ private:
         return chain;
     }
 
-    void exec_worker(Plan plan) {
+    void exec_worker(Plan plan, bool auto_reload = false) {
         std::string status = "done";
         std::string fail_reason;
         bool had_step_error = false;
@@ -2129,15 +2882,41 @@ private:
         held_locks.reserve(dev_locks.size());
         for (auto& kv : dev_locks) held_locks.emplace_back(*kv.second);
 
+        // 手动、定时、启动及计划统一在连接前展开；跳过项不能算作成功。
+        const auto notices = expand_maa_steps(plan.steps);
+        for (const auto& note : notices) set_task_result(note.exec_id, note.task, "");
+        for (const auto& note : notices) {
+            AdapterEvent ev;
+            ev.app = "maa";
+            ev.source = "hub";
+            ev.category = note.skipped ? "warning" : "info";
+            ev.task = note.task;
+            ev.what = note.message;
+            on_worker_event(note.exec_id, ev);
+            util::trace("[exec] " + note.exec_id + " " + note.task + ": " + note.message);
+            if (note.skipped) {
+                set_task_result(note.exec_id, note.task, "skipped");
+                had_step_error = true;
+                if (!fail_reason.empty()) fail_reason += "; ";
+                fail_reason += note.task + ": " + note.message;
+            }
+        }
+        if (auto_reload && !plan.steps.empty()) {
+            const auto& id = plan.steps.front().exec_id;
+            restart_worker(id);
+            connect_executor(id);
+        }
         std::set<std::string> prepared;   // 每个执行器整串只准备一次
-        for (auto& step : plan.steps) {
+        std::set<std::string> recovered_login;
+        for (size_t index=0; index<plan.steps.size(); ++index) {
+            auto& step = plan.steps[index];
             if (stop_flag_ || stopping_ || is_exec_stopped(step.exec_id)) {
                 status = "stopped";
                 break;
             }
             ExecutorEntry cur_exec;
             get_executor(step.exec_id, cur_exec);
-            if (!worker_of(step.exec_id)) ensure_worker(step.exec_id);
+            ensure_worker(step.exec_id);   // worker 已退出（指针还在）时同样重建
             auto w = worker_of(step.exec_id);
             if (!w) {
                 set_task_result(step.exec_id, step.task, "error");
@@ -2168,6 +2947,25 @@ private:
                 }
             }
 
+            // 失效会话会在成功步骤之后掉回唤醒页。只重跑用户已选的 StartUp，
+            // 不重放已完成的消费类步骤；再次掉线时停止队列，避免整串误操作。
+            if (cur_exec.kind=="maa" && !cur_exec.emulator_id.empty() && step.task!="StartUp" && step.task!="CloseDown") {
+                auto before=plan.steps.begin()+index;
+                auto startup=std::find_if(plan.steps.begin(),before,[&](const auto& s){return s.exec_id==step.exec_id && s.task=="StartUp";});
+                if (startup!=before && maa_login::at_login(cur_exec.config)) {
+                    if (!recovered_login.insert(step.exec_id).second) {
+                        fail_reason="会话再次退回开始唤醒，已停止剩余任务";
+                        util::trace("[exec] " + fail_reason);
+                        status="failed";
+                        break;
+                    }
+                    PlanStep retry=*startup;
+                    util::trace("[exec] session expired; retry selected StartUp before " + step.task);
+                    plan.steps.insert(before,std::move(retry));
+                    --index; // startup!=before implies index>0
+                    continue;
+                }
+            }
             // Fight 多关卡落地（2026-11-23）：UI 的 use_alternate_stage / candidate_stages /
             // stage_reset_mode 此前只存不消费，活动关过期（TL-4 实锤）后整步连败。
             // 派发时把关卡策略解析成有序尝试链，导航失败降级到下一关再跑。
@@ -2212,6 +3010,7 @@ private:
                 std::string run_state, run_error;
                 bool lost = false;
                 bool agent_lost = false;
+                bool offline_abort = false;
                 while (!stop_flag_ && !stopping_ && !is_exec_stopped(step.exec_id)) {
                     Sleep(500);
                     mj::Value s2;
@@ -2227,6 +3026,7 @@ private:
                     }
                     run_state = s2.get_str("run", "unknown");
                     run_error = s2.get_str("last_error", "");
+                    offline_abort = s2.get_bool("offline_abort", false);
                     const int agents_alive = (int)s2.get_int("agents_alive", 0);
                     const int agents_total = (int)s2.get_int("agents_total", 0);
                     if (agents_total > 0 && agents_alive < agents_total) {
@@ -2263,6 +3063,14 @@ private:
                     break;
                 }
                 if (lost) {
+                    fatal = true;
+                    break;
+                }
+                // 资源载入异常/OfflineConfirm 弹窗中止：游戏侧已不可用，后续步骤与
+                // 重试都不会有意义，整串立即以 failed 结束（不再记 ok/继续跑剩余任务）。
+                if (offline_abort) {
+                    step_err = step.task + ": " + (run_error.empty()
+                        ? std::string("资源载入异常弹窗导致任务中止") : run_error);
                     fatal = true;
                     break;
                 }
@@ -2308,6 +3116,33 @@ private:
             if (is_exec_stopped(s.exec_id)) status = "stopped";
         }
         update_plan_status(plan.id, status, fail_reason);
+        // 智能代理：一条任务序列结束后的关注数值/基线收尾（手动/自动都计入）
+        {
+            std::map<std::string, std::vector<std::string>> all_tasks, ok_tasks;
+            for (auto& s : plan.steps) all_tasks[s.exec_id].push_back(s.task);
+            for (auto& kv : all_tasks) {
+                for (auto& t : kv.second) {
+                    if (last_task_result(kv.first, t) == "ok") ok_tasks[kv.first].push_back(t);
+                }
+            }
+            std::map<std::string, std::string> kinds;
+            for (auto& kv : all_tasks) {
+                ExecutorEntry e;
+                if (get_executor(kv.first, e)) kinds[kv.first] = e.kind;
+            }
+            SYSTEMTIME now;
+            GetLocalTime(&now);
+            double now_ts = util::now_sec();
+            std::lock_guard<std::mutex> lk(smart_mtx_);
+            bool dirty = false;
+            for (auto& kv : kinds) {
+                auto& st = smart_exec_locked(kv.first, kv.second);
+                smart::note_sequence_finished(st, kv.second, all_tasks[kv.first],
+                                              ok_tasks[kv.first], status, now, now_ts);
+                dirty = true;
+            }
+            if (dirty) save_smart_locked();
+        }
         // run_on_executor 正常完成后不清 running_task_（只清 call 失败路径）。
         // 这里按 steps 涉及的执行器统一收尾，调度器 tick 才能靠 running_task_of
         // 判断"忙"，否则上一串跑完后 executor 会被永久视作忙。
@@ -2336,7 +3171,7 @@ private:
     //   MaaEnd —— 官方 Win32-Front：ScreenDC 截图 + Seize 前台输入（取自官方运行日志）
     static mj::Value default_connect(const std::string& kind) {
         mj::Value conn = mj::Value::object();
-        if (kind == "maa") {
+        if (kind == "maa" || kind == "src") {
             // adb devices 是秒级开销，只在首次调用时探测一次
             static const util::AdbDevice dev = [] {
                 util::AdbDevice d;
@@ -2348,7 +3183,11 @@ private:
                 conn.set("adb_path", dev.adb_path);
                 conn.set("address", dev.address);
                 conn.set("config", dev.config);
-                conn.set("touch_mode", "maatouch");
+                if (kind == "maa") conn.set("touch_mode", "maatouch");
+                return conn;
+            }
+            if (kind == "src") {
+                conn.set("mode", "adb");
                 return conn;
             }
             conn.set("mode", "win32");
@@ -2371,8 +3210,17 @@ private:
         wcfg.set("exec_id", e.id);   // maa 适配器据此隔离 AsstSetUserDir 日志目录
         wcfg.set("install_dir", exec_dir.empty() ? core.path : exec_dir);
         wcfg.set("display_name", e.label);
+        wcfg.set("core_version", core.version);
         wcfg.set("game_window_class", "UnityWndClass");
-        wcfg.set("game_window_title_regex", e.kind == "maa" ? "Arknights" : "Endfield");
+        wcfg.set("game_window_title_regex",
+                 e.kind == "maa" ? "Arknights" : (e.kind == "maaend" ? "Endfield" : "Star Rail"));
+        std::string inf_backend = "auto";
+        if (settings_ && (e.kind == "maa" || e.kind == "maaend")) {
+            const AppSettings st = settings_->get();
+            inf_backend = e.kind == "maa" ? st.inference_maa : st.inference_maaend;
+        }
+        wcfg.set("inference_backend",
+                 AppSettings::normalize_inference_backend(inf_backend));
         mj::Value conn = default_connect(e.kind);
         // 执行器上的覆盖项（UI/CLI 写入）逐键合并
         if (e.connect.is_object()) {
@@ -2391,10 +3239,11 @@ private:
         return wcfg;
     }
 
-    // 托管模拟器：两种执行器都走 adb 控制器，MaaEnd 只是多挂 resource_adb。
+    // 托管模拟器：MAA / MaaEnd / StarRailCopilot 都走 adb 控制器。
     // 模拟器本身就是被控设备，不需要窗口句柄。
     void apply_worker_connect(const ExecutorEntry& e, mj::Value& conn, mj::Value& wcfg) const {
-        const bool managed = (e.kind == "maa" || e.kind == "maaend") && !e.emulator_id.empty();
+        const bool managed = (e.kind == "maa" || e.kind == "maaend" || e.kind == "src") && !e.emulator_id.empty();
+        std::string bound_game;
         if (managed && emulators_) {
             EmulatorInstance inst;
             if (emulators_->get(e.emulator_id, inst)) {
@@ -2406,17 +3255,32 @@ private:
                 conn.set("emulator_launch", false);
                 conn.set("managed_emulator_id", e.emulator_id);
                 conn.set("hwnd", (int64_t)0);
+                bound_game = inst.game;
             }
         }
         // 游戏包名透传：托管模拟器上要由 hub 预启动的游戏包（如 com.hypergryph.arknights）
         std::string pkg = conn.get_str("package_name", "");
-        if (e.kind == "maa" && pkg.empty() && emulators_ && !e.emulator_id.empty()) {
+        if ((e.kind == "maa" || e.kind == "src") && pkg.empty() && emulators_ && !e.emulator_id.empty()) {
             EmulatorInstance inst;
             if (emulators_->get(e.emulator_id, inst)) {
                 if (const auto* gp = EmulatorManager::find_game_preset(inst.game)) pkg = gp->package;
             }
         }
-        if (e.kind == "maa" && !pkg.empty()) wcfg.set("package_name", pkg);
+        if ((e.kind == "maa" || e.kind == "src") && !pkg.empty()) wcfg.set("package_name", pkg);
+        if (e.kind == "src") {
+            if (pkg.empty()) pkg = "com.miHoYo.hkrpg";
+            std::string server = conn.get_str("src_server", "");
+            if (server.empty()) {
+                if (bound_game == "starrail" || pkg == "com.miHoYo.hkrpg") server = "CN-Official";
+                else if (pkg == "com.miHoYo.hkrpg.bilibili") server = "CN-Bilibili";
+                else if (pkg == "com.HoYoverse.hkrpgvn") server = "VN-Official";
+                else if (pkg == "com.HoYoverse.hkrpgoversea") server = "OVERSEA-Asia";
+                else server = "CN-Official";
+            }
+            wcfg.set("package_name", pkg);
+            wcfg.set("src_server", server);
+            wcfg.set("game", bound_game);
+        }
     }
 
     void restart_worker(const std::string& id) {
@@ -2433,7 +3297,7 @@ private:
     }
 
     // ================================================================ 调度
-    // 统一 MaaHub 调度模型：{id,exec_id,kind,label,enabled,weekdays,times,hour,min,
+    // 统一 MaaHub 调度模型：{id,exec_id,kind,label,enabled,smart_agent,weekdays,times,hour,min,
     //                        force_start,close_game_after,config,source,last_run_date,last_run_time,last_run_slots}
     static bool normalize_schedule_entry(mj::Value& e, const std::vector<ExecutorEntry>& execs) {
         if (!e.is_object()) return false;
@@ -2492,7 +3356,135 @@ private:
         }
         if (!e.has("force_start")) { e.set("force_start", false); changed = true; }
         if (!e.has("close_game_after")) { e.set("close_game_after", false); changed = true; }
+        if (!e.has("smart_agent") || !e["smart_agent"].is_bool()) {
+            e.set("smart_agent", e.get_bool("smart_agent", false));
+            changed = true;
+        }
+        // 智能代理禁用手动强制触发
+        if (e.get_bool("smart_agent", false) && e.get_bool("force_start", false)) {
+            e.set("force_start", false);
+            changed = true;
+        }
         return changed;
+    }
+
+
+    // 定时 → 执行器绑定：exec_id 仍指向现役执行器就不动；失效时按稳定线索重绑：
+    // ① 同 kind 且 label 相同 ② source 的安装标签（':' 前）等于执行器 label 的 '@' 后缀
+    // ③ 同 kind 只剩唯一执行器（重建默认执行器后最常见） ④ 多个同类候选不猜，保持未绑定。
+    // 成功时改写 exec_id/kind/label 并返回 true。
+    static bool bind_schedule_executor(mj::Value& e, const std::vector<ExecutorEntry>& execs,
+                                       std::string* rule = nullptr) {
+        if (!e.is_object()) return false;
+        const std::string eid = e.get_str("exec_id", "");
+        for (const auto& ex : execs)
+            if (ex.id == eid) return false;
+        const std::string kind = e.get_str("kind", "");
+        const std::string label = e.get_str("label", "");
+        const std::string source = e.get_str("source", "");
+        std::vector<const ExecutorEntry*> cands;
+        for (const auto& ex : execs)
+            if (kind.empty() || ex.kind == kind) cands.push_back(&ex);
+        if (cands.empty()) return false;
+        const ExecutorEntry* pick = nullptr;
+        const char* why = "";
+        if (!label.empty()) {
+            for (auto* c : cands)
+                if (c->label == label) { pick = c; why = "label"; break; }
+        }
+        const size_t colon = source.find(':');
+        if (!pick && colon != std::string::npos && colon > 0) {
+            const std::string tag = source.substr(0, colon);
+            for (auto* c : cands) {
+                const size_t at = c->label.rfind('@');
+                if (at != std::string::npos && c->label.substr(at + 1) == tag) {
+                    pick = c;
+                    why = "source";
+                    break;
+                }
+            }
+        }
+        if (!pick && cands.size() == 1) { pick = cands[0]; why = "single"; }
+        if (!pick) return false;
+        e.set("exec_id", pick->id);
+        e.set("kind", pick->kind);
+        e.set("label", pick->label);
+        if (rule) *rule = why;
+        return true;
+    }
+
+    // 重绑所有指向失效执行器的定时；返回改绑条数。执行器增删改与调度 tick 前都会调用。
+    int rebind_schedules() {
+        const auto exec_list = executors();
+        int changed = 0;
+        {
+            std::lock_guard<std::mutex> lk(sched_mtx_);
+            if (!schedules_.has("entries") || !schedules_["entries"].is_array()) return 0;
+            for (auto& e : schedules_["entries"].items()) {
+                const std::string old_id = e.get_str("exec_id", "");
+                std::string rule;
+                if (!bind_schedule_executor(e, exec_list, &rule)) continue;
+                util::trace("[sched] rebind " + e.get_str("id", "") + " " + old_id + " -> "
+                            + e.get_str("exec_id", "") + " (" + rule + ")");
+                ++changed;
+            }
+            if (changed) save_schedules_locked();
+        }
+        return changed;
+    }
+
+    // 调度派发用的任务序列：以 GUI 一键长草的勾选（task-checks.json）为权威，
+    // 与「Link Start!」的口径一致；任务先后沿用 task-lists.json 的队列顺序。
+    //   有队列条目：按队列顺序只保留已勾选项（移出队列的任务不会再被定时跑）。
+    //   无队列条目（旧版导入的执行器/未建队列）：用勾选列表本身。
+    //   无勾选记录（旧执行器）：原样使用 task-lists.json 队列。
+    //   结果按规范任务序排列；全空时返回空，由调度器记录跳过原因。
+    std::vector<std::string> schedule_task_list_for(const std::string& exec_id,
+                                                    const mj::Value* lists_cache = nullptr) const {
+        mj::Value lists_local;
+        const mj::Value* lists = lists_cache;
+        if (!lists) {
+            std::string content;
+            if (util::read_file(util::data_sub("state") + "\\task-lists.json", content)
+                && mj::try_parse(content, lists_local) && lists_local.is_object())
+                lists = &lists_local;
+        }
+        bool has_queue = false;
+        std::vector<std::string> queue;
+        if (lists && lists->is_object()) {
+            if (auto* lst = lists->find(exec_id); lst && lst->is_array()) {
+                has_queue = true;
+                for (auto& t : lst->items())
+                    if (t.is_string() && !t.as_string().empty()) queue.push_back(t.as_string());
+            }
+        }
+        std::string content;
+        mj::Value checks;
+        if (!util::read_file(util::data_sub("state") + "\\task-checks.json", content)
+            || !mj::try_parse(content, checks) || !checks.is_object()) {
+            return queue;
+        }
+        auto* arr = checks.find(exec_id);
+        if (!arr || !arr->is_array()) return queue;
+        std::vector<std::string> checked;
+        std::set<std::string> checked_set;
+        for (auto& t : arr->items()) {
+            if (!t.is_string()) continue;
+            const std::string name = t.as_string();
+            if (!name.empty() && checked_set.insert(name).second) checked.push_back(name);
+        }
+        std::vector<std::string> tasks;
+        if (has_queue) {
+            std::set<std::string> emitted;
+            for (const auto& t : queue)
+                if (checked_set.count(t) && emitted.insert(t).second) tasks.push_back(t);
+        } else {
+            tasks = checked;
+        }
+        if (tasks.empty()) return tasks;
+        ExecutorEntry e;
+        const std::string kind = get_executor(exec_id, e) ? e.kind : "";
+        return canonical_task_order(kind, std::move(tasks));
     }
 
     void load_schedules() {
@@ -2505,6 +3497,13 @@ private:
         if (v.is_object() && v.has("entries") && v["entries"].is_array()) {
             for (auto& e : v["entries"].items()) {
                 if (normalize_schedule_entry(e, exec_list)) dirty = true;
+                const std::string old_id = e.is_object() ? e.get_str("exec_id", "") : "";
+                std::string rule;
+                if (bind_schedule_executor(e, exec_list, &rule)) {
+                    util::trace("[sched] rebind " + e.get_str("id", "") + " " + old_id + " -> "
+                                + e.get_str("exec_id", "") + " (" + rule + ")");
+                    dirty = true;
+                }
             }
         }
         {
@@ -2515,7 +3514,7 @@ private:
     }
 
     // 调用方已持有 sched_mtx_ 时用这个（save_schedules 内部还要加锁，
-    // 持锁调用 = 同线程递归加锁 UB，同 save_executors_locked 的教训）。
+    // 持锁调用会导致同线程递归加锁（未定义行为）。
     // 磁盘 IO 在锁内做：schedules_ 体量小（几十条），换不来多少并发收益。
     void save_schedules_locked() {
         util::write_file(util::data_sub("state") + "\\schedules.json",
@@ -2608,112 +3607,173 @@ private:
                          mj::Value::dump_pretty(v));
     }
 
-    void load_executors() {
-        std::string content;
-        if (!util::read_file(util::data_sub("state") + "\\executors.json", content)) return;
-        mj::Value v;
-        if (!mj::try_parse(content, v)) return;
-        bool healed = false;
-        if (auto* arr = v.find("executors"); arr && arr->is_array()) {
-            for (auto& e : arr->items()) {
-                ExecutorEntry entry = ExecutorEntry::from_json(e);
-                std::string fixed = util::fix_mojibake(entry.label);
-                if (fixed != entry.label) {
-                    entry.label = fixed;
-                    healed = true;
-                }
-                CoreInfo latest = cores_->default_core(entry.kind);
-                if (!latest.id.empty() && entry.core_id != latest.id) {
-                    entry.core_id = latest.id;
-                    healed = true;
-                }
-                entry.config = build_worker_config(entry);
-                executors_[entry.id] = entry;
+    // Lock order: Hub mtx_ -> executor-file mutex -> emulator registry lock.
+    // Use the global namespace so terminal sessions sharing this install serialize too.
+    class ExecutorFileLock {
+    public:
+        ExecutorFileLock() : handle_(CreateMutexW(nullptr, FALSE,
+            (L"Global\\MaaHub_Executors_" + util::instance_key()).c_str())) {
+            if (handle_) {
+                const DWORD result = WaitForSingleObject(handle_, 5000);
+                held_ = result == WAIT_OBJECT_0 || result == WAIT_ABANDONED;
             }
         }
-        if (healed) save_executors_locked();
+        ~ExecutorFileLock() {
+            if (held_) ReleaseMutex(handle_);
+            if (handle_) CloseHandle(handle_);
+        }
+        ExecutorFileLock(const ExecutorFileLock&) = delete;
+        ExecutorFileLock& operator=(const ExecutorFileLock&) = delete;
+        explicit operator bool() const { return held_; }
+    private:
+        HANDLE handle_;
+        bool held_ = false;
+    };
+
+    static std::string executor_file_path() {
+        return util::data_sub("state") + "\\executors.json";
     }
 
-    // 调用方已持有 mtx_ 时用这个：save_executors 内部还会再加一次锁，
-    // 持锁再调用 = 同线程递归加锁（未定义行为，实测直接崩进程）
+    static bool read_executor_file(std::string& bytes, bool& exists, mj::Value& entries) {
+        const auto path = util::utf8_to_wide(executor_file_path());
+        bytes.clear();
+        HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+            OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        exists = file != INVALID_HANDLE_VALUE;
+        if (!exists) {
+            const DWORD err = GetLastError();
+            entries = mj::Value::array();
+            return err == ERROR_FILE_NOT_FOUND;
+        }
+        BY_HANDLE_FILE_INFORMATION info{};
+        bool ok = GetFileInformationByHandle(file, &info) &&
+            !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
+        char buf[4096];
+        while (ok) {
+            DWORD n = 0;
+            ok = ReadFile(file, buf, sizeof(buf), &n, nullptr) != FALSE;
+            if (!ok || !n) break;
+            bytes.append(buf, n);
+        }
+        CloseHandle(file);
+        mj::Value doc;
+        if (!ok || !mj::try_parse(bytes, doc) || !doc.is_object()) return false;
+        const auto* arr = doc.find("executors");
+        if (!arr || !arr->is_array()) return false;
+        for (const auto& entry : arr->items()) {
+            if (!entry.is_object() || entry.get_str("id", "").empty()) return false;
+            if (const auto* binding = entry.find("emulator_id"); binding && !binding->is_string()) return false;
+        }
+        entries = *arr;
+        return true;
+    }
+
+    void load_executors() {
+        ExecutorFileLock disk_lock;
+        mj::Value entries;
+        if (!disk_lock || !read_executor_file(executor_disk_bytes_, executor_disk_exists_, entries)) return;
+        executor_disk_loaded_ = true;
+        for (const auto& e : entries.items()) {
+            ExecutorEntry entry = ExecutorEntry::from_json(e);
+            if (full_runtime_) {
+                entry.label = util::fix_mojibake(entry.label);
+                CoreInfo latest = cores_->default_core(entry.kind);
+                if (!latest.id.empty()) entry.core_id = latest.id;
+                entry.config = build_worker_config(entry);
+            }
+            executors_[entry.id] = entry;
+        }
+    }
+
     // 绑定前置：只有 MAA / MaaEnd 能挂托管模拟器，实例必须真实存在。
     bool validate_emulator_binding_locked(const ExecutorEntry& e, const std::string& emu_id,
                                           std::string& err) const {
-        if (e.kind != "maa" && e.kind != "maaend") {
-            err = "只有 MAA / MaaEnd 执行器可绑定托管模拟器";
+        if (e.kind != "maa" && e.kind != "maaend" && e.kind != "src") {
+            err = "只有 MAA / MaaEnd / StarRailCopilot 执行器可绑定托管模拟器";
             return false;
         }
         EmulatorInstance inst;
-        if (!emulators_ || !emulators_->get(emu_id, inst)) {
-            err = "模拟器实例不存在: " + emu_id;
-            return false;
-        }
-        return true;
+        return emulators_->get_current(emu_id, inst, err);
     }
 
     // 一次性提交：新配置整体写临时文件再原子替换，落盘成功后才改进程内状态。
     // 受影响执行器正在启动中则拒绝，避免半新半旧。
-    bool commit_executor_edits_locked(std::map<std::string, ExecutorEntry>& changes,
-                                      std::string& err) {
+    bool commit_executor_edits_locked(const std::map<std::string, ExecutorEntry>& changes,
+                                      std::vector<std::string>& restart, std::string& err) {
         if (changes.empty()) return true;
         std::map<std::string, ExecutorEntry> staged = executors_;
-        std::vector<std::string> restart;
         for (auto& kv : changes) {
             ExecutorEntry next = kv.second;
-            next.config = build_worker_config(next);
             auto old = staged.find(kv.first);
+            if (!next.emulator_id.empty() &&
+                (old == staged.end() || old->second.emulator_id != next.emulator_id) &&
+                !validate_emulator_binding_locked(next, next.emulator_id, err)) return false;
+            if (full_runtime_) next.config = build_worker_config(next);
             if (old != staged.end() && old->second.worker &&
                 mj::Value::dump(old->second.config) != mj::Value::dump(next.config)) {
                 restart.push_back(kv.first);
             }
             staged[kv.first] = next;
         }
-        mj::Value v = mj::Value::object();
-        mj::Value arr = mj::Value::array();
-        for (auto& kv : staged) arr.push(kv.second.to_json());
-        v.set("executors", std::move(arr));
-        const std::string path = util::data_sub("state") + "\\executors.json";
-        const std::string tmp = path + ".staged";
-        if (!util::write_file(tmp, mj::Value::dump_pretty(v))) {
-            err = "保存执行器配置失败";
-            return false;
-        }
-        if (!MoveFileExW(util::utf8_to_wide(tmp).c_str(), util::utf8_to_wide(path).c_str(),
-                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            DeleteFileW(util::utf8_to_wide(tmp).c_str());
-            err = "提交执行器配置失败";
-            return false;
-        }
+        if (!persist_executors_locked(staged, err)) return false;
         for (auto& kv : changes) {
             auto it = staged.find(kv.first);
             if (it != staged.end()) executors_[kv.first] = it->second;
         }
-        pending_restart_ = std::move(restart);
         return true;
     }
 
-    // 提交完成后按需重启受影响 worker（必须锁外调用）
-    void finish_executor_edits(const std::map<std::string, ExecutorEntry>&) {
-        std::vector<std::string> ids;
-        {
-            std::lock_guard<std::mutex> lk(mtx_);
-            ids.swap(pending_restart_);
+    // Do not overwrite another process's committed changes with a stale snapshot.
+    bool persist_executors_locked(const std::map<std::string, ExecutorEntry>& staged,
+                                  std::string& err) {
+        ExecutorFileLock disk_lock;
+        if (!disk_lock) { err = "无法锁定执行器配置，请稍后重试"; return false; }
+        std::string bytes;
+        bool exists = false;
+        mj::Value entries;
+        if (!executor_disk_loaded_ || !read_executor_file(bytes, exists, entries) ||
+            exists != executor_disk_exists_ || bytes != executor_disk_bytes_) {
+            err = "执行器配置无法核验或已由其他进程修改，请重新打开 MaaHub";
+            return false;
         }
-        for (const auto& id : ids) restart_worker(id);
-    }
-
-    void save_executors_locked() {
-        mj::Value v = mj::Value::object();
-        mj::Value arr = mj::Value::array();
-        for (auto& kv : executors_) arr.push(kv.second.to_json());
-        v.set("executors", std::move(arr));
-        util::write_file(util::data_sub("state") + "\\executors.json",
-                         mj::Value::dump_pretty(v));
-    }
-
-    void save_executors() {
-        std::lock_guard<std::mutex> lk(mtx_);
-        save_executors_locked();
+        // Refresh under the same cross-process lock as remove_emulator().
+        for (const auto& kv : staged) {
+            const auto& id = kv.second.emulator_id;
+            auto old = executors_.find(kv.first);
+            if (id.empty() || (old != executors_.end() && old->second.emulator_id == id)) continue;
+            if (!validate_emulator_binding_locked(kv.second, id, err)) return false;
+        }
+        mj::Value doc = mj::Value::object();
+        if (full_runtime_) {
+            mj::Value arr = mj::Value::array();
+            for (const auto& kv : staged) arr.push(kv.second.to_json());
+            doc.set("executors", std::move(arr));
+        } else {
+            // Only change the binding; preserve unknown fields and other entries.
+            if (!mj::try_parse(bytes, doc)) return false;
+            for (auto& item : doc["executors"].items()) {
+                const auto key = item.get_str("id", "");
+                const auto prev = executors_.find(key);
+                const auto next = staged.find(key);
+                if (prev != executors_.end() && next != staged.end() &&
+                    prev->second.emulator_id != next->second.emulator_id)
+                    item.set("emulator_id", next->second.emulator_id);
+            }
+        }
+        auto next_bytes = mj::Value::dump_pretty(doc);
+        const auto path = executor_file_path();
+        const auto tmp = path + ".staged-" + util::random_hex(16);
+        const auto tmp_w = util::utf8_to_wide(tmp);
+        if (!util::write_file(tmp, next_bytes) ||
+            !MoveFileExW(tmp_w.c_str(), util::utf8_to_wide(path).c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DeleteFileW(tmp_w.c_str());
+            err = "保存执行器配置失败";
+            return false;
+        }
+        executor_disk_bytes_ = std::move(next_bytes);
+        executor_disk_exists_ = true;
+        return true;
     }
 
     // LLM 配置以设置存储为唯一事实来源（UI 保存后立即生效）。
@@ -2761,6 +3821,7 @@ private:
     }
 
     mj::Value config_;
+    const bool full_runtime_;
     std::unique_ptr<AccountStore> accounts_;
     std::unique_ptr<CoreManager> cores_;
     std::unique_ptr<EmulatorManager> emulators_;
@@ -2769,11 +3830,14 @@ private:
     AppSettings llm_proxy_;   // r24：chat 需要复用的代理/凭据快照
 
     mutable std::mutex mtx_;
+    std::string executor_disk_bytes_;
+    bool executor_disk_exists_ = false;
+    bool executor_disk_loaded_ = false;
     std::map<std::string, ExecutorEntry> executors_;
-    std::vector<std::string> pending_restart_;   // 提交后待重启的 worker（受 mtx_ 保护）
 
     std::mutex ev_mtx_;
     std::vector<std::shared_ptr<HubEvent>> events_;
+    uint64_t event_seq_ = 0;   // protected by ev_mtx_
     std::mutex data_mtx_;
     std::map<std::string, mj::Value> data_;
 
@@ -2830,6 +3894,8 @@ private:
     std::atomic<bool> sched_done_{ false };
     mj::Value schedules_ = mj::Value::object();   // schedules.json 镜像
     mutable std::mutex sched_mtx_;
+    mj::Value smart_ = mj::Value::object();       // smart-agent.json 镜像（关注数值/触发基线）
+    mutable std::mutex smart_mtx_;
 
     mutable std::mutex dev_mtx_map_lk_;
     std::map<std::string, std::shared_ptr<std::mutex>> dev_mtx_map_;
