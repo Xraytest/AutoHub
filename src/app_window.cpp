@@ -9559,18 +9559,8 @@ bool MaaHubWindow::start_emu_scrcpy(const std::string& id, const std::string& se
     emu_scrcpy_proc_ = pi.hProcess;
     util::trace("scrcpy spawned pid=" + std::to_string((unsigned long)pi.dwProcessId));
     emu_scrcpy_run_ = true;
-    const std::wstring title_w = util::utf8_to_wide(emu_scrcpy_title_);
-    emu_scrcpy_watch_ = std::thread([this, title_w] {
-        // 窗口出来就置前：否则被 MaaHub 或别的窗口挡着，用户会以为「没显示画面」
-        for (int i = 0; i < 40 && emu_scrcpy_run_; ++i) {
-            HWND w = FindWindowW(nullptr, title_w.c_str());
-            if (w) {
-                ShowWindow(w, SW_SHOW);
-                SetForegroundWindow(w);
-                break;
-            }
-            Sleep(150);
-        }
+    emu_scrcpy_watch_ = std::thread([this] {
+        // 全局红线 REQ-258：预览窗口不得强制置前或抢占用户焦点，只等待进程退出。
         while (emu_scrcpy_run_) {
             if (!emu_scrcpy_proc_ || WaitForSingleObject(emu_scrcpy_proc_, 0) != WAIT_TIMEOUT) {
                 if (hwnd_) PostMessageW(hwnd_, WM_APP_SNAP, 0, 0);
@@ -9600,6 +9590,8 @@ void MaaHubWindow::start_emu_preview(const std::string& id) {
     const std::string adb = hub_->emulators().adb_path();
     const std::string serial = inst.adb_serial();
     emu_preview_id_ = id;
+    // 停用 headless MuMu 每 5 秒重建 uinput 触屏导致的 Activity 配置变更重建（输入被清空）
+    hub_->emulators().suppress_input_churn(id);
     // 优先 scrcpy：低延迟视频 + 自带触控；起不来再回退到 adb 抓帧
     if (start_emu_scrcpy(id, serial)) return;
     emu_preview_run_ = true;
