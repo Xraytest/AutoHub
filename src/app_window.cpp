@@ -1032,7 +1032,8 @@ void MaaHubWindow::on_paint(HDC dc, RECT client) {
     // 独立 scrcpy 不挡操作；内嵌 ADB 预览有遮罩，不能点穿到下方按钮。
     const bool emu_fallback_modal = !emu_preview_id_.empty() && !emu_scrcpy_proc_;
     bool global_modal = show_new_exec_ || show_edit_exec_ || exec_ctx_open_ || show_edit_sched_
-                     || show_new_emu_ || !emu_confirm_del_.empty() || power_active || emu_fallback_modal;
+                     || show_batch_sched_ || show_new_emu_ || !emu_confirm_del_.empty()
+                     || power_active || emu_fallback_modal;
     // r32：帧初快照，供浮层「点外部关闭」区分本帧刚打开它的那次按键
     modal_open_prev_ = show_add_task_ || show_post_action_ || show_preset_modal_
                     || ctx_menu_open_ || !renaming_task_.empty() || task_split_open_;
@@ -1063,6 +1064,13 @@ void MaaHubWindow::on_paint(HDC dc, RECT client) {
     draw_top_tabs(tabbar);
 
     try {
+        // 离开定时页时收起详情/批量选择，避免下次进入仍停留在旧二级页
+        if (page_ != "schedules" && (sched_detail_open_ || show_batch_sched_)) {
+            sched_detail_open_ = false;
+            sched_selected_.clear();
+            sched_batch_del_armed_ = false;
+            show_batch_sched_ = false;
+        }
         if (page_ == "executor" && !selected_exec_.empty()) page_executor(content);
         else if (page_ == "copilot") page_copilot(content);
         else if (page_ == "toolbox") page_toolbox(content);
@@ -1087,6 +1095,7 @@ void MaaHubWindow::on_paint(HDC dc, RECT client) {
     draw_edit_exec_overlay();
     draw_exec_ctx_menu();
     draw_edit_schedule_overlay();
+    draw_batch_edit_schedule_overlay();
     // Do not feed the event that opened a modal to its controls on the same frame.
     if (global_modal && !power_active && !emu_fallback_modal) draw_emu_management_overlay(client);
     draw_power_countdown_overlay();
@@ -7471,8 +7480,81 @@ static std::wstring sched_when_label(const SYSTEMTIME& t, const SYSTEMTIME& now)
     return std::wstring(buf) + hhmm;
 }
 
+// 定时列表排序口径：已启用在前，其次按最近下一次执行时间，未启用按设定时段。
+static bool sched_entry_sort_less(const mj::Value& a, const mj::Value& b, const SYSTEMTIME& now) {
+    const bool ae = a.get_bool("enabled", false), be = b.get_bool("enabled", false);
+    if (ae != be) return ae;   // 已启用的排在前面，暂停的排在组内末尾
+    SYSTEMTIME ta{}, tb{};
+    const bool va = sched_next_run(a, now, ta), vb = sched_next_run(b, now, tb);
+    if (va != vb) return va;
+    int cmp = 0;
+    if (va) {
+        if (ta.wYear != tb.wYear) cmp = ta.wYear < tb.wYear ? -1 : 1;
+        else if (ta.wMonth != tb.wMonth) cmp = ta.wMonth < tb.wMonth ? -1 : 1;
+        else if (ta.wDay != tb.wDay) cmp = ta.wDay < tb.wDay ? -1 : 1;
+        else if (ta.wHour != tb.wHour) cmp = ta.wHour < tb.wHour ? -1 : 1;
+        else if (ta.wMinute != tb.wMinute) cmp = ta.wMinute < tb.wMinute ? -1 : 1;
+    }
+    if (cmp != 0) return cmp < 0;
+    if (!va) {   // 暂停的计划没有「下次执行」，退回按设定时刻排序
+        const std::vector<int> sa = sched_slot_minutes(a), sb = sched_slot_minutes(b);
+        if (sa != sb) return sa < sb;
+    }
+    const std::string na = a.get_str("label", a.get_str("id", ""));
+    const std::string nb = b.get_str("label", b.get_str("id", ""));
+    if (na != nb) return na < nb;
+    return a.get_str("id", "") < b.get_str("id", "");
+}
+
+static std::string sched_times_text(const mj::Value& e) {
+    std::string s;
+    if (auto* ts = e.find("times"); ts && ts->is_array()) {
+        for (const auto& t : ts->items()) {
+            if (!s.empty()) s += ", ";
+            s += t.as_string();
+        }
+    }
+    if (s.empty()) {
+        char buf[8];
+        snprintf(buf, sizeof(buf), "%02d:%02d", (int)e.get_int("hour", 4), (int)e.get_int("min", 0));
+        s = buf;
+    }
+    return s;
+}
+
+static bool sched_parse_times_text(const std::string& text, mj::Value& times_arr) {
+    times_arr = mj::Value::array();
+    std::string tok;
+    auto flush = [&]() {
+        if (tok.empty()) return;
+        size_t col = tok.find(':');
+        if (col != std::string::npos && col > 0 && col + 1 < tok.size()) {
+            try {
+                int h = std::stoi(tok.substr(0, col));
+                int m = std::stoi(tok.substr(col + 1));
+                if (h >= 0 && h <= 23 && m >= 0 && m <= 59) {
+                    char buf[8];
+                    snprintf(buf, sizeof(buf), "%02d:%02d", h, m);
+                    times_arr.push(std::string(buf));
+                }
+            } catch (...) {}
+        }
+        tok.clear();
+    };
+    for (char ch : text) {
+        if (ch == ',' || ch == ';' || ch == ' ') flush();
+        else tok += ch;
+    }
+    flush();
+    return !times_arr.items().empty();
+}
+
 void MaaHubWindow::page_schedules(RECT content) {
     mj::Value snap = snapshot_fields({ "executors", "schedules" });
+    if (sched_detail_open_) {
+        page_schedule_detail(content, snap);
+        return;
+    }
     // 定时页布局样式：默认双列；用户切换后持久化在 settings.json 的 ui.sched_layout。
     const std::string sched_layout = hub_->settings().get().sched_layout;
 
@@ -7507,9 +7589,9 @@ void MaaHubWindow::page_schedules(RECT content) {
     }
 
     int y = bar.bottom + 6;
-    // 原面板标题里的说明保留为一行小字（沿用次级文字色，不新增样式）
+    // 列表只做执行器定时预览：只显示已启用的定时时间点（一行三个），点击卡片进入全部定时。
     gui_.text_clipped({ content.left + 4, y, content.right - 4, y + 18 },
-                      L"⏰ 按执行器分组，组内按下一次执行时间排序（分钟精确触发，忙时跳过）",
+                      L"⏰ 按执行器分组，仅预览已启用时间点（一行三个）；点击卡片进入全部定时与批量编辑",
                       gui_.theme.dim, gui_.font_small);
     y += 22;
     {
@@ -7533,30 +7615,6 @@ void MaaHubWindow::page_schedules(RECT content) {
         if (sched_filter_ == 3 && e.get_str("kind", "") != "maaend") return false;
         if (sched_filter_ == 4 && e.get_str("kind", "") != "src") return false;
         return true;
-    };
-    auto row_less = [&](const mj::Value& a, const mj::Value& b) -> bool {
-        const bool ae = a.get_bool("enabled", false), be = b.get_bool("enabled", false);
-        if (ae != be) return ae;   // 已启用的排在前面，暂停的排在组内末尾
-        SYSTEMTIME ta{}, tb{};
-        const bool va = sched_next_run(a, now, ta), vb = sched_next_run(b, now, tb);
-        if (va != vb) return va;
-        int cmp = 0;
-        if (va) {
-            if (ta.wYear != tb.wYear) cmp = ta.wYear < tb.wYear ? -1 : 1;
-            else if (ta.wMonth != tb.wMonth) cmp = ta.wMonth < tb.wMonth ? -1 : 1;
-            else if (ta.wDay != tb.wDay) cmp = ta.wDay < tb.wDay ? -1 : 1;
-            else if (ta.wHour != tb.wHour) cmp = ta.wHour < tb.wHour ? -1 : 1;
-            else if (ta.wMinute != tb.wMinute) cmp = ta.wMinute < tb.wMinute ? -1 : 1;
-        }
-        if (cmp != 0) return cmp < 0;
-        if (!va) {   // 暂停的计划没有「下次执行」，退回按设定时刻排序
-            const std::vector<int> sa = sched_slot_minutes(a), sb = sched_slot_minutes(b);
-            if (sa != sb) return sa < sb;
-        }
-        const std::string na = a.get_str("label", a.get_str("id", ""));
-        const std::string nb = b.get_str("label", b.get_str("id", ""));
-        if (na != nb) return na < nb;
-        return a.get_str("id", "") < b.get_str("id", "");
     };
 
     struct SchedGroup {
@@ -7615,7 +7673,9 @@ void MaaHubWindow::page_schedules(RECT content) {
     shown.reserve(groups.size());
     for (auto& g : groups) {
         if (g.rows.empty()) continue;
-        std::sort(g.rows.begin(), g.rows.end(), row_less);
+        std::sort(g.rows.begin(), g.rows.end(), [&](const mj::Value& a, const mj::Value& b) {
+            return sched_entry_sort_less(a, b, now);
+        });
         for (const auto& r : g.rows) {
             if (r.get_bool("smart_agent", false) && r.get_bool("enabled", false)
                 && r.get_bool("smart_due", false)) {
@@ -7631,29 +7691,29 @@ void MaaHubWindow::page_schedules(RECT content) {
         shown.push_back(std::move(g));
     }
 
-    auto fmt_weekdays = [](const mj::Value* wd) -> std::wstring {
-        if (!wd || !wd->is_array() || wd->items().size() >= 7 || wd->items().empty()) return L"每天";
-        bool has[7] = {};
-        for (const auto& d : wd->items()) {
-            int v = (int)d.as_int(-1);
-            if (v >= 0 && v < 7) has[v] = true;
+    // 预览只收集已启用条目的定时时间点；智能代理没有固定时间点，以「智能」占位显示。
+    auto preview_chips = [&](const SchedGroup& g) -> std::vector<std::wstring> {
+        std::vector<int> mins;
+        bool has_smart = false;
+        for (const auto& r : g.rows) {
+            if (!r.get_bool("enabled", false)) continue;
+            if (r.get_bool("smart_agent", false)) { has_smart = true; continue; }
+            for (int slot : sched_slot_minutes(r)) mins.push_back(slot);
         }
-        if (has[1] && has[2] && has[3] && has[4] && has[5] && !has[0] && !has[6]) return L"工作日";
-        static const wchar_t* kW[] = { L"日", L"一", L"二", L"三", L"四", L"五", L"六" };
-        std::wstring out;
-        for (int i = 0; i < 7; ++i) {
-            if (!has[i]) continue;
-            if (!out.empty()) out += L" ";
-            out += kW[i];
-        }
-        return out.empty() ? L"每天" : out;
+        std::sort(mins.begin(), mins.end());
+        mins.erase(std::unique(mins.begin(), mins.end()), mins.end());
+        std::vector<std::wstring> out;
+        out.reserve(mins.size() + (has_smart ? 1 : 0));
+        for (int m : mins) out.push_back(sched_hhmm(m));
+        if (has_smart) out.push_back(L"智能");
+        return out;
     };
 
     const int gap = 10;
-    const int head_h = 40;
-    const int colhead_h = 20;
-    const int row_h = 38;
-    const int card_pad_b = 8;
+    const int head_h = 44;
+    const int chip_h = 28;
+    const int chip_gap = 6;
+    const int card_pad_b = 10;
 
     // 右侧预留滚动条宽度：滚动条占 content.right-11..-6，卡片止于 -14，不再压住卡片右缘
     const int scroll_right = (int)content.right - 4;
@@ -7664,12 +7724,15 @@ void MaaHubWindow::page_schedules(RECT content) {
     const int cols_n = (sched_layout == "single") ? 1 : 2;
     const int card_w = (avail - gap * (cols_n - 1)) / cols_n;
 
+    std::vector<std::vector<std::wstring>> previews;
+    previews.reserve(shown.size());
     std::vector<int> heights;
     heights.reserve(shown.size());
     for (const auto& g : shown) {
-        const bool collapsed = sched_collapsed_.count(g.id) > 0;
-        heights.push_back(collapsed ? head_h
-                                    : head_h + colhead_h + (int)g.rows.size() * row_h + card_pad_b);
+        previews.push_back(preview_chips(g));
+        const size_t n = previews.back().size();
+        const int rows_n = n == 0 ? 1 : (int)((n + 2) / 3);
+        heights.push_back(head_h + rows_n * chip_h + (rows_n - 1) * chip_gap + card_pad_b);
     }
 
     int total = 4;
@@ -7697,169 +7760,587 @@ void MaaHubWindow::page_schedules(RECT content) {
             band = (std::max)(band, heights[i + (size_t)k]);
         for (int k = 0; k < cols_n && i + (size_t)k < shown.size(); ++k) {
             const SchedGroup& g = shown[i + (size_t)k];
+            const std::vector<std::wstring>& chips = previews[i + (size_t)k];
             const int cx0 = content.left + k * (card_w + gap);
             RECT card{ cx0, gy, cx0 + card_w, gy + heights[i + (size_t)k] };
             if (card.bottom < view.top || card.top > view.bottom) continue;
-            gui_.round_rect(card, gui_.theme.card_bg, gui_.theme.border, 4);
+            const bool hov = gui_.hovered(card);
+            gui_.round_rect(card, hov ? gui_.theme.hover : gui_.theme.card_bg,
+                            hov ? gui_.theme.primary : gui_.theme.border, 4);
 
             const int cpad = card_w < 430 ? 10 : 12;
             const int cx = card.left + cpad;
             const int cr = card.right - cpad;
             std::wstring sched_title = gui::widen((g.kind == "maa" ? "[MAA] " :
                                                      (g.kind == "maaend" ? "[End] " : "[SRC] ")) + g.label);
-            if (g.orphan) sched_title += L" \u00b7 \u6267\u884c\u5668\u5df2\u5931\u6548";
-            gui_.text_clipped({ cx, card.top + 8, cr - 22, card.top + 27 }, sched_title,
+            if (g.orphan) sched_title += L" · 执行器已失效";
+            gui_.text_clipped({ cx, card.top + 8, cr - 64, card.top + 27 }, sched_title,
                               gui_.theme.text, gui_.font_bold);
+            gui_.text_clipped({ cr - 56, card.top + 8, cr, card.top + 27 }, L"进入 ›",
+                              hov ? gui_.theme.primary : gui_.theme.dim, gui_.font_small);
             int en_count = 0;
             for (const auto& r : g.rows)
                 if (r.get_bool("enabled", false)) ++en_count;
             std::wstring meta = std::to_wstring(en_count) + L" 个启用";
             if (g.smart_due) meta += L" · 智能代理即将执行";
             else if (g.has_next) meta += L" · 下次 " + sched_when_label(g.next, now);
-            gui_.text_clipped({ cx, card.top + 23, cr - 22, card.top + 39 }, meta, gui_.theme.dim,
+            gui_.text_clipped({ cx, card.top + 23, cr, card.top + 39 }, meta, gui_.theme.dim,
                               gui_.font_small);
 
-            const bool collapsed = sched_collapsed_.count(g.id) > 0;
-            RECT tog{ cr - 16, card.top + 12, cr, card.top + 28 };
-            gui_.icon_chevron(tog, gui_.theme.dim, !collapsed);
-            if (gui_.click_in(tog)) {
-                if (collapsed) sched_collapsed_.erase(g.id);
-                else sched_collapsed_.insert(g.id);
-                continue;
-            }
-            if (collapsed) continue;
-
-            const int inner = cr - cx;
-            const bool compact = inner < 400;   // 半宽卡片先把文本列让给按钮
-            // 半宽卡片：时段/星期有富余，把宽度让给「上次」以容纳 '失败 12-18 18:00'
-            const int x_time = cx + 30;
-            const int w_time = inner * (compact ? 18 : 26) / 100;
-            const int x_wd = x_time + w_time;
-            const int w_wd = inner * (compact ? 14 : 20) / 100;
-            const int x_last = x_wd + w_wd;
-            const int w_last = inner * (compact ? 28 : 24) / 100;
-            const int x_act = x_last + w_last;
-
-            int hy = card.top + head_h;
-            gui_.text(cx, hy, L"启用", gui_.theme.dim, gui_.font_small);
-            gui_.text(x_time, hy, L"时段", gui_.theme.dim, gui_.font_small);
-            gui_.text(x_wd, hy, L"星期", gui_.theme.dim, gui_.font_small);
-            gui_.text_clipped({ x_last, hy, x_act - 4, hy + 16 }, L"上次", gui_.theme.dim,
-                              gui_.font_small);
-            gui_.text_clipped({ x_act, hy, cr, hy + 16 }, L"操作", gui_.theme.dim, gui_.font_small);
-            gui_.fill({ cx, hy + 17, cr, hy + 18 }, gui_.theme.border);
-
-            int ry = hy + colhead_h + 2;
-            for (const auto& r : g.rows) {
-                if (ry + row_h < view.top || ry > view.bottom) { ry += row_h; continue; }
-                std::string sid = r.get_str("id", "");
-                bool en = r.get_bool("enabled", false);
-                CheckState st = en ? CheckState::On : CheckState::Off;
-                if (gui_.checkbox3(("sch-en-" + sid).c_str(), { cx, ry + 6, cx + 28, ry + 28 }, L"", st)) {
-                    bool nv = (st == CheckState::On);
-                    post_action([this, sid, nv] {
-                        hub_->toggle_schedule(sid, nv);
-                        refresh_snapshot();
-                    }, "切换定时");
-                }
-
-                SYSTEMTIME nxt{};
-                const bool has_next = sched_next_run(r, now, nxt);
-                const bool smart = r.get_bool("smart_agent", false);
-                const bool smart_due = smart && en && r.get_bool("smart_due", false);
-                std::string meta_row;
-                if (smart) {
-                    gui_.text_clipped({ x_time, ry + 4, x_wd - 6, ry + 22 }, L"智能代理",
-                                      en ? gui_.theme.primary : gui_.theme.dim, gui_.font_small);
-                    std::wstring next_txt;
-                    if (!en) next_txt = L"暂停";
-                    else if (smart_due) next_txt = L"即将执行";
-                    else if (has_next) next_txt = L"下次 " + sched_when_label(nxt, now);
-                    else next_txt = L"等待触发";
-                    gui_.text_clipped({ x_time, ry + 20, x_wd - 6, ry + 36 }, next_txt,
-                                      smart_due ? gui_.theme.primary : gui_.theme.dim,
-                                      gui_.font_small);
-                    gui_.text_clipped({ x_wd, ry + 4, x_last - 6, ry + 28 }, L"自动",
-                                      gui_.theme.dim, gui_.font_small);
-                    if (smart_due) {
-                        meta_row = "待执行：" + r.get_str("smart_reason", "");
-                    } else {
-                        meta_row = r.get_str("last_smart_reason", "");
-                    }
-                    std::string lr = r.get_str("last_run_date", "");
-                    if (!lr.empty() && !smart_due) {
-                        std::string lrt = r.get_str("last_run_time", "");
-                        if (!meta_row.empty()) meta_row += " ";
-                        meta_row += lr.substr(lr.size() > 5 ? 5 : 0) + (lrt.empty() ? "" : (" " + lrt));
-                    }
-                    if (meta_row.empty()) meta_row = "—";
-                } else {
-                    std::string tstr;
-                    if (auto* ts = r.find("times"); ts && ts->is_array()) {
-                        for (const auto& t : ts->items()) {
-                            if (!tstr.empty()) tstr += ", ";
-                            tstr += t.as_string();
-                        }
-                    }
-                    if (tstr.empty()) {
-                        char buf[8];
-                        snprintf(buf, sizeof(buf), "%02d:%02d", (int)r.get_int("hour", 0), (int)r.get_int("min", 0));
-                        tstr = buf;
-                    }
-                    // 暂停行的时刻也改灰，否则蓝色时间会让暂停项看起来像启用中
-                    gui_.text_clipped({ x_time, ry + 4, x_wd - 6, ry + 22 }, gui::widen(tstr),
-                                      en ? gui_.theme.primary : gui_.theme.dim, gui_.font_small);
-                    const std::wstring next_txt = has_next ? sched_when_label(nxt, now) : std::wstring(L"暂停");
-                    gui_.text_clipped({ x_time, ry + 20, x_wd - 6, ry + 36 }, next_txt,
-                                      gui_.theme.dim, gui_.font_small);
-                    gui_.text_clipped({ x_wd, ry + 4, x_last - 6, ry + 28 },
-                                      fmt_weekdays(r.find("weekdays")), gui_.theme.dim, gui_.font_small);
-                    if (r.get_bool("force_start", false)) meta_row += "强制 ";
-                    if (r.get_bool("close_game_after", false)) meta_row += "关游 ";
-                    const std::string last_st = r.get_str("last_run_status", "");
-                    if (last_st == "skipped_busy") meta_row += "跳过 ";
-                    else if (last_st == "partial") meta_row += "部分 ";
-                    else if (last_st == "failed" || last_st == "connect-failed" ||
-                             last_st == "dispatch_failed") meta_row += "失败 ";
-                    else if (last_st == "stopped") meta_row += "中止 ";
-                    std::string lr = r.get_str("last_run_date", "");
-                    if (!lr.empty()) {
-                        std::string lrt = r.get_str("last_run_time", "");
-                        meta_row += lr.substr(lr.size() > 5 ? 5 : 0) + (lrt.empty() ? "" : (" " + lrt));
-                    }
-                    if (meta_row.empty()) meta_row = "—";
-                }
-                gui_.text_clipped({ x_last, ry + 4, x_act - 6, ry + 28 }, gui::widen(meta_row),
+            const int py = card.top + head_h;
+            if (chips.empty()) {
+                gui_.text_clipped({ cx, py, cr, py + chip_h },
+                                  L"暂无启用的定时点 · 点击进入查看全部",
                                   gui_.theme.dim, gui_.font_small);
-
-                int bw = ((cr - x_act) - 8) / 3;
-                if (bw < 26) bw = 26;
-                if (x_act + bw * 3 + 8 > cr) bw = (cr - x_act - 8) / 3;   // 极窄卡片里缩按钮，别顶出边框
-                if (bw < 20) bw = 20;
-                if (gui_.button(("sch-run-" + sid).c_str(), { x_act, ry + 4, x_act + bw, ry + 28 }, L"跑", 0)) {
-                    post_action([this, sid] {
-                        bool ok = hub_->run_schedule_now(sid);
-                        set_notice(ok ? "已触发定时任务序列" : "无法触发（执行器忙或任务列表为空）");
-                    }, "执行定时");
+            } else {
+                const int inner = cr - cx;
+                const int chip_w = (inner - chip_gap * 2) / 3;
+                for (size_t ci = 0; ci < chips.size(); ++ci) {
+                    const int row = (int)(ci / 3), col = (int)(ci % 3);
+                    RECT chip{ cx + col * (chip_w + chip_gap), py + row * (chip_h + chip_gap),
+                               cx + col * (chip_w + chip_gap) + chip_w,
+                               py + row * (chip_h + chip_gap) + chip_h };
+                    const bool smart_chip = chips[ci] == L"智能";
+                    gui_.round_rect(chip, smart_chip ? gui_.theme.row_alt : gui_.theme.primary_light,
+                                    gui_.theme.border, 4);
+                    gui_.text_centered_clipped(chip, chips[ci],
+                                               smart_chip ? gui_.theme.dim : gui_.theme.primary,
+                                               gui_.font_small);
                 }
-                if (gui_.button(("sch-ed-" + sid).c_str(), { x_act + bw + 4, ry + 4, x_act + bw * 2 + 4, ry + 28 }, L"编", 0)) {
-                    open_edit_schedule(&r);
-                }
-                if (gui_.button(("sch-del-" + sid).c_str(), { x_act + bw * 2 + 8, ry + 4, x_act + bw * 3 + 8, ry + 28 }, L"删", 2)) {
-                    post_action([this, sid] {
-                        hub_->remove_schedule(sid);
-                        refresh_snapshot();
-                        set_notice("已删除定时计划");
-                    }, "删除定时");
-                }
-
-                gui_.fill({ cx, ry + row_h - 2, cr, ry + row_h - 1 }, gui_.theme.row_alt);
-                ry += row_h;
+            }
+            if (gui_.click_in(card)) {
+                sched_detail_open_ = true;
+                sched_detail_exec_ = g.id;
+                sched_selected_.clear();
+                sched_batch_del_armed_ = false;
+                show_batch_sched_ = false;
+                scroll_["sched-detail"] = 0;
+                continue;
             }
         }
         gy += band + gap;
     }
     gui_.end_scroll();
+}
+
+void MaaHubWindow::page_schedule_detail(RECT content, const mj::Value& snap) {
+    const std::string exec_id = sched_detail_exec_;
+    std::vector<mj::Value> rows;
+    std::string kind, label;
+    bool exec_found = false;
+    if (auto* exs = snap.find("executors"); exs && exs->is_array()) {
+        for (const auto& e : exs->items()) {
+            if (e.get_str("id", "") != exec_id) continue;
+            kind = e.get_str("kind", "");
+            label = e.get_str("label", exec_id);
+            exec_found = true;
+            break;
+        }
+    }
+    if (auto* sc = snap.find("schedules"); sc && sc->is_object()) {
+        if (auto* ent = sc->find("entries"); ent && ent->is_array()) {
+            for (const auto& e : ent->items()) {
+                if (e.get_str("exec_id", "") != exec_id) continue;
+                if (label.empty()) {
+                    kind = e.get_str("kind", "");
+                    label = e.get_str("label", exec_id);
+                }
+                rows.push_back(e);
+            }
+        }
+    }
+    if (label.empty()) label = exec_id.empty() ? std::string("未知执行器") : exec_id;
+    SYSTEMTIME now;
+    GetLocalTime(&now);
+    auto fmt_weekdays = [](const mj::Value* wd) -> std::wstring {
+        if (!wd || !wd->is_array() || wd->items().size() >= 7 || wd->items().empty()) return L"每天";
+        bool has[7] = {};
+        for (const auto& d : wd->items()) {
+            int v = (int)d.as_int(-1);
+            if (v >= 0 && v < 7) has[v] = true;
+        }
+        if (has[1] && has[2] && has[3] && has[4] && has[5] && !has[0] && !has[6]) return L"工作日";
+        static const wchar_t* kW[] = { L"日", L"一", L"二", L"三", L"四", L"五", L"六" };
+        std::wstring out;
+        for (int i = 0; i < 7; ++i) {
+            if (!has[i]) continue;
+            if (!out.empty()) out += L" ";
+            out += kW[i];
+        }
+        return out.empty() ? L"每天" : out;
+    };
+    std::sort(rows.begin(), rows.end(), [&](const mj::Value& a, const mj::Value& b) {
+        return sched_entry_sort_less(a, b, now);
+    });
+    // 清理已不存在的选中项
+    for (auto it = sched_selected_.begin(); it != sched_selected_.end();) {
+        bool found = false;
+        for (const auto& r : rows) if (r.get_str("id", "") == *it) { found = true; break; }
+        if (!found) it = sched_selected_.erase(it);
+        else ++it;
+    }
+    if (sched_selected_.empty()) sched_batch_del_armed_ = false;
+
+    RECT bar{ content.left, content.top, content.right, content.top + 42 };
+    gui_.panel(bar);
+    int bx = bar.left + 10;
+    if (gui_.button("sched-detail-back", { bx, bar.top + 7, bx + 84, bar.top + 34 }, L"‹ 返回", 0)) {
+        sched_detail_open_ = false;
+        sched_selected_.clear();
+        sched_batch_del_armed_ = false;
+        show_batch_sched_ = false;
+        return;
+    }
+    bx += 94;
+    const int new_w = 104;
+    RECT new_b{ bar.right - 10 - new_w, bar.top + 7, bar.right - 10, bar.top + 34 };
+    if (gui_.button("sched-detail-new", new_b, L"＋ 新建定时", 1)) {
+        open_edit_schedule(nullptr, exec_id);
+    }
+    std::wstring title = gui::widen((kind == "maa" ? "[MAA] " :
+                                     (kind == "maaend" ? "[End] " : "[SRC] ")) + label)
+                       + L" · 全部定时";
+    if (!exec_found) title += L"（执行器已失效）";
+    title += L" (" + std::to_wstring(rows.size()) + L")";
+    gui_.text_clipped({ bx, bar.top + 4, new_b.left - 8, bar.top + 38 }, title,
+                      gui_.theme.text, gui_.font_bold);
+
+    RECT tbar{ content.left, bar.bottom + 8, content.right, bar.bottom + 44 };
+    gui_.panel(tbar);
+    bool all_sel = !rows.empty();
+    int sel_n = 0;
+    for (const auto& r : rows) {
+        if (sched_selected_.count(r.get_str("id", ""))) ++sel_n;
+        else all_sel = false;
+    }
+    int tx = tbar.left + 10;
+    if (gui_.button("sched-sel-all", { tx, tbar.top + 5, tx + 84, tbar.top + 31 },
+                    all_sel ? L"取消全选" : L"全选", 0)) {
+        if (all_sel) {
+            sched_selected_.clear();
+        } else {
+            for (const auto& r : rows) {
+                const std::string sid = r.get_str("id", "");
+                if (!sid.empty()) sched_selected_.insert(sid);
+            }
+        }
+        sched_batch_del_armed_ = false;
+        sel_n = 0;
+        all_sel = !rows.empty();
+        for (const auto& r : rows) {
+            if (sched_selected_.count(r.get_str("id", ""))) ++sel_n;
+            else all_sel = false;
+        }
+        if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+    tx += 94;
+    std::wstring sel_lbl = L"已选 " + std::to_wstring(sel_n) + L" / "
+                         + std::to_wstring(rows.size()) + L" 项";
+    gui_.text_clipped({ tx, tbar.top + 10, tx + 96, tbar.top + 26 }, sel_lbl,
+                      gui_.theme.dim, gui_.font_small);
+    tx += 104;
+    auto sel_rect = [&](int x, int w) -> RECT {
+        return RECT{ x, tbar.top + 5, x + w, tbar.top + 31 };
+    };
+    auto collect_selected = [&]() {
+        std::vector<std::string> ids;
+        for (const auto& r : rows) {
+            const std::string sid = r.get_str("id", "");
+            if (!sid.empty() && sched_selected_.count(sid)) ids.push_back(sid);
+        }
+        return ids;
+    };
+    const bool has_sel = sel_n > 0;
+    if (gui_.button("sched-batch-en", sel_rect(tx, 72), L"批量启用", 0, has_sel)) {
+        sched_batch_del_armed_ = false;
+        auto ids = collect_selected();
+        post_action([this, ids] {
+            int n = 0;
+            for (const auto& id : ids) if (hub_->toggle_schedule(id, true)) ++n;
+            refresh_snapshot();
+            set_notice("已批量启用 " + std::to_string(n) + " 条定时");
+        }, "批量启用定时");
+    }
+    tx += 78;
+    if (gui_.button("sched-batch-dis", sel_rect(tx, 72), L"批量停用", 0, has_sel)) {
+        sched_batch_del_armed_ = false;
+        auto ids = collect_selected();
+        post_action([this, ids] {
+            int n = 0;
+            for (const auto& id : ids) if (hub_->toggle_schedule(id, false)) ++n;
+            refresh_snapshot();
+            set_notice("已批量停用 " + std::to_string(n) + " 条定时");
+        }, "批量停用定时");
+    }
+    tx += 78;
+    if (gui_.button("sched-batch-ed", sel_rect(tx, 88), L"批量编辑", 1, has_sel)) {
+        sched_batch_del_armed_ = false;
+        const mj::Value* first = nullptr;
+        for (const auto& r : rows) {
+            if (sched_selected_.count(r.get_str("id", ""))) { first = &r; break; }
+        }
+        batch_sched_enabled_apply_ = false;
+        batch_sched_times_apply_ = false;
+        batch_sched_wd_apply_ = false;
+        batch_sched_force_apply_ = false;
+        batch_sched_close_apply_ = false;
+        batch_sched_config_apply_ = false;
+        batch_sched_error_.clear();
+        if (first) {
+            batch_sched_enabled_ = first->get_bool("enabled", true);
+            batch_sched_times_ = sched_times_text(*first);
+            for (int d = 0; d < 7; ++d) batch_sched_wd_[d] = sched_day_allowed(*first, d);
+            batch_sched_force_ = first->get_bool("force_start", false);
+            batch_sched_close_ = first->get_bool("close_game_after", false);
+            batch_sched_config_ = first->get_str("config", "Default");
+        }
+        show_batch_sched_ = true;
+    }
+    tx += 94;
+    if (gui_.button("sched-batch-del", sel_rect(tx, 88),
+                    sched_batch_del_armed_ ? L"确认删除" : L"批量删除", 2, has_sel)) {
+        if (!sched_batch_del_armed_) {
+            sched_batch_del_armed_ = true;
+            if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+        } else {
+            auto ids = collect_selected();
+            sched_batch_del_armed_ = false;
+            sched_selected_.clear();
+            post_action([this, ids] {
+                int n = 0;
+                for (const auto& id : ids) if (hub_->remove_schedule(id)) ++n;
+                refresh_snapshot();
+                set_notice("已批量删除 " + std::to_string(n) + " 条定时");
+            }, "批量删除定时");
+        }
+    }
+
+    int y = tbar.bottom + 8;
+    {
+        std::string notice;
+        { std::lock_guard<std::mutex> lk(msg_mtx_); notice = core_msg_; }
+        if (!notice.empty()) {
+            gui_.text_clipped({ content.left + 4, y, content.right - 4, y + 18 },
+                              gui::widen(notice),
+                              notice.find("失败") != std::string::npos ? gui_.theme.err : gui_.theme.ok,
+                              gui_.font_small);
+            y += 22;
+        }
+    }
+
+    RECT card{ content.left, y, content.right, content.bottom };
+    gui_.round_rect(card, gui_.theme.card_bg, gui_.theme.border, 4);
+    const int row_h = 38;
+    const int colhead_h = 24;
+    const int cpad = 12;
+    const int cx = card.left + cpad;
+    const int cr = card.right - cpad;
+    const int x_sel = cx;
+    const int x_en = cx + 26;
+    const int x_time = x_en + 30;
+    const int inner = cr - x_time;
+    const int w_time = inner * 24 / 100;
+    const int w_wd = inner * 16 / 100;
+    const int w_last = inner * 26 / 100;
+    const int x_wd = x_time + w_time;
+    const int x_last = x_wd + w_wd;
+    const int x_act = x_last + w_last;
+
+    int total = 6 + colhead_h + 2 + (int)rows.size() * row_h + 10;
+    if (rows.empty()) total = 68;
+    RECT view{ card.left, card.top, card.right, card.bottom };
+    gui_.begin_scroll(view, total, scroll_["sched-detail"]);
+    int gy = view.top + 6 - (int)scroll_["sched-detail"];
+    if (rows.empty()) {
+        gui_.text_clipped({ cx, view.top + 14, cr, view.top + 34 },
+                          L"暂无定时 — 可点「＋ 新建定时」新增",
+                          gui_.theme.dim, gui_.font_small);
+    } else {
+        const int hy = gy;
+        gui_.text(x_sel, hy, L"选", gui_.theme.dim, gui_.font_small);
+        gui_.text(x_en, hy, L"启用", gui_.theme.dim, gui_.font_small);
+        gui_.text(x_time, hy, L"时段", gui_.theme.dim, gui_.font_small);
+        gui_.text(x_wd, hy, L"星期", gui_.theme.dim, gui_.font_small);
+        gui_.text_clipped({ x_last, hy, x_act - 4, hy + 16 }, L"上次", gui_.theme.dim,
+                          gui_.font_small);
+        gui_.text_clipped({ x_act, hy, cr, hy + 16 }, L"操作", gui_.theme.dim, gui_.font_small);
+        gui_.fill({ cx, hy + 17, cr, hy + 18 }, gui_.theme.border);
+
+        int ry = hy + colhead_h + 2;
+        for (const auto& r : rows) {
+            if (ry + row_h < view.top || ry > view.bottom) { ry += row_h; continue; }
+            const std::string sid = r.get_str("id", "");
+            const bool selected = sched_selected_.count(sid) > 0;
+            CheckState sst = selected ? CheckState::On : CheckState::Off;
+            if (gui_.checkbox3(("sch-sel-" + sid).c_str(),
+                               { x_sel, ry + 6, x_sel + 22, ry + 28 }, L"", sst)) {
+                if (sst == CheckState::On) sched_selected_.insert(sid);
+                else sched_selected_.erase(sid);
+                sched_batch_del_armed_ = false;
+                if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            const bool en = r.get_bool("enabled", false);
+            CheckState st = en ? CheckState::On : CheckState::Off;
+            if (gui_.checkbox3(("sch-en-" + sid).c_str(),
+                               { x_en, ry + 6, x_en + 26, ry + 28 }, L"", st)) {
+                bool nv = (st == CheckState::On);
+                post_action([this, sid, nv] {
+                    hub_->toggle_schedule(sid, nv);
+                    refresh_snapshot();
+                }, "切换定时");
+            }
+
+            SYSTEMTIME nxt{};
+            const bool has_next = sched_next_run(r, now, nxt);
+            const bool smart = r.get_bool("smart_agent", false);
+            const bool smart_due = smart && en && r.get_bool("smart_due", false);
+            std::string meta_row;
+            if (smart) {
+                gui_.text_clipped({ x_time, ry + 4, x_wd - 6, ry + 22 }, L"智能代理",
+                                  en ? gui_.theme.primary : gui_.theme.dim, gui_.font_small);
+                std::wstring next_txt;
+                if (!en) next_txt = L"暂停";
+                else if (smart_due) next_txt = L"即将执行";
+                else if (has_next) next_txt = L"下次 " + sched_when_label(nxt, now);
+                else next_txt = L"等待触发";
+                gui_.text_clipped({ x_time, ry + 20, x_wd - 6, ry + 36 }, next_txt,
+                                  smart_due ? gui_.theme.primary : gui_.theme.dim,
+                                  gui_.font_small);
+                gui_.text_clipped({ x_wd, ry + 4, x_last - 6, ry + 28 }, L"自动",
+                                  gui_.theme.dim, gui_.font_small);
+                if (smart_due) {
+                    meta_row = "待执行：" + r.get_str("smart_reason", "");
+                } else {
+                    meta_row = r.get_str("last_smart_reason", "");
+                }
+                std::string lr = r.get_str("last_run_date", "");
+                if (!lr.empty() && !smart_due) {
+                    std::string lrt = r.get_str("last_run_time", "");
+                    if (!meta_row.empty()) meta_row += " ";
+                    meta_row += lr.substr(lr.size() > 5 ? 5 : 0) + (lrt.empty() ? "" : (" " + lrt));
+                }
+                if (meta_row.empty()) meta_row = "—";
+            } else {
+                const std::string tstr = sched_times_text(r);
+                gui_.text_clipped({ x_time, ry + 4, x_wd - 6, ry + 22 }, gui::widen(tstr),
+                                  en ? gui_.theme.primary : gui_.theme.dim, gui_.font_small);
+                const std::wstring next_txt = has_next ? sched_when_label(nxt, now) : std::wstring(L"暂停");
+                gui_.text_clipped({ x_time, ry + 20, x_wd - 6, ry + 36 }, next_txt,
+                                  gui_.theme.dim, gui_.font_small);
+                gui_.text_clipped({ x_wd, ry + 4, x_last - 6, ry + 28 },
+                                  fmt_weekdays(r.find("weekdays")), gui_.theme.dim, gui_.font_small);
+                if (r.get_bool("force_start", false)) meta_row += "强制 ";
+                if (r.get_bool("close_game_after", false)) meta_row += "关游 ";
+                const std::string last_st = r.get_str("last_run_status", "");
+                if (last_st == "skipped_busy") meta_row += "跳过 ";
+                else if (last_st == "partial") meta_row += "部分 ";
+                else if (last_st == "failed" || last_st == "connect-failed" ||
+                         last_st == "dispatch_failed") meta_row += "失败 ";
+                else if (last_st == "stopped") meta_row += "中止 ";
+                std::string lr = r.get_str("last_run_date", "");
+                if (!lr.empty()) {
+                    std::string lrt = r.get_str("last_run_time", "");
+                    meta_row += lr.substr(lr.size() > 5 ? 5 : 0) + (lrt.empty() ? "" : (" " + lrt));
+                }
+                if (meta_row.empty()) meta_row = "—";
+            }
+            gui_.text_clipped({ x_last, ry + 4, x_act - 6, ry + 28 }, gui::widen(meta_row),
+                              gui_.theme.dim, gui_.font_small);
+
+            int bw = ((cr - x_act) - 8) / 3;
+            if (bw < 26) bw = 26;
+            if (x_act + bw * 3 + 8 > cr) bw = (cr - x_act - 8) / 3;
+            if (bw < 20) bw = 20;
+            if (gui_.button(("sch-run-" + sid).c_str(), { x_act, ry + 4, x_act + bw, ry + 28 }, L"跑", 0)) {
+                post_action([this, sid] {
+                    bool ok = hub_->run_schedule_now(sid);
+                    set_notice(ok ? "已触发定时任务序列" : "无法触发（执行器忙或任务列表为空）");
+                }, "执行定时");
+            }
+            if (gui_.button(("sch-ed-" + sid).c_str(), { x_act + bw + 4, ry + 4, x_act + bw * 2 + 4, ry + 28 }, L"编", 0)) {
+                open_edit_schedule(&r);
+            }
+            if (gui_.button(("sch-del-" + sid).c_str(), { x_act + bw * 2 + 8, ry + 4, x_act + bw * 3 + 8, ry + 28 }, L"删", 2)) {
+                sched_selected_.erase(sid);
+                sched_batch_del_armed_ = false;
+                post_action([this, sid] {
+                    hub_->remove_schedule(sid);
+                    refresh_snapshot();
+                    set_notice("已删除定时计划");
+                }, "删除定时");
+            }
+
+            gui_.fill({ cx, ry + row_h - 2, cr, ry + row_h - 1 }, gui_.theme.row_alt);
+            ry += row_h;
+        }
+    }
+    gui_.end_scroll();
+}
+
+void MaaHubWindow::draw_batch_edit_schedule_overlay() {
+    if (!show_batch_sched_) return;
+    RECT cl = logical_client_rect();
+    gui_.scrim(cl);
+
+    const int W = 460, H = 338;
+    RECT card{ (cl.right - W) / 2, (cl.bottom - H) / 2, (cl.right + W) / 2, (cl.bottom + H) / 2 };
+    gui_.round_rect(card, gui_.theme.panel, gui_.theme.border, 6);
+    gui_.text(card.left + 16, card.top + 14,
+              L"批量编辑定时（已选 " + std::to_wstring(sched_selected_.size()) + L" 条）",
+              gui_.theme.text, gui_.font_title);
+    gui_.text_clipped({ card.left + 16, card.top + 38, card.right - 16, card.top + 56 },
+                      L"勾选需要统一修改的字段；未勾选的字段保持各定时原值。",
+                      gui_.theme.dim, gui_.font_small);
+
+    int y = card.top + 62;
+    const int lx = card.left + 18;
+    const int rx = card.left + 174;
+    const int rw = card.right - 18;
+    auto apply_chk = [&](const char* id, const wchar_t* label, bool& flag) {
+        CheckState cs = flag ? CheckState::On : CheckState::Off;
+        if (gui_.checkbox3(id, { lx, y + 4, rx - 8, y + 28 }, label, cs))
+            flag = (cs == CheckState::On);
+    };
+
+    apply_chk("bsch-en-apply", L"启用状态", batch_sched_enabled_apply_);
+    {
+        CheckState cs = batch_sched_enabled_ ? CheckState::On : CheckState::Off;
+        if (gui_.checkbox3("bsch-enabled", { rx, y + 4, rw, y + 28 }, L"启用", cs,
+                           nullptr, false, batch_sched_enabled_apply_))
+            batch_sched_enabled_ = (cs == CheckState::On);
+    }
+    y += 30;
+
+    apply_chk("bsch-times-apply", L"触发时间", batch_sched_times_apply_);
+    gui_.text_input("bsch-times", { rx, y, rw, y + 24 }, batch_sched_times_,
+                    L"HH:MM，逗号分隔，如 04:00, 16:00");
+    y += 32;
+
+    apply_chk("bsch-wd-apply", L"重复星期", batch_sched_wd_apply_);
+    {
+        const wchar_t* wnames[] = { L"日", L"一", L"二", L"三", L"四", L"五", L"六" };
+        const int day_gap = 4;
+        const int total = rw - rx;
+        const int base = (total - 6 * day_gap) / 7;
+        const int rem = (total - 6 * day_gap) % 7;
+        int bx = rx;
+        for (int d = 0; d < 7; ++d) {
+            const int bw2 = base + (d < rem ? 1 : 0);
+            if (gui_.button(("bsch-wd-" + std::to_string(d)).c_str(),
+                            { bx, y, bx + bw2, y + 24 }, wnames[d],
+                            batch_sched_wd_[d] ? 1 : 0, batch_sched_wd_apply_)) {
+                batch_sched_wd_[d] = !batch_sched_wd_[d];
+            }
+            bx += bw2 + day_gap;
+        }
+    }
+    y += 32;
+
+    apply_chk("bsch-force-apply", L"到点强制执行", batch_sched_force_apply_);
+    {
+        CheckState cs = batch_sched_force_ ? CheckState::On : CheckState::Off;
+        if (gui_.checkbox3("bsch-force", { rx, y + 4, rw, y + 28 }, L"强制", cs,
+                           nullptr, false, batch_sched_force_apply_))
+            batch_sched_force_ = (cs == CheckState::On);
+    }
+    y += 30;
+
+    apply_chk("bsch-close-apply", L"完成后自动关闭游戏", batch_sched_close_apply_);
+    {
+        CheckState cs = batch_sched_close_ ? CheckState::On : CheckState::Off;
+        if (gui_.checkbox3("bsch-close", { rx, y + 4, rw, y + 28 }, L"关闭游戏", cs,
+                           nullptr, false, batch_sched_close_apply_))
+            batch_sched_close_ = (cs == CheckState::On);
+    }
+    y += 30;
+
+    apply_chk("bsch-config-apply", L"配置备注", batch_sched_config_apply_);
+    gui_.text_input("bsch-config", { rx, y, rw, y + 24 }, batch_sched_config_, L"Default");
+    y += 32;
+
+    if (!batch_sched_error_.empty()) {
+        gui_.text_clipped({ lx, y, rw, y + 18 }, gui::widen(batch_sched_error_),
+                          gui_.theme.err, gui_.font_small);
+    }
+
+    const bool any_apply = batch_sched_enabled_apply_ || batch_sched_times_apply_
+                        || batch_sched_wd_apply_ || batch_sched_force_apply_
+                        || batch_sched_close_apply_ || batch_sched_config_apply_;
+    RECT ok_b{ card.right - 118, card.bottom - 40, card.right - 18, card.bottom - 14 };
+    RECT cancel_b{ card.right - 206, card.bottom - 40, card.right - 126, card.bottom - 14 };
+    if (gui_.button("bsch-cancel", cancel_b, L"取消", 0)) {
+        show_batch_sched_ = false;
+        batch_sched_error_.clear();
+    }
+    if (gui_.button("bsch-ok", ok_b, L"应用到已选", 1, !sched_selected_.empty() && any_apply)) {
+        batch_sched_error_.clear();
+        mj::Value new_times;
+        if (batch_sched_times_apply_ && !sched_parse_times_text(batch_sched_times_, new_times)) {
+            batch_sched_error_ = "时间格式无效，请输入如 04:00";
+        } else {
+            mj::Value live = snapshot_fields({ "schedules" });
+            std::vector<mj::Value> updates;
+            if (auto* sc = live.find("schedules"); sc && sc->is_object()) {
+                if (auto* ent = sc->find("entries"); ent && ent->is_array()) {
+                    for (const auto& orig : ent->items()) {
+                        const std::string sid = orig.get_str("id", "");
+                        if (sid.empty() || !sched_selected_.count(sid)) continue;
+                        mj::Value e = orig;
+                        bool changed = false;
+                        if (batch_sched_enabled_apply_) {
+                            e.set("enabled", batch_sched_enabled_);
+                            changed = true;
+                        }
+                        if (batch_sched_times_apply_) {
+                            e.set("times", new_times);
+                            if (!new_times.items().empty()) {
+                                int h = 4, m = 0;
+                                if (sched_parse_hhmm(new_times.items()[0].as_string(), h, m)) {
+                                    e.set("hour", (int64_t)h);
+                                    e.set("min", (int64_t)m);
+                                }
+                            }
+                            changed = true;
+                        }
+                        if (batch_sched_wd_apply_) {
+                            mj::Value wd = mj::Value::array();
+                            bool any = false;
+                            for (int d = 0; d < 7; ++d) {
+                                if (batch_sched_wd_[d]) { wd.push((int64_t)d); any = true; }
+                            }
+                            if (!any) for (int d = 0; d < 7; ++d) wd.push((int64_t)d);
+                            e.set("weekdays", std::move(wd));
+                            changed = true;
+                        }
+                        if (batch_sched_force_apply_) {
+                            e.set("force_start", batch_sched_force_);
+                            changed = true;
+                        }
+                        if (batch_sched_close_apply_) {
+                            e.set("close_game_after", batch_sched_close_);
+                            changed = true;
+                        }
+                        if (batch_sched_config_apply_) {
+                            e.set("config", batch_sched_config_.empty() ? "Default" : batch_sched_config_);
+                            changed = true;
+                        }
+                        if (changed) updates.push_back(std::move(e));
+                    }
+                }
+            }
+            if (updates.empty()) {
+                batch_sched_error_ = "未找到可编辑的定时计划";
+            } else {
+                show_batch_sched_ = false;
+                post_action([this, updates] {
+                    int n = 0;
+                    for (const auto& e : updates) if (hub_->upsert_schedule(e)) ++n;
+                    refresh_snapshot();
+                    set_notice("已批量更新 " + std::to_string(n) + " 条定时");
+                }, "批量编辑定时");
+            }
+        }
+    }
 }
 
 void MaaHubWindow::page_cores(RECT content) {
@@ -9431,6 +9912,66 @@ void MaaHubWindow::debug_open_edit_schedule(bool smart_agent) {
     edit_sched_agent_ = smart_agent;
     if (smart_agent) edit_sched_force_ = false;
     fprintf(stderr, "[render] edit-schedule overlay opened smart=%d\n", smart_agent ? 1 : 0);
+}
+
+// 测试用：直接进入定时详情（默认取第一条有定时的执行器组）
+void MaaHubWindow::debug_open_sched_detail(const std::string& exec_id) {
+    refresh_snapshot();
+    mj::Value snap = snapshot_fields({ "executors", "schedules" });
+    std::string pick = exec_id;
+    if (pick.empty()) {
+        if (auto* sc = snap.find("schedules"); sc && sc->is_object()) {
+            if (auto* ent = sc->find("entries"); ent && ent->is_array()) {
+                for (const auto& e : ent->items()) {
+                    const std::string eid = e.get_str("exec_id", "");
+                    if (!eid.empty()) { pick = eid; break; }
+                }
+            }
+        }
+    }
+    sched_detail_open_ = true;
+    sched_detail_exec_ = pick;
+    sched_selected_.clear();
+    sched_batch_del_armed_ = false;
+    show_batch_sched_ = false;
+    scroll_["sched-detail"] = 0;
+    fprintf(stderr, "[render] schedule detail opened exec=%s\n", pick.c_str());
+}
+
+// 测试用：进入首个定时组详情，选中全部定时并打开批量编辑浮层
+void MaaHubWindow::debug_open_sched_batch_edit() {
+    debug_open_sched_detail("");
+    refresh_snapshot();
+    mj::Value snap = snapshot_fields({ "schedules" });
+    sched_selected_.clear();
+    const mj::Value* first = nullptr;
+    if (auto* sc = snap.find("schedules"); sc && sc->is_object()) {
+        if (auto* ent = sc->find("entries"); ent && ent->is_array()) {
+            for (const auto& e : ent->items()) {
+                if (e.get_str("exec_id", "") != sched_detail_exec_) continue;
+                const std::string sid = e.get_str("id", "");
+                if (!sid.empty()) sched_selected_.insert(sid);
+                if (!first) first = &e;
+            }
+        }
+    }
+    batch_sched_enabled_apply_ = false;
+    batch_sched_times_apply_ = false;
+    batch_sched_wd_apply_ = false;
+    batch_sched_force_apply_ = false;
+    batch_sched_close_apply_ = false;
+    batch_sched_config_apply_ = false;
+    batch_sched_error_.clear();
+    if (first) {
+        batch_sched_enabled_ = first->get_bool("enabled", true);
+        batch_sched_times_ = sched_times_text(*first);
+        for (int d = 0; d < 7; ++d) batch_sched_wd_[d] = sched_day_allowed(*first, d);
+        batch_sched_force_ = first->get_bool("force_start", false);
+        batch_sched_close_ = first->get_bool("close_game_after", false);
+        batch_sched_config_ = first->get_str("config", "Default");
+    }
+    show_batch_sched_ = true;
+    fprintf(stderr, "[render] schedule batch overlay opened selected=%zu\n", sched_selected_.size());
 }
 
 void MaaHubWindow::merge_log_history(const mj::Value& events) {
