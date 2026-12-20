@@ -1229,6 +1229,7 @@ std::string open_preview_id; // --emu-preview <id>：启动后直接打开该实
     std::string dump_render_path;
     std::string dump_page;
     std::string dump_task;
+    std::string dump_exec;
     int dump_w = 0, dump_h = 0;   // --dump-size WxH：覆盖离屏画布客户区尺寸
     bool dump_update_demo = false; // --dump-update-demo：注入假更新结果核对面板排版
     bool cli_mode = false;
@@ -1263,6 +1264,9 @@ std::string open_preview_id; // --emu-preview <id>：启动后直接打开该实
         }
         else if (a == "--dump-size" && i + 1 < argc) {
             sscanf(argv[++i].c_str(), "%dx%d", &dump_w, &dump_h);
+        }
+        else if (a == "--dump-exec" && i + 1 < argc) {
+            dump_exec = argv[++i];
         }
         else if (a == "--dump-update-demo") {
             dump_update_demo = true;   // 注入一条假更新结果，核对「更新检查」面板排版
@@ -1404,7 +1408,9 @@ std::string open_preview_id; // --emu-preview <id>：启动后直接打开该实
             win.debug_set_update_info(ui);
         }
         if (!apply_preset.empty()) win.debug_apply_end_preset(apply_preset);
-        if (!dump_task.empty()) win.debug_select_task(dump_task);
+        if (!dump_exec.empty() && !dump_task.empty()) win.debug_select_task(dump_task, dump_exec);
+        else if (!dump_task.empty()) win.debug_select_task(dump_task);
+        else if (!dump_exec.empty()) win.debug_select_exec(dump_exec);
         if (show_advanced) win.debug_show_advanced();
         if (show_add_task) win.debug_open_add_task();
         if (show_preset) win.debug_open_end_preset();

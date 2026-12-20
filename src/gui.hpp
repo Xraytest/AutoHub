@@ -708,14 +708,29 @@ public:
         int avail_h = flip_up ? avail_above : avail_below;
         int max_vis = n == 0 ? 1 : (std::min)(n, (std::max)(1, (std::min)(avail_h / combo_row_h_, 9)));
         int pop_h = max_vis * combo_row_h_;
+        shown.max_scroll = (std::max)(0, n - max_vis);
+        // 长中文选项（SRC 副本/队伍等）超出锚点时，弹出列表向左或向右扩展，
+        // 让选项文字完整可读；锚点本身宽度保持不变。
+        int base_w = (int)(b.right - b.left);
+        int cap_w = (std::max)(base_w, (std::min)(560, (int)(clip_.right - clip_.left) - 8));
+        int need_w = base_w;
+        for (int i = 0; i < n; ++i) {
+            int tw = text_size(pop.items[(size_t)pop.visible[(size_t)i]], font).cx
+                   + 20 + (shown.max_scroll > 0 ? 8 : 0);
+            if (tw > need_w) need_w = tw;
+        }
+        int list_w = (std::min)(cap_w, need_w);
+        int list_left = b.left;
+        if (list_left + list_w > clip_.right - 4) list_left = clip_.right - 4 - list_w;
+        if (list_left < clip_.left + 4) list_left = clip_.left + 4;
+        int list_right = list_left + list_w;
         RECT list = flip_up
-            ? RECT{ b.left, b.top - 2 - pop_h, b.right, b.top - 2 }
-            : RECT{ b.left, b.bottom + 2, b.right, b.bottom + 2 + pop_h };
+            ? RECT{ list_left, b.top - 2 - pop_h, list_right, b.top - 2 }
+            : RECT{ list_left, b.bottom + 2, list_right, b.bottom + 2 + pop_h };
         IntersectRect(&shown.list_hit, &list, &clip_);
         if (IsRectEmpty(&shown.list_hit)) return;
 
         shown.list_top = list.top;
-        shown.max_scroll = (std::max)(0, n - max_vis);
         if (combo_follow_active_ && combo_active_ >= 0) {
             if (combo_active_ < combo_scroll_) combo_scroll_ = combo_active_;
             if (combo_active_ >= combo_scroll_ + max_vis)
@@ -1313,6 +1328,341 @@ public:
         pop_clip();
     }
 
+    std::vector<std::pair<size_t, size_t>> ta_wrap(const std::string& val, int maxw) {
+        std::vector<std::pair<size_t, size_t>> lines;
+        size_t start = 0, pos = 0;
+        int used = 0;
+        while (pos < val.size()) {
+            if (val[pos] == '\n') {
+                lines.push_back({ start, pos });
+                ++pos;
+                start = pos;
+                used = 0;
+                continue;
+            }
+            if (val[pos] == '\r') { ++pos; continue; }
+            size_t next = pos + 1;
+            while (next < val.size() && ((unsigned char)val[next] & 0xC0) == 0x80) ++next;
+            int cw = text_size(widen(val.substr(pos, next - pos)), font).cx;
+            if (used + cw > maxw && pos > start) {
+                lines.push_back({ start, pos });
+                used = 0;
+                if (val[pos] == '\n') {
+                    ++pos;
+                    start = pos;
+                    continue;
+                }
+                if (val[pos] == '\r') {
+                    ++pos;
+                    if (pos < val.size() && val[pos] == '\n') ++pos;
+                    start = pos;
+                    continue;
+                }
+                start = pos;
+            }
+            used += cw;
+            pos = next;
+        }
+        lines.push_back({ start, val.size() });
+        return lines;
+    }
+
+    int textarea_height(const std::string& value, int width, int min_h = 56, int max_h = 116) {
+        auto lines = ta_wrap(value, (std::max)(20, width - 12));
+        int line_h = text_size(L"Ag", font).cy + 4;
+        int h = (int)lines.size() * line_h + 12;
+        if (h < min_h) h = min_h;
+        if (h > max_h) h = max_h;
+        return h;
+    }
+
+    int ta_line_of(const std::vector<std::pair<size_t, size_t>>& lines, size_t pos) {
+        for (size_t i = 0; i < lines.size(); ++i) {
+            if (pos >= lines[i].first && pos <= lines[i].second) return (int)i;
+        }
+        return (int)lines.size() - 1;
+    }
+
+    int ta_width_to(const std::string& val, size_t a, size_t b) {
+        int w = 0;
+        size_t pos = a;
+        while (pos < b && pos < val.size()) {
+            if (val[pos] == '\r') { ++pos; continue; }
+            size_t next = pos + 1;
+            while (next < val.size() && ((unsigned char)val[next] & 0xC0) == 0x80) ++next;
+            if (next > b) break;
+            w += text_size(widen(val.substr(pos, next - pos)), font).cx;
+            pos = next;
+        }
+        return w;
+    }
+
+    size_t ta_pos_at(const std::pair<size_t, size_t>& ln, const std::string& val, int xrel) {
+        int x = 0;
+        size_t pos = ln.first;
+        while (pos < ln.second) {
+            if (val[pos] == '\r') { ++pos; continue; }
+            size_t next = pos + 1;
+            while (next < val.size() && ((unsigned char)val[next] & 0xC0) == 0x80) ++next;
+            int cw = text_size(widen(val.substr(pos, next - pos)), font).cx;
+            if (xrel < x + cw / 2) break;
+            x += cw;
+            pos = next;
+        }
+        return pos;
+    }
+
+    void textarea(const char* id, RECT r, std::string& value, const wchar_t* hint = nullptr) {
+        const int pad_x = 6, pad_y = 5, line_gap = 4;
+        const int maxw = (std::max)(20, (int)(r.right - r.left) - pad_x * 2);
+        const int line_h = text_size(L"Ag", font).cy + line_gap;
+        const int vis_lines = (std::max)(1, (int)(r.bottom - r.top - pad_y * 2) / line_h);
+        auto prev_utf8 = [](const std::string& s, size_t pos) {
+            if (pos == 0) return size_t(0);
+            --pos;
+            while (pos > 0 && ((unsigned char)s[pos] & 0xC0) == 0x80) --pos;
+            return pos;
+        };
+        auto next_utf8 = [](const std::string& s, size_t pos) {
+            if (pos >= s.size()) return s.size();
+            ++pos;
+            while (pos < s.size() && ((unsigned char)s[pos] & 0xC0) == 0x80) ++pos;
+            return pos;
+        };
+        TextEdit& edit = text_edit_[id];
+        if (edit.value != value) {
+            edit.value = value;
+            edit.anchor = edit.caret = value.size();
+            edit.scroll = 0;
+            edit.line_hint = -1;
+        }
+        auto lines = ta_wrap(edit.value, maxw);
+        auto hit_pos = [&](int mx, int my) {
+            int li = (int)((my - (r.top + pad_y)) / line_h);
+            if (li < 0) li = 0;
+            if (li >= (int)lines.size()) li = (int)lines.size() - 1;
+            return std::pair<int, size_t>{ li, ta_pos_at(lines[(size_t)li], edit.value, mx - (r.left + pad_x)) };
+        };
+        auto resolve_line = [&]() {
+            int li = edit.line_hint;
+            if (li < 0 || li >= (int)lines.size() ||
+                edit.caret < lines[(size_t)li].first || edit.caret > lines[(size_t)li].second) {
+                li = ta_line_of(lines, edit.caret);
+            }
+            return li;
+        };
+
+        bool hov = hovered(r);
+        if (hov && in_.pressed) {
+            active_ = id;
+            focus_ = id;
+            auto hp = hit_pos(in_.mouse.x, in_.mouse.y);
+            edit.caret = hp.second;
+            edit.line_hint = hp.first;
+            edit.anchor = edit.caret;
+            edit.dragging = true;
+        }
+        bool focused = focus_ == id;
+        if (focused && in_.pressed && !hov) {
+            focus_.clear();
+            focused = false;
+        }
+        if (focused && edit.dragging && in_.down) {
+            auto hp = hit_pos(in_.mouse.x, in_.mouse.y);
+            edit.caret = hp.second;
+            edit.line_hint = hp.first;
+        }
+        if (!in_.down) edit.dragging = false;
+
+        if (focused) {
+            bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            size_t sel_a = (std::min)(edit.anchor, edit.caret);
+            size_t sel_b = (std::max)(edit.anchor, edit.caret);
+            bool has_selection = sel_a != sel_b;
+            auto replace_selection = [&](const std::string& inserted) {
+                edit.value.replace(sel_a, sel_b - sel_a, inserted);
+                edit.caret = sel_a + inserted.size();
+                edit.anchor = edit.caret;
+            };
+            auto copy_text = [&](const std::string& text) {
+                if (OpenClipboard(hwnd_)) {
+                    EmptyClipboard();
+                    std::wstring w = util::utf8_to_wide(text);
+                    size_t bytes = (w.size() + 1) * sizeof(wchar_t);
+                    HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, bytes);
+                    if (hg) {
+                        void* dst = GlobalLock(hg);
+                        if (dst) {
+                            memcpy(dst, w.c_str(), bytes);
+                            GlobalUnlock(hg);
+                        }
+                        if (!SetClipboardData(CF_UNICODETEXT, hg)) GlobalFree(hg);
+                    }
+                    CloseClipboard();
+                }
+            };
+            auto move_caret = [&](size_t pos) {
+                if (pos > edit.value.size()) pos = edit.value.size();
+                while (pos > 0 && pos < edit.value.size() && ((unsigned char)edit.value[pos] & 0xC0) == 0x80) --pos;
+                edit.caret = pos;
+                if (!shift) edit.anchor = pos;
+            };
+            if (ctrl && in_.vk == 'A') {
+                edit.anchor = 0;
+                edit.caret = edit.value.size();
+            } else if (ctrl && in_.vk == 'C') {
+                copy_text(has_selection ? edit.value.substr(sel_a, sel_b - sel_a) : edit.value);
+            } else if (ctrl && in_.vk == 'X' && has_selection) {
+                copy_text(edit.value.substr(sel_a, sel_b - sel_a));
+                replace_selection("");
+            } else if (ctrl && in_.vk == 'V') {
+                if (OpenClipboard(hwnd_)) {
+                    HANDLE h = GetClipboardData(CF_UNICODETEXT);
+                    if (h) {
+                        const wchar_t* p = (const wchar_t*)GlobalLock(h);
+                        if (p) {
+                            std::wstring clip(p);
+                            GlobalUnlock(h);
+                            std::string clean;
+                            for (wchar_t ch : clip) {
+                                if (ch == L'\r') continue;
+                                if (ch == L'\n') clean += '\n';
+                                else if (ch >= 32 || ch == L'\t') clean += util::wide_to_utf8(std::wstring(1, ch));
+                            }
+                            replace_selection(clean);
+                        }
+                    }
+                    CloseClipboard();
+                }
+            } else if (in_.vk == VK_LEFT) {
+                move_caret(prev_utf8(edit.value, edit.caret));
+            } else if (in_.vk == VK_RIGHT) {
+                move_caret(next_utf8(edit.value, edit.caret));
+            } else if (in_.vk == VK_UP || in_.vk == VK_DOWN) {
+                lines = ta_wrap(edit.value, maxw);
+                int li = resolve_line();
+                int tl = li + (in_.vk == VK_UP ? -1 : 1);
+                if (tl >= 0 && tl < (int)lines.size()) {
+                    int xrel = ta_width_to(edit.value, lines[(size_t)li].first, edit.caret);
+                    move_caret(ta_pos_at(lines[(size_t)tl], edit.value, xrel));
+                    edit.line_hint = tl;
+                }
+            } else if (in_.vk == VK_HOME) {
+                if (ctrl) move_caret(0);
+                else {
+                    lines = ta_wrap(edit.value, maxw);
+                    int li = resolve_line();
+                    move_caret(lines[(size_t)li].first);
+                    edit.line_hint = li;
+                }
+            } else if (in_.vk == VK_END) {
+                if (ctrl) move_caret(edit.value.size());
+                else {
+                    lines = ta_wrap(edit.value, maxw);
+                    int li = resolve_line();
+                    move_caret(lines[(size_t)li].second);
+                    edit.line_hint = li;
+                }
+            } else if (in_.vk == VK_DELETE) {
+                if (has_selection) replace_selection("");
+                else if (edit.caret < edit.value.size()) {
+                    size_t next = next_utf8(edit.value, edit.caret);
+                    edit.value.erase(edit.caret, next - edit.caret);
+                }
+            } else if (in_.vk == VK_BACK) {
+                if (has_selection) replace_selection("");
+                else if (edit.caret > 0) {
+                    size_t prev = prev_utf8(edit.value, edit.caret);
+                    edit.value.erase(prev, edit.caret - prev);
+                    edit.caret = prev;
+                    edit.anchor = prev;
+                }
+            } else if (in_.vk == VK_RETURN) {
+                replace_selection("\n");
+                edit.line_hint = -1;
+            }
+            for (size_t i = 0; i < in_.char_inputs.size(); ++i) {
+                wchar_t ch = in_.char_inputs[i];
+                if (ch == L'\b') {
+                    if (in_.vk != VK_BACK) {
+                        if (has_selection) replace_selection("");
+                        else if (edit.caret > 0) {
+                            size_t prev = prev_utf8(edit.value, edit.caret);
+                            edit.value.erase(prev, edit.caret - prev);
+                            edit.caret = prev;
+                            edit.anchor = prev;
+                        }
+                    }
+                    has_selection = false;
+                    sel_a = sel_b = edit.caret;
+                } else if (ch == L'\n' || ch == L'\r') {
+                    // Enter 由 VK_RETURN 统一插入换行，避免重复
+                } else if (ch >= 32 || ch == L'\t') {
+                    std::wstring unit(1, ch);
+                    if (ch >= 0xD800 && ch <= 0xDBFF && i + 1 < in_.char_inputs.size()) {
+                        wchar_t lo = in_.char_inputs[i + 1];
+                        if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                            unit.push_back(lo);
+                            ++i;
+                        }
+                    }
+                    replace_selection(util::wide_to_utf8(unit));
+                    edit.line_hint = -1;
+                    has_selection = false;
+                    sel_a = sel_b = edit.caret;
+                }
+            }
+            if (in_.vk == VK_ESCAPE) {
+                focus_.clear();
+                edit.anchor = edit.caret;
+            }
+            value = edit.value;
+        }
+
+        if (focus_ == id) focused = true;
+        round_rect(r, theme.card_bg, focused ? theme.primary : theme.border, 4);
+        lines = ta_wrap(edit.value, maxw);
+        int caret_line = resolve_line();
+        int first_line = 0;
+        if (focused && caret_line >= vis_lines) first_line = caret_line - vis_lines + 1;
+        if (first_line > (int)lines.size() - vis_lines) first_line = (std::max)(0, (int)lines.size() - vis_lines);
+        RECT inner{ r.left + 2, r.top + 2, r.right - 2, r.bottom - 2 };
+        push_clip(inner);
+        int ty = r.top + pad_y;
+        if (edit.value.empty() && hint) {
+            text(r.left + pad_x, ty, hint, theme.faint, font);
+        }
+        size_t sa = (std::min)(edit.anchor, edit.caret);
+        size_t sb = (std::max)(edit.anchor, edit.caret);
+        for (int i = first_line; i < (int)lines.size() && i < first_line + vis_lines; ++i) {
+            const auto& ln = lines[(size_t)i];
+            int ly = ty + (i - first_line) * line_h;
+            if (focused && sb > sa && sa <= ln.second && sb >= ln.first && (ln.second > ln.first || sb > sa)) {
+                size_t p1 = (std::max)(sa, ln.first);
+                size_t p2 = (std::min)(sb, ln.second);
+                int x1 = r.left + pad_x + ta_width_to(edit.value, ln.first, p1);
+                int x2 = r.left + pad_x + ta_width_to(edit.value, ln.first, p2);
+                if (sb > ln.second) x2 += 4;
+                if (x2 > x1) fill({ x1, ly - 1, x2, ly + line_h - 3 }, theme.primary_light);
+            }
+            if (ln.second > ln.first) {
+                std::wstring w = widen(edit.value.substr(ln.first, ln.second - ln.first));
+                text(r.left + pad_x, ly, w, theme.text, font);
+            }
+            if (focused && i == caret_line && (GetTickCount() / 530) % 2 == 0) {
+                int cx = r.left + pad_x + ta_width_to(edit.value, ln.first, edit.caret);
+                HPEN p = CreatePen(PS_SOLID, 1, theme.text);
+                HGDIOBJ old = SelectObject(dc_, p);
+                MoveToEx(dc_, cx, ly, nullptr);
+                LineTo(dc_, cx, ly + line_h - 4);
+                SelectObject(dc_, old);
+                DeleteObject(p);
+            }
+        }
+        pop_clip();
+    }
+
     // 横向选项条：返回点击的索引，未点击返回 -1
     // 官方 hc:ButtonGroup（RadioButton 组）：整组一条外框、相邻格共用 1px 分隔线，
     // 选中格 = 白底 + PrimaryBrush 描边 + 蓝字（不是蓝底白字）。
@@ -1535,6 +1885,7 @@ private:
         size_t anchor = 0;
         size_t caret = 0;
         int scroll = 0;
+        int line_hint = -1;
         bool dragging = false;
     };
     std::map<std::string, TextEdit> text_edit_;

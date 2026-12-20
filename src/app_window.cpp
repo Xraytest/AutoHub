@@ -1673,17 +1673,17 @@ std::wstring MaaHubWindow::display_name(const std::string& kind, std::string tas
     task = task_type_name(task);
     if (kind == "src") {
         static const std::map<std::string, std::wstring> kSrcNames = {
-            { "Dungeon", L"每日副本（刷开拓力）" },
-            { "Ornament", L"历战余响 / 内圈遗器" },
-            { "DailyQuest", L"每日实训" },
+            { "Dungeon", L"每日副本" },
+            { "Ornament", L"饰品提取" },
+            { "DailyQuest", L"每日任务" },
             { "BattlePass", L"无名勋礼" },
-            { "Assignment", L"委托派遣" },
-            { "DataUpdate", L"更新资源数据" },
-            { "Freebies", L"兑换码 / 支援奖励" },
-            { "Weekly", L"历战余响（每周）" },
+            { "Assignment", L"委托" },
+            { "DataUpdate", L"仪表盘更新" },
+            { "Freebies", L"白嫖奖励" },
+            { "Weekly", L"历战余响" },
             { "Rogue", L"模拟宇宙" },
-            { "Daemon", L"后台守护" },
-            { "PlannerScan", L"养成规划扫描" },
+            { "Daemon", L"剧情连点器" },
+            { "PlannerScan", L"角色养成规划" },
             { "Start", L"启动游戏" },
             { "Stop", L"关闭游戏" },
             { "Restart", L"重启游戏" },
@@ -3460,7 +3460,8 @@ void MaaHubWindow::page_executor(RECT content) {
 
 
     // col1：任务设置。MAA 底部有「今日关卡小提示」；终末地 (MaaEnd) 无此概念，腾出完整列高。
-    const int PANEL_W = COL_W - 10 < 220 ? COL_W - 10 : 220;
+    const int PANEL_W = is_src ? (COL_W - 10)
+                               : (COL_W - 10 < 220 ? COL_W - 10 : 220);
     const bool has_adv = !is_end && !is_src && task_has_advanced(task_type_name(sel_task)) && !sel_task.empty();
     const int TG_H = has_adv ? 28 : 0;      // 仅 Fight 拆分常规/高级页
     std::vector<std::wstring> tip_lines;
@@ -3487,7 +3488,7 @@ void MaaHubWindow::page_executor(RECT content) {
     }
     const int SCROLL_GUTTER = 10;           // 右侧滚动条槽宽：内容与滑块之间留白，避免滑块压住控件
     const int TIP_H = (is_end || is_src) ? 0 : (24 + (int)tip_lines.size() * 16);      // 终末地 / 星铁不显示 MAA「今日开放关卡」提示
-    int c1x = col1.left + (COL_W - (PANEL_W + 10)) / 2;
+    int c1x = is_src ? col1.left + 6 : col1.left + (COL_W - (PANEL_W + 10)) / 2;
     if (c1x < col1.left + 2) c1x = col1.left + 2;
     if (c1x + PANEL_W > col1.right - 2) c1x = col1.right - 2 - PANEL_W;
     const int TG_TOP = col1.bottom - 10 - TIP_H - TG_H - (has_adv ? 6 : 0);
@@ -3843,7 +3844,7 @@ void MaaHubWindow::page_executor(RECT content) {
         // 滚动偏移必须真的减进内容起点，否则滚轮只动滚动条、内容不动
         if (!is_src) ensure_stage_catalog(id);
         PanelCtx pctx{ gui_, rx, panel_start_y, RC_RIGHT,
-                       ui.params, id, sel_task, advanced_view_,
+                       ui.params, id, sel_task, kind, advanced_view_,
                        nullptr,
                        [this, id, sel_task](const std::string& key, const wchar_t* title, const wchar_t* filter) {
                            std::wstring t = title ? title : L"";
@@ -10129,8 +10130,18 @@ void MaaHubWindow::refresh_snapshot_fast() {
     ++snap_version_;
 }
 
-// 测试用：选中指定任务并展开其参数面板（按任务类型挑选执行器）
-void MaaHubWindow::debug_select_task(const std::string& task) {
+void MaaHubWindow::debug_select_exec(const std::string& exec_id) {
+    for (auto& e : hub_->executors()) {
+        if (e.id != exec_id) continue;
+        selected_exec_ = exec_id;
+        for (auto& kv : task_ui_[selected_exec_]) kv.second.selected = false;
+        fprintf(stderr, "[render] selected exec=%s kind=%s\n", selected_exec_.c_str(), e.kind.c_str());
+        return;
+    }
+}
+
+// 测试用：选中指定任务并展开其参数面板（指定执行器优先，否则按任务类型挑选）
+void MaaHubWindow::debug_select_task(const std::string& task, const std::string& exec_id) {
     // MaaEnd 专属任务 -> 选 maaend 执行器；否则选 maa 执行器
     bool want_end = true;
     const std::string base = task_type_name(task);
@@ -10144,9 +10155,16 @@ void MaaHubWindow::debug_select_task(const std::string& task) {
     }
     auto ids = hub_->executors();
     std::string pick, fallback;
-    for (auto& e : ids) {
-        if ((e.kind == "maaend") == want_end) { pick = e.id; break; }
-        if (fallback.empty()) fallback = e.id;
+    if (!exec_id.empty()) {
+        for (auto& e : ids) {
+            if (e.id == exec_id) { pick = exec_id; break; }
+        }
+    }
+    if (pick.empty()) {
+        for (auto& e : ids) {
+            if ((e.kind == "maaend") == want_end) { pick = e.id; break; }
+            if (fallback.empty()) fallback = e.id;
+        }
     }
     if (pick.empty()) pick = fallback;
     if (pick.empty() && !ids.empty()) pick = ids[0].id;
