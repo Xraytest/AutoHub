@@ -1331,6 +1331,8 @@ public:
         }
         {
             std::lock_guard<std::mutex> lk(tp_mtx_);
+            auto tr = task_result_.find(id);
+            if (tr != task_result_.end()) tr->second.erase(task);
             running_task_[id] = task;
         }
         mj::Value req = mj::Value::object();
@@ -2612,6 +2614,12 @@ public:
         }
     }
 
+    void clear_task_results(const std::string& exec_id) {
+        std::lock_guard<std::mutex> lk(tp_mtx_);
+        task_result_.erase(exec_id);
+        running_task_.erase(exec_id);
+    }
+
     // ---------------------------------------------------------------- 任务参数持久化
     // 每个执行器每个任务的面板设置，持久化在 state\task-params.json
     mj::Value task_params(const std::string& exec_id, const std::string& task) const {
@@ -2882,6 +2890,14 @@ private:
         held_locks.reserve(dev_locks.size());
         for (auto& kv : dev_locks) held_locks.emplace_back(*kv.second);
 
+        // 新一轮自动化开始：先清掉相关执行器的旧任务结果/运行指示，避免旧状态残留。
+        {
+            std::set<std::string> cleared;
+            for (const auto& step : plan.steps) {
+                if (!step.exec_id.empty() && cleared.insert(step.exec_id).second)
+                    clear_task_results(step.exec_id);
+            }
+        }
         // 手动、定时、启动及计划统一在连接前展开；跳过项不能算作成功。
         const auto notices = expand_maa_steps(plan.steps);
         for (const auto& note : notices) set_task_result(note.exec_id, note.task, "");
@@ -2935,6 +2951,43 @@ private:
                 if (!w->call("prepare", mj::Value::object(), 360000, pr)) {
                     std::string why = pr.get_str("error", "");
                     util::trace("[prep] " + step.exec_id + " skipped " + why);
+                }
+                // 绑定了托管模拟器时：游戏进程未打开就自动执行「打开游戏」。
+                // MAA StartUp / SRC Start 自己会拉起游戏；纯关游戏队列不预开。
+                bool skip_auto_open = false;
+                bool any_non_close = false;
+                for (const auto& ps : plan.steps) {
+                    if (ps.exec_id != step.exec_id) continue;
+                    if (cur_exec.kind == "maa" && ps.task == "StartUp") skip_auto_open = true;
+                    if (cur_exec.kind == "src" && (ps.task == "Start" || ps.task == "Restart")) skip_auto_open = true;
+                    if (ps.task != "CloseDown" && ps.task != "CloseGame" && ps.task != "CloseGamePC" &&
+                        ps.task != "Stop") any_non_close = true;
+                }
+                if (!any_non_close) skip_auto_open = true;
+                if (!skip_auto_open) {
+                    bool game_opened = false;
+                    std::string gerr;
+                    if (!ensure_bound_game_open(cur_exec, game_opened, gerr)) {
+                        util::trace("[exec] auto open game failed " + step.exec_id + ": " + gerr);
+                        AdapterEvent ev;
+                        ev.app = cur_exec.kind;
+                        ev.source = "hub";
+                        ev.category = "error";
+                        ev.task = step.task;
+                        ev.what = "自动打开游戏失败：" + gerr;
+                        ev.raw = ev.what;
+                        on_worker_event(step.exec_id, ev);
+                    } else if (game_opened) {
+                        util::trace("[exec] game was not running, opened automatically " + step.exec_id);
+                        AdapterEvent ev;
+                        ev.app = cur_exec.kind;
+                        ev.source = "hub";
+                        ev.category = "info";
+                        ev.task = step.task;
+                        ev.what = "检测到游戏未打开，已自动执行打开游戏";
+                        ev.raw = ev.what;
+                        on_worker_event(step.exec_id, ev);
+                    }
                 }
                 if (cur_exec.kind == "maa") need_connect = true;
             }
@@ -3237,6 +3290,24 @@ private:
         }
         wcfg.set("connect", std::move(conn));
         return wcfg;
+    }
+
+    // 绑定的托管模拟器上若游戏进程未打开，自动拉起模拟器并发起游戏启动。
+    bool ensure_bound_game_open(const ExecutorEntry& e, bool& opened, std::string& err) {
+        opened = false;
+        err.clear();
+        if (!emulators_ || e.emulator_id.empty()) return true;
+        EmulatorInstance inst;
+        if (!emulators_->get(e.emulator_id, inst)) { err = "托管模拟器不存在"; return false; }
+        std::string pkg;
+        if (const auto* preset = EmulatorManager::find_game_preset(inst.game)) pkg = preset->package;
+        if (pkg.empty()) {
+            if (e.kind == "maa") pkg = "com.hypergryph.arknights";
+            else if (e.kind == "maaend") pkg = "com.hypergryph.endfield";
+            else if (e.kind == "src") pkg = "com.miHoYo.hkrpg";
+        }
+        if (pkg.empty()) return true;
+        return emulators_->ensure_package_running(e.emulator_id, pkg, 30, opened, err);
     }
 
     // 托管模拟器：MAA / MaaEnd / StarRailCopilot 都走 adb 控制器。

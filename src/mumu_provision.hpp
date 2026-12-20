@@ -345,7 +345,7 @@ inline void write_text(const fs::path& p, const std::string& text) {
 // 生成指定磁盘布局的 VM 配置（创建与迁移共用）：index 决定 MaaHub-MuMu-<index> 名称和 ADB 端口。
 inline std::string render_vm_xml(int index, int width, int height, const GUID& vm, const GUID& mac_id,
                                  const GUID& data, const GUID& ota, const std::string& data_registry,
-                                 const std::string& ota_registry) {
+                                 const std::string& ota_registry, int cpu_cores = 4, int ram_mb = 5120) {
     const auto r = root();
     const std::string name = "MaaHub-MuMu-" + std::to_string(index);
     const auto port = std::to_string(16484 + index);
@@ -364,6 +364,7 @@ inline std::string render_vm_xml(int index, int width, int height, const GUID& v
         {"@DATA@", uuid(data)}, {"@OTA@", uuid(ota)},
         {"@DATA_REGISTRY@", data_registry}, {"@OTA_REGISTRY@", ota_registry},
         {"@NAME@", name}, {"@INSTANCE@", instance}, {"@MAC@", mac}, {"@PORT@", port},
+        {"@CPU_CORES@", std::to_string(cpu_cores)}, {"@RAM_MB@", std::to_string(ram_mb)},
         {"@SYSTEM_PATH@", xml_attr(system_path)}, {"@DEVICE@", xml_attr(device_path)}};
     const std::string xml(vm_xml);
     std::string config;
@@ -384,11 +385,12 @@ inline std::string render_vm_xml(int index, int width, int height, const GUID& v
 }
 inline void write_vm_files(const fs::path& dir, int index, int width, int height,
                            const GUID& data, const GUID& ota, const std::string& data_registry,
-                           const std::string& ota_registry, GUID& out_vm_uuid, bool overwrite) {
+                           const std::string& ota_registry, GUID& out_vm_uuid, bool overwrite,
+                           int cpu_cores = 4, int ram_mb = 5120) {
     const GUID vm = guid(), mac_id = guid();
     out_vm_uuid = vm;
     const std::string config = render_vm_xml(index, width, height, vm, mac_id, data, ota,
-                                             data_registry, ota_registry);
+                                             data_registry, ota_registry, cpu_cores, ram_mb);
     const std::string name = "MaaHub-MuMu-" + std::to_string(index);
     const fs::path nemu = dir / fs::u8path(name + ".nemu");
     const fs::path disp = dir / L"display-size.txt";
@@ -449,11 +451,12 @@ inline bool deploy(std::string& err) {
 // This function creates a VM only; it never installs or repairs runtime files.
 // base_vm_dir 非空时从冻结基础镜像生成 VDI 差异子盘（共享父盘游戏本体），否则从原厂模板创建。
 inline bool create(int index, int width, int height, std::string& err,
-                   const std::string& base_vm_dir = {}) {
+                   const std::string& base_vm_dir = {}, int cpu_cores = 4, int ram_mb = 5120) {
     using namespace detail;
     err.clear();
-    if (index < 0 || index > 255 || width < 1 || width > 8192 || height < 1 || height > 8192) {
-        err = "Invalid MuMu index or resolution"; return false;
+    if (index < 0 || index > 255 || width < 1 || width > 8192 || height < 1 || height > 8192 ||
+        cpu_cores < 1 || cpu_cores > 16 || ram_mb < 1024 || ram_mb > 32768) {
+        err = "Invalid MuMu index, resolution or performance"; return false;
     }
     try {
         const auto r = root();
@@ -482,7 +485,8 @@ inline bool create(int index, int width, int height, std::string& err,
             data_registry = diff_registry_xml(base_dir / L"data.vdi", s.path / L"data.vdi");
             ota_registry = diff_registry_xml(base_dir / L"ota.vdi", s.path / L"ota.vdi");
         }
-        write_vm_files(s.path, index, width, height, data, ota, data_registry, ota_registry, vm_uuid, false);
+        write_vm_files(s.path, index, width, height, data, ota, data_registry, ota_registry, vm_uuid, false,
+                       cpu_cores, ram_mb);
         s.commit(dst);
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
@@ -515,11 +519,11 @@ inline std::string diff_registry_xml(const std::string& parent, const std::strin
 inline bool write_machine_files(const std::string& dir, int index, int width, int height,
                                 const GUID& data, const GUID& ota, const std::string& data_registry,
                                 const std::string& ota_registry, GUID& out_vm_uuid, bool overwrite,
-                                std::string& err) {
+                                std::string& err, int cpu_cores = 4, int ram_mb = 5120) {
     err.clear();
     try {
         detail::write_vm_files(std::filesystem::u8path(dir), index, width, height, data, ota,
-                               data_registry, ota_registry, out_vm_uuid, overwrite);
+                               data_registry, ota_registry, out_vm_uuid, overwrite, cpu_cores, ram_mb);
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
 }

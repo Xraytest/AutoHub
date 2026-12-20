@@ -227,9 +227,10 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
     if (cmd == "emulators") {
         const auto sub = cli_arg(args, 1, "status");
         if (sub == "help" || sub == "--help" || sub == "-h") {
-            printf("usage: MaaHub --cli emulators status|list|deploy|create|start|stop|restart|open|delete|install-apk|bind|gpu|gpus|freeze|unfreeze|migrate\n"
+            printf("usage: MaaHub --cli emulators status|list|deploy|create|start|stop|restart|open|delete|install-apk|bind|gpu|gpus|perf|freeze|unfreeze|migrate\n"
                    "  deploy\n  create <endfield|arknights|starrail> <name>\n  delete <id> --confirm\n  bind <executor> <emulator|none|->\n"
                    "  gpu <emulator> <auto|integrated|dedicated|<GPU名称>>\n  gpus [--json]\n"
+                   "  perf <emulator> <cpu_cores> <ram_mb>\n"
                    "  open <emulator> [--wait 90]\n  freeze <emulator>（冻结为基础镜像并隐藏/解绑）\n  unfreeze <emulator>\n"
                    "  status/list [--all] [--json]\n  migrate <emulator|--all>（旧全量磁盘迁移为基础镜像+差分盘）\n");
             return 0;
@@ -260,6 +261,12 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
         }
         if (sub == "gpus" && args.size() > 2 && !(args.size() == 3 && args[2] == "--json")) {
             fprintf(stderr, "usage: MaaHub --cli emulators gpus [--json]\n");
+            return 2;
+        }
+        if (sub == "perf" && (args.size() != 5 || util::trim_ascii(args[2]).empty() ||
+            util::trim_ascii(args[3]).empty() || util::trim_ascii(args[4]).empty() ||
+            args[2].rfind("--", 0) == 0 || args[3].rfind("--", 0) == 0 || args[4].rfind("--", 0) == 0)) {
+            fprintf(stderr, "usage: MaaHub --cli emulators perf <emulator> <cpu_cores> <ram_mb>\n");
             return 2;
         }
         if ((sub == "freeze" || sub == "unfreeze") && (args.size() != 3 ||
@@ -457,6 +464,32 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
             }
             em.get(inst.id, inst);
             printf("GPU_SET id=%s gpu=%s\n", inst.id.c_str(), inst.gpu.empty() ? "auto" : inst.gpu.c_str());
+            return 0;
+        }
+        if (sub == "perf") {
+            std::string key = cli_arg(args, 2);
+            EmulatorInstance inst;
+            if (!em.find_by_key(key, inst)) {
+                printf("emulator not found: %s\n", key.c_str());
+                return 1;
+            }
+            int cpu = 0, ram = 0;
+            try {
+                size_t used_cpu = 0, used_ram = 0;
+                cpu = std::stoi(args[3], &used_cpu);
+                ram = std::stoi(args[4], &used_ram);
+                if (used_cpu != args[3].size() || used_ram != args[4].size()) throw std::invalid_argument("trailing");
+            } catch (...) {
+                fprintf(stderr, "usage: MaaHub --cli emulators perf <emulator> <cpu_cores> <ram_mb>\n");
+                return 2;
+            }
+            std::string err;
+            if (!em.set_performance(inst.id, cpu, ram, err)) {
+                fprintf(stderr, "PERF_FAILED %s\n", err.c_str());
+                return 1;
+            }
+            em.get(inst.id, inst);
+            printf("PERF_SET id=%s cpu=%d ram_mb=%d\n", inst.id.c_str(), inst.cpu_cores, inst.ram_mb);
             return 0;
         }
         if (sub == "start" || sub == "restart") {
