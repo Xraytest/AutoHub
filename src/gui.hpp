@@ -152,6 +152,8 @@ public:
 
     ~Gui() {
         release_scrim();
+        for (auto& kv : solid_brushes_) if (kv.second) DeleteObject(kv.second);
+        solid_brushes_.clear();
         if (font) { DeleteObject(font); font = nullptr; }
         if (font_bold) { DeleteObject(font_bold); font_bold = nullptr; }
         if (font_small) { DeleteObject(font_small); font_small = nullptr; }
@@ -219,9 +221,16 @@ public:
 
     // ------------------------------------------------------------ 图元
     void fill(RECT r, COLORREF c) {
-        HBRUSH b = CreateSolidBrush(c);
+        HBRUSH b = nullptr;
+        auto it = solid_brushes_.find(c);
+        if (it == solid_brushes_.end()) {
+            b = CreateSolidBrush(c);
+            if (!b) return;
+            solid_brushes_.emplace(c, b);
+        } else {
+            b = it->second;
+        }
         FillRect(dc_, &r, b);
-        DeleteObject(b);
     }
 
     // 模态遮罩：把已经画好的内容整体压暗，而不是盖一块实心纯黑。
@@ -309,6 +318,80 @@ public:
         GetTextExtentPoint32W(dc_, s.c_str(), (int)s.size(), &sz);
         SelectObject(dc_, old);
         return sz;
+    }
+    // 一次 GDI 调用取出能放进 avail 像素的最长前缀字符数（UTF-16 单元），
+    // 供长日志折行替代逐行二分 text_size；不拆代理对。
+    int text_fit_chars(const wchar_t* p, int len, int avail, HFONT f) {
+        if (!p || len <= 0 || avail <= 0) return 0;
+        HGDIOBJ old = SelectObject(dc_, f);
+        int fit = 0;
+        SIZE sz{ 0, 0 };
+        BOOL ok = GetTextExtentExPointW(dc_, p, len, avail, &fit, nullptr, &sz);
+        SelectObject(dc_, old);
+        if (!ok || fit < 0) return 0;
+        if (fit > len) fit = len;
+        if (fit > 0 && fit < len && (p[fit - 1] & 0xFC00) == 0xD800 && (p[fit] & 0xFC00) == 0xDC00)
+            --fit;
+        return fit;
+    }
+    // 一次 GetTextExtentExPointW 取出整行每个 UTF-16 单元的前缀宽度，
+    // 再在内存里按 avail 切行：长日志历史按新宽度重新折行只需每行一次 GDI 调用。
+    std::vector<std::wstring> wrap_text(const std::wstring& s, int avail, HFONT f) {
+        std::vector<std::wstring> rows;
+        if (s.empty() || avail <= 0) return rows;
+        const int n = (int)s.size();
+        HGDIOBJ old = SelectObject(dc_, f);
+        std::vector<int> dx((size_t)n, 0);
+        int fit = 0;
+        SIZE total{ 0, 0 };
+        BOOL ok = GetTextExtentExPointW(dc_, s.c_str(), n, 0x10000000, &fit, dx.data(), &total);
+        SelectObject(dc_, old);
+        if (!ok || fit < n) {
+            // 极端情况退回逐行量宽
+            size_t pos = 0;
+            while (pos < s.size()) {
+                int rem = (int)(s.size() - pos);
+                int k = text_fit_chars(s.c_str() + pos, rem, avail, f);
+                if (k <= 0) {
+                    k = 1;
+                    if (pos + 1 < s.size() && (s[pos] & 0xFC00) == 0xD800 &&
+                        (s[pos + 1] & 0xFC00) == 0xDC00) k = 2;
+                }
+                rows.push_back(s.substr(pos, (size_t)k));
+                pos += (size_t)k;
+            }
+            return rows;
+        }
+        if (total.cx <= avail) {
+            rows.push_back(s);
+            return rows;
+        }
+        int line_start = 0;
+        while (line_start < n) {
+            int base = line_start > 0 ? dx[(size_t)line_start - 1] : 0;
+            int lo = line_start, hi = n - 1, best = line_start - 1;
+            while (lo <= hi) {
+                int mid = lo + (hi - lo) / 2;
+                if (dx[(size_t)mid] - base <= avail) { best = mid; lo = mid + 1; }
+                else hi = mid - 1;
+            }
+            int end = best + 1;
+            if (end <= line_start) {
+                end = line_start + 1;
+                if (end < n && (s[line_start] & 0xFC00) == 0xD800 && (s[end] & 0xFC00) == 0xDC00)
+                    ++end;
+            } else if (end < n && (s[end - 1] & 0xFC00) == 0xD800 && (s[end] & 0xFC00) == 0xDC00) {
+                --end;
+                if (end <= line_start) {
+                    end = line_start + 1;
+                    if (end < n && (s[line_start] & 0xFC00) == 0xD800 && (s[end] & 0xFC00) == 0xDC00)
+                        ++end;
+                }
+            }
+            rows.push_back(s.substr((size_t)line_start, (size_t)(end - line_start)));
+            line_start = end;
+        }
+        return rows;
     }
     void text(int x, int y, const std::wstring& s, COLORREF c, HFONT f) {
         RECT rc = clip_;
@@ -1879,6 +1962,7 @@ private:
     std::string focus_;
     // r32：数字输入框（number_input）的编辑缓冲，按控件 id 键控。
     // 聚焦期间以缓冲为权威（可清空/可插改），未聚焦时由真实值回填。
+    std::map<COLORREF, HBRUSH> solid_brushes_;
     std::map<std::string, std::string> num_edit_;
     struct TextEdit {
         std::string value;

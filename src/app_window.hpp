@@ -37,7 +37,7 @@ struct TaskUiState {
 
 class MaaHubWindow {
 public:
-    MaaHubWindow(HINSTANCE hInst, mj::Value config, bool offscreen = false);
+    MaaHubWindow(HINSTANCE hInst, mj::Value config, bool offscreen = false, bool no_backend = false);
     ~MaaHubWindow();
 
     bool create();
@@ -49,6 +49,8 @@ public:
         return hub_->executor_catalog(id, ttl);
     }
     void debug_refresh_snapshot() { refresh_snapshot(); }
+    void debug_refresh_snapshot_fast() { refresh_snapshot_fast(); }
+    void debug_set_page(const std::string& page) { page_ = page; }
     void debug_select_task(const std::string& task, const std::string& exec_id = "");
     void debug_select_exec(const std::string& exec_id);
     void debug_show_advanced() { advanced_view_ = true; }
@@ -65,6 +67,9 @@ public:
     static std::string task_type_name(const std::string& key);
     std::vector<std::string> debug_task_keys(const std::string& id);
     void debug_duplicate_task(const std::string& id, const std::string& key);
+    // 离屏缩放性能基准：预置日志历史，模拟尺寸拖动与结束后的完整重绘
+    void debug_seed_logs(int count);
+    std::string debug_resize_bench(int steps = 48);
     // 离屏画布尺寸（真实窗口客户区为 800x600；不设置就按这个值建）
     void debug_set_client_size(int w, int h) { dump_w_ = w; dump_h_ = h; }
     // 离屏渲染专用：注入一条假的更新检查结果，用于核对「更新检查」面板的排版
@@ -79,6 +84,7 @@ private:
     static LRESULT CALLBACK wnd_proc(HWND, UINT, WPARAM, LPARAM);
     LRESULT handle_msg(HWND, UINT, WPARAM, LPARAM);
     void on_paint(HDC dc, RECT client);
+    void paint_client(HDC target, RECT rc);
 
     // 页面
     // 原生标题栏：窗口标题对齐官方 UpdateWindowTitle（实例名 + 连接地址）
@@ -421,7 +427,8 @@ private:
     HWND hwnd_ = nullptr;
     std::unique_ptr<Hub> hub_;
     mj::Value config_;
-    bool offscreen_ = false;   // 离屏模式：窗口永不显示（仅测试/渲染用）
+    bool offscreen_ = false;    // 离屏模式：窗口永不显示（仅测试/渲染用）
+    bool no_backend_ = false;   // 离屏基准：不启动后台 worker 与刷新定时器
     int dump_w_ = 0, dump_h_ = 0;   // 离屏客户区尺寸，0 = 用真实窗口的 800x600
 
     int topbar_h_ = 36;   // 官方 TabItem 高度约 30，加内边距
@@ -434,6 +441,12 @@ private:
     HGDIOBJ mem_old_bmp_ = nullptr;
     void* mem_bits_ = nullptr;
     SIZE mem_size_{ 0, 0 };
+    bool in_size_move_ = false;     // 交互式移动/缩放模态循环中（WM_ENTERSIZEMOVE）
+    bool move_sized_ = false;       // 本轮交互循环内已发生 WM_SIZE
+    uint64_t full_paints_ = 0;
+    uint64_t preview_paints_ = 0;
+    uint64_t log_layout_rebuilds_ = 0;
+    uint64_t log_wrap_rebuilds_ = 0;
     uint64_t last_move_paint_ms_ = 0;
     std::function<void()> deferred_ui_;
 
@@ -540,14 +553,18 @@ private:
     // 日志列行缓存：格式化与折行只对新增事件做一次，避免每帧重解析/重量宽。
     // 仅 UI 线程读写（log_history_ 本身仍由 log_mtx_ 保护）。
     struct LogRow { std::wstring time, text; COLORREF col = 0; int height = 26; };
+    struct LogBaseRow { std::wstring time, text; COLORREF col = 0; };
     struct LogRowsCache {
-        bool valid = false;
+        bool valid = false;        // 格式化基行对主题/清空时间戳有效
+        bool rows_valid = false;   // 折行结果对 maxw 有效
         int maxw = -1;
         COLORREF theme_bg = 0;
         int64_t cleared_ts = 0;
         size_t processed = 0;      // 已处理的历史事件条数
+        size_t wrapped_base = 0;   // rows 已覆盖的 base 行数
         std::string last_id;       // 第 processed 条事件的 id，用于确认前缀未变
-        std::vector<LogRow> rows;
+        std::vector<LogBaseRow> base;   // 与窗口宽度无关的格式化结果
+        std::vector<LogRow> rows;       // 按当前 maxw 折行后的可见行
     };
     std::map<std::string, LogRowsCache> log_rows_cache_;
     // 右键「等待并停止」：等到本次 StageDrops 或 10 分钟上限。

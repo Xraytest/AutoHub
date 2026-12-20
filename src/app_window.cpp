@@ -13,6 +13,7 @@
 #include <sstream>
 #include <cmath>
 #include <ctime>
+#include <chrono>
 #include <gdiplus.h>
 #pragma comment(lib, "gdiplus.lib")   // 预览帧 PNG 解码
 
@@ -240,8 +241,8 @@ static uint32_t crc32_calc(const uint8_t* d, size_t n) {
     return c ^ 0xFFFFFFFFu;
 }
 
-MaaHubWindow::MaaHubWindow(HINSTANCE hInst, mj::Value config, bool offscreen)
-    : hInst_(hInst), config_(std::move(config)), offscreen_(offscreen) {
+MaaHubWindow::MaaHubWindow(HINSTANCE hInst, mj::Value config, bool offscreen, bool no_backend)
+    : hInst_(hInst), config_(std::move(config)), offscreen_(offscreen), no_backend_(no_backend) {
     hub_ = std::make_unique<Hub>(config_);
     load_task_list();
     load_task_checks();
@@ -387,10 +388,11 @@ bool MaaHubWindow::create() {
         }
     }
     UpdateWindow(hwnd_);
-    SetTimer(hwnd_, TIMER_REFRESH, 250, nullptr);
-
-    running_ = true;
-    backend_ = std::thread([this] { backend_loop(); });
+    if (!no_backend_) {
+        SetTimer(hwnd_, TIMER_REFRESH, 250, nullptr);
+        running_ = true;
+        backend_ = std::thread([this] { backend_loop(); });
+    }
     return true;
 }
 
@@ -881,7 +883,26 @@ LRESULT MaaHubWindow::handle_msg(HWND hwnd, UINT m, WPARAM wp, LPARAM lp) {
         InvalidateRect(hwnd_, nullptr, FALSE);
         return 0;
     }
+    case WM_ENTERSIZEMOVE:
+        in_size_move_ = true;
+        move_sized_ = false;
+        return 0;
+    case WM_EXITSIZEMOVE:
+        in_size_move_ = false;
+        move_sized_ = false;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    case WM_CANCELMODE:
+        // 模态缩放循环被取消时兜底退出预览态，避免永久停在旧帧
+        if (in_size_move_ || move_sized_) {
+            in_size_move_ = false;
+            move_sized_ = false;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return DefWindowProcW(hwnd, m, wp, lp);
     case WM_SIZE:
+        if (wp == SIZE_MINIMIZED) return 0;
+        if (in_size_move_) move_sized_ = true;
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     case WM_PAINT: {
@@ -889,34 +910,7 @@ LRESULT MaaHubWindow::handle_msg(HWND hwnd, UINT m, WPARAM wp, LPARAM lp) {
         HDC dc = BeginPaint(hwnd, &ps);
         RECT rc;
         GetClientRect(hwnd, &rc);
-        if (rc.right <= 0 || rc.bottom <= 0) {
-            EndPaint(hwnd, &ps);
-            return 0;
-        }
-        if (!mem_dc_ || mem_size_.cx != rc.right || mem_size_.cy != rc.bottom) {
-            if (mem_dc_) {
-                if (mem_old_bmp_) { SelectObject(mem_dc_, mem_old_bmp_); mem_old_bmp_ = nullptr; }
-                if (mem_bmp_) { DeleteObject(mem_bmp_); mem_bmp_ = nullptr; }
-                DeleteDC(mem_dc_);
-                mem_dc_ = nullptr;
-            }
-            HDC screen = GetDC(hwnd);
-            mem_dc_ = CreateCompatibleDC(screen);
-            BITMAPINFO bi{};
-            bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-            bi.bmiHeader.biWidth = rc.right;
-            bi.bmiHeader.biHeight = -rc.bottom;
-            bi.bmiHeader.biPlanes = 1;
-            bi.bmiHeader.biBitCount = 32;
-            mem_bmp_ = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &mem_bits_, nullptr, 0);
-            ReleaseDC(hwnd, screen);
-            mem_old_bmp_ = SelectObject(mem_dc_, mem_bmp_);
-            mem_size_ = { rc.right, rc.bottom };
-        }
-        RECT logical_rc{ 0, 0, unscale_dpi(rc.right), unscale_dpi(rc.bottom) };
-        on_paint(mem_dc_, logical_rc);
-        SetMapMode(mem_dc_, MM_TEXT);
-        BitBlt(dc, 0, 0, rc.right, rc.bottom, mem_dc_, 0, 0, SRCCOPY);
+        paint_client(dc, rc);
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -1018,6 +1012,46 @@ LRESULT MaaHubWindow::handle_msg(HWND hwnd, UINT m, WPARAM wp, LPARAM lp) {
 void MaaHubWindow::defer_ui(std::function<void()> fn) {
     deferred_ui_ = std::move(fn);
     if (hwnd_) PostMessageW(hwnd_, WM_APP_DEFERRED, 0, 0);
+}
+
+void MaaHubWindow::paint_client(HDC target, RECT rc) {
+    if (rc.right <= 0 || rc.bottom <= 0) return;
+    // 交互式拖动缩放：复用上一帧完整渲染结果拉伸预览，不重建 DIB、不重排页面/日志；
+    // 松开鼠标（WM_EXITSIZEMOVE）后一次完整重绘。WM_SIZE 每次都重排日志历史会极卡。
+    if (in_size_move_ && move_sized_ && mem_dc_ && mem_bmp_ && mem_size_.cx > 0 && mem_size_.cy > 0) {
+        int save = SaveDC(target);
+        SetStretchBltMode(target, COLORONCOLOR);
+        BOOL drawn = StretchBlt(target, 0, 0, rc.right, rc.bottom,
+                                mem_dc_, 0, 0, mem_size_.cx, mem_size_.cy, SRCCOPY);
+        if (save) RestoreDC(target, save);
+        if (drawn) ++preview_paints_;
+        return;
+    }
+    if (!mem_dc_ || mem_size_.cx != rc.right || mem_size_.cy != rc.bottom) {
+        if (mem_dc_) {
+            if (mem_old_bmp_) { SelectObject(mem_dc_, mem_old_bmp_); mem_old_bmp_ = nullptr; }
+            if (mem_bmp_) { DeleteObject(mem_bmp_); mem_bmp_ = nullptr; }
+            DeleteDC(mem_dc_);
+            mem_dc_ = nullptr;
+        }
+        HDC screen = GetDC(hwnd_);
+        mem_dc_ = CreateCompatibleDC(screen);
+        BITMAPINFO bi{};
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = rc.right;
+        bi.bmiHeader.biHeight = -rc.bottom;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        mem_bmp_ = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &mem_bits_, nullptr, 0);
+        ReleaseDC(hwnd_, screen);
+        mem_old_bmp_ = SelectObject(mem_dc_, mem_bmp_);
+        mem_size_ = { rc.right, rc.bottom };
+    }
+    RECT logical_rc{ 0, 0, unscale_dpi(rc.right), unscale_dpi(rc.bottom) };
+    on_paint(mem_dc_, logical_rc);
+    SetMapMode(mem_dc_, MM_TEXT);
+    BitBlt(target, 0, 0, rc.right, rc.bottom, mem_dc_, 0, 0, SRCCOPY);
+    ++full_paints_;
 }
 
 void MaaHubWindow::on_paint(HDC dc, RECT client) {
@@ -2760,33 +2794,10 @@ void MaaHubWindow::draw_log_column(RECT area, const std::string& id, const std::
     // 先整串量宽，放得下（绝大多数行）一次 GDI 调用即可；放不下再二分找切点，
     // 避免原逐字 SelectObject/GetTextExtentPoint32W 在 2000 行历史上耗掉数百毫秒。
     auto wrap = [&](const std::wstring& s, int max_rows) {
-        std::vector<std::wstring> rows;
-        if (s.empty()) return rows;
-        // max_rows <= 0：不截断，完整显示（原生 Core 日志不省略事件内容）
-        if (gui_.text_size(s, gui_.font_small).cx <= maxw) {
-            rows.push_back(s);
-            return rows;
-        }
-        auto width = [&](size_t pos, size_t len) {
-            return gui_.text_size(s.substr(pos, len), gui_.font_small).cx;
-        };
-        size_t pos = 0;
-        while (pos < s.size()) {
-            size_t lo = pos + 1, hi = s.size(), best = pos;
-            while (lo <= hi) {
-                size_t mid = lo + (hi - lo) / 2;
-                if (width(pos, mid - pos) <= maxw) { best = mid; lo = mid + 1; }
-                else { if (mid == pos + 1) break; hi = mid - 1; }
-            }
-            // 原逐字算法：单字符超宽且当前行为空时仍把该字符放进一行。
-            if (best <= pos) best = pos + 1;
-            if (best >= s.size()) { rows.push_back(s.substr(pos)); break; }
-            if (max_rows > 0 && (int)rows.size() + 1 >= max_rows) {
-                rows.push_back(s.substr(pos, best - pos) + L"\u2026");
-                break;
-            }
-            rows.push_back(s.substr(pos, best - pos));
-            pos = best;
+        std::vector<std::wstring> rows = gui_.wrap_text(s, maxw, gui_.font_small);
+        if (max_rows > 0 && (int)rows.size() > max_rows) {
+            rows.resize((size_t)max_rows);
+            rows.back() = gui_.ellipsize(rows.back() + L"\u2026", maxw, gui_.font_small);
         }
         return rows;
     };
@@ -3150,7 +3161,7 @@ void MaaHubWindow::draw_log_column(RECT area, const std::string& id, const std::
 
     int64_t cleared_ts = is_maa ? maa_log_cleared_ts_[id] : 0;
 
-    auto build_row = [&](const mj::Value& e, LogRow& r) -> bool {
+    auto build_base_row = [&](const mj::Value& e, LogBaseRow& r) -> bool {
         int64_t ts = e.get_int("ts", 0);
         if (cleared_ts > 0 && ts > 0 && ts <= cleared_ts) return false;
         r.time = L"--:--:--";
@@ -3184,77 +3195,112 @@ void MaaHubWindow::draw_log_column(RECT area, const std::string& id, const std::
                   : (cat == "warning" || cat == "connection") ? gui_.theme.warn
                                                               : gui_.theme.text;
         }
-        std::vector<std::wstring> lines = wrap(r.text, 0);
+        return true;
+    };
+    auto wrap_row = [&](const LogBaseRow& b) -> LogRow {
+        LogRow r;
+        r.time = b.time;
+        r.col = b.col;
+        std::vector<std::wstring> lines = wrap(b.text, 0);
         r.height = 10 + 16 * (int)lines.size();
         if (r.height < 26) r.height = 26;
-        r.text.clear();
         for (auto& line : lines) {
             if (!r.text.empty()) r.text += L"\n";
             r.text += line;
         }
+        return r;
+    };
+    auto build_row = [&](const mj::Value& e, LogRow& r) -> bool {
+        LogBaseRow b;
+        if (!build_base_row(e, b)) return false;
+        r = wrap_row(b);
         return true;
     };
-    // 历史非空时复用行缓存（只格式化/折行新增事件）；窗口宽度、主题、清空时间戳
-    // 变化或历史被截断/清空时整段重建。首帧/离屏尚无历史时仍用快照事件回退。
+    // 历史非空时复用两级缓存：
+    //   1) base：解析/格式化结果，只与主题、清空时间戳、历史内容有关，与窗口宽度无关；
+    //   2) rows：按当前列宽折行后的行，宽度变化时只需从 base 折行，不再重解析 JSON。
+    // 锁内只复制新增事件，解析/折行在锁外进行，避免卡住后台日志并入。
     LogRowsCache& cache = log_rows_cache_[id];
     std::vector<LogRow> fallback_rows;
     const std::vector<LogRow>* rows = nullptr;
     bool from_history = false;
     {
-        std::lock_guard<std::mutex> lk(log_mtx_);
-        auto hit = log_history_.find(id);
-        const std::vector<mj::Value>* hist = hit != log_history_.end() ? &hit->second : nullptr;
-        const size_t n = hist ? hist->size() : 0;
-        const bool layout_ok = cache.valid && cache.maxw == maxw
-                            && cache.theme_bg == gui_.theme.bg && cache.cleared_ts == cleared_ts;
-        bool prefix_ok = layout_ok && n >= cache.processed;
-        if (prefix_ok && cache.processed > 0) {
-            prefix_ok = (*hist)[cache.processed - 1].get_str("id", "") == cache.last_id;
+        std::vector<mj::Value> pending;
+        bool rebuild = false;
+        {
+            std::lock_guard<std::mutex> lk(log_mtx_);
+            auto hit = log_history_.find(id);
+            const std::vector<mj::Value>* hist = hit != log_history_.end() ? &hit->second : nullptr;
+            const size_t n = hist ? hist->size() : 0;
+            bool base_ok = cache.valid && cache.theme_bg == gui_.theme.bg
+                        && cache.cleared_ts == cleared_ts;
+            bool prefix_ok = base_ok && n >= cache.processed;
+            if (prefix_ok && cache.processed > 0) {
+                prefix_ok = (*hist)[cache.processed - 1].get_str("id", "") == cache.last_id;
+            }
+            if (!prefix_ok) {
+                rebuild = true;
+                if (hist && n > 0) pending.assign(hist->begin(), hist->end());
+            } else if (n > cache.processed) {
+                pending.assign(hist->begin() + (ptrdiff_t)cache.processed, hist->end());
+            }
+            from_history = n > 0;
         }
-        if (!prefix_ok) {
+        if (rebuild) {
+            ++log_layout_rebuilds_;
             cache = LogRowsCache{};
             cache.valid = true;
-            cache.maxw = maxw;
             cache.theme_bg = gui_.theme.bg;
             cache.cleared_ts = cleared_ts;
-            if (hist && n > 0) {
-                cache.rows.reserve(n);
-                for (const auto& e : *hist) {
-                    LogRow r;
-                    if (build_row(e, r)) cache.rows.push_back(std::move(r));
+        }
+        if (!pending.empty()) {
+            size_t start_base = cache.base.size();
+            cache.base.reserve(cache.base.size() + pending.size());
+            for (const auto& e : pending) {
+                LogBaseRow b;
+                if (build_base_row(e, b)) cache.base.push_back(std::move(b));
+            }
+            cache.processed += pending.size();
+            cache.last_id = pending.back().get_str("id", "");
+            if (cache.rows_valid && cache.maxw == maxw) {
+                cache.rows.reserve(cache.rows.size() + (cache.base.size() - start_base));
+                for (size_t i = start_base; i < cache.base.size(); ++i)
+                    cache.rows.push_back(wrap_row(cache.base[i]));
+                cache.wrapped_base = cache.base.size();
+            } else {
+                cache.rows_valid = false;
+            }
+        } else if (rebuild) {
+            cache.rows_valid = false;
+        }
+        if (from_history) {
+            if (!cache.rows_valid || cache.maxw != maxw || cache.wrapped_base != cache.base.size()) {
+                ++log_wrap_rebuilds_;
+                cache.rows.clear();
+                cache.rows.reserve(cache.base.size());
+                for (const auto& b : cache.base) cache.rows.push_back(wrap_row(b));
+                cache.wrapped_base = cache.base.size();
+                cache.maxw = maxw;
+                cache.rows_valid = true;
+            }
+            rows = &cache.rows;
+        } else {
+            // 首帧/离屏渲染尚未并入历史时的回退。
+            std::vector<mj::Value> events;
+            {
+                std::lock_guard<std::mutex> lk(snap_mtx_);
+                if (auto* ev = snap_.find("events"); ev && ev->is_array()) {
+                    for (auto& e : ev->items())
+                        if (e.get_str("exec_id", "") == id) events.push_back(e);
                 }
-                cache.processed = n;
-                cache.last_id = hist->back().get_str("id", "");
             }
-        } else if (n > cache.processed) {
-            cache.rows.reserve(cache.rows.size() + (n - cache.processed));
-            for (size_t i = cache.processed; i < n; ++i) {
+            fallback_rows.reserve(events.size());
+            for (const auto& e : events) {
                 LogRow r;
-                if (build_row((*hist)[i], r)) cache.rows.push_back(std::move(r));
+                if (build_row(e, r)) fallback_rows.push_back(std::move(r));
             }
-            cache.processed = n;
-            cache.last_id = hist->back().get_str("id", "");
+            rows = &fallback_rows;
         }
-        from_history = n > 0;
-    }
-    if (from_history) {
-        rows = &cache.rows;
-    } else {
-        // 首帧/离屏渲染尚未并入历史时的回退。
-        std::vector<mj::Value> events;
-        {
-            std::lock_guard<std::mutex> lk(snap_mtx_);
-            if (auto* ev = snap_.find("events"); ev && ev->is_array()) {
-                for (auto& e : ev->items())
-                    if (e.get_str("exec_id", "") == id) events.push_back(e);
-            }
-        }
-        fallback_rows.reserve(events.size());
-        for (const auto& e : events) {
-            LogRow r;
-            if (build_row(e, r)) fallback_rows.push_back(std::move(r));
-        }
-        rows = &fallback_rows;
     }
     const std::vector<LogRow>& src = *rows;
     if (src.empty()) {
@@ -10177,6 +10223,132 @@ void MaaHubWindow::debug_select_task(const std::string& task, const std::string&
     ui.open = true;
     fprintf(stderr, "[render] selected exec=%s task=%s open=%d\n",
             selected_exec_.c_str(), task.c_str(), (int)ui.open);
+}
+
+void MaaHubWindow::debug_seed_logs(int count) {
+    if (selected_exec_.empty()) {
+        auto ids = hub_->executors();
+        if (!ids.empty()) selected_exec_ = ids[0].id;
+    }
+    if (selected_exec_.empty()) return;
+    std::vector<mj::Value> events;
+    events.reserve((size_t)count);
+    const std::string long_line =
+        "\u8fd9\u662f\u4e00\u6761\u7528\u4e8e\u6d4b\u8bd5\u7a97\u53e3\u7f29\u653e\u65e5\u5fd7\u533a\u6298\u884c"
+        "\u4e0e\u7f13\u5b58\u7684\u6a21\u62df\u4e8b\u4ef6\uff0c\u5305\u542b\u8f83\u957f\u7684\u4e2d\u6587\u4e0e Mixed payload "
+        "0123456789 abcdefghijklmnopqrstuvwxyz";
+    for (int i = 0; i < count; ++i) {
+        mj::Value e = mj::Value::object();
+        e.set("id", mj::Value("seed-log-" + std::to_string(i)));
+        e.set("ts", mj::Value((int64_t)(1700000000 + i)));
+        e.set("exec_id", mj::Value(selected_exec_));
+        e.set("category", mj::Value((i % 17 == 0) ? "warning" : "info"));
+        e.set("what", mj::Value(long_line + " #" + std::to_string(i)));
+        e.set("raw", mj::Value(long_line + " #" + std::to_string(i)));
+        e.set("task", mj::Value("Dungeon"));
+        events.push_back(std::move(e));
+    }
+    {
+        std::lock_guard<std::mutex> lk(log_mtx_);
+        log_history_[selected_exec_] = std::move(events);
+    }
+    log_rows_cache_.erase(selected_exec_);
+}
+
+std::string MaaHubWindow::debug_resize_bench(int steps) {
+    if (steps < 1) steps = 1;
+    refresh_snapshot_fast();
+    RECT client{};
+    if (hwnd_) GetClientRect(hwnd_, &client);
+    int W = (client.right - client.left) > 0 ? (client.right - client.left) : 800;
+    int H = (client.bottom - client.top) > 0 ? (client.bottom - client.top) : 600;
+    int maxW = W, maxH = H;
+    std::vector<std::pair<int, int>> sizes;
+    static const int kSizes[][2] = {
+        { 1400, 900 }, { 1500, 960 }, { 1600, 1000 }, { 1300, 840 },
+        { 1200, 760 }, { 1700, 1050 }, { 1000, 640 }, { 1800, 1100 },
+    };
+    for (int i = 0; i < steps; ++i) {
+        auto& s = kSizes[(size_t)(i % 8)];
+        sizes.push_back({ s[0], s[1] });
+        if (s[0] > maxW) maxW = s[0];
+        if (s[1] > maxH) maxH = s[1];
+    }
+    HDC screen = GetDC(nullptr);
+    HDC target = CreateCompatibleDC(screen);
+    HBITMAP bmp = CreateCompatibleBitmap(screen, maxW, maxH);
+    HGDIOBJ old_bmp = SelectObject(target, bmp);
+    ReleaseDC(nullptr, screen);
+
+    auto now_ms = [] { return std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now().time_since_epoch()).count(); };
+
+    uint64_t full_before = full_paints_;
+    uint64_t preview_before = preview_paints_;
+    uint64_t rebuild_before = log_layout_rebuilds_;
+    uint64_t wrap_before = log_wrap_rebuilds_;
+    double t0 = now_ms();
+    paint_client(target, RECT{ 0, 0, W, H });
+    double full_first_ms = now_ms() - t0;
+    uint64_t full_after_first = full_paints_;
+    uint64_t rebuild_first = log_layout_rebuilds_ - rebuild_before;
+    uint64_t wrap_first = log_wrap_rebuilds_ - wrap_before;
+
+    if (hwnd_) SendMessageW(hwnd_, WM_ENTERSIZEMOVE, 0, 0);
+    double preview_total = 0.0, preview_max = 0.0;
+    for (auto& s : sizes) {
+        if (hwnd_) {
+            SendMessageW(hwnd_, WM_SIZE, SIZE_RESTORED, MAKELPARAM(s.first, s.second));
+        }
+        double t = now_ms();
+        paint_client(target, RECT{ 0, 0, s.first, s.second });
+        double dt = now_ms() - t;
+        preview_total += dt;
+        if (dt > preview_max) preview_max = dt;
+    }
+    uint64_t full_during = full_paints_ - full_after_first;
+    uint64_t previews_during = preview_paints_ - preview_before;
+    uint64_t rebuilds_during = log_layout_rebuilds_ - rebuild_before - rebuild_first;
+    uint64_t wraps_during = log_wrap_rebuilds_ - wrap_before - wrap_first;
+    if (hwnd_) SendMessageW(hwnd_, WM_EXITSIZEMOVE, 0, 0);
+    int fw = sizes.back().first, fh = sizes.back().second;
+    uint64_t full_before_final = full_paints_;
+    t0 = now_ms();
+    paint_client(target, RECT{ 0, 0, fw, fh });
+    double full_after_ms = now_ms() - t0;
+    uint64_t full_final = full_paints_ - full_before_final;
+    uint64_t rebuild_final = log_layout_rebuilds_ - rebuild_before - rebuild_first - rebuilds_during;
+    uint64_t wrap_final = log_wrap_rebuilds_ - wrap_before - wrap_first - wraps_during;
+
+    SelectObject(target, old_bmp);
+    DeleteObject(bmp);
+    DeleteDC(target);
+
+    mj::Value out = mj::Value::object();
+    out.set("page", mj::Value(page_));
+    out.set("exec", mj::Value(selected_exec_));
+    out.set("steps", mj::Value((int64_t)steps));
+    out.set("width", mj::Value((int64_t)W));
+    out.set("height", mj::Value((int64_t)H));
+    out.set("final_width", mj::Value((int64_t)fw));
+    out.set("final_height", mj::Value((int64_t)fh));
+    out.set("full_first_ms", mj::Value(full_first_ms));
+    out.set("full_after_ms", mj::Value(full_after_ms));
+    out.set("preview_total_ms", mj::Value(preview_total));
+    out.set("preview_avg_ms", mj::Value(preview_total / (double)sizes.size()));
+    out.set("preview_max_ms", mj::Value(preview_max));
+    out.set("preview_frames", mj::Value((int64_t)previews_during));
+    out.set("full_frames_during", mj::Value((int64_t)full_during));
+    out.set("full_frames_final", mj::Value((int64_t)full_final));
+    out.set("log_rebuilds_first", mj::Value((int64_t)rebuild_first));
+    out.set("log_rebuilds_during", mj::Value((int64_t)rebuilds_during));
+    out.set("log_rebuilds_final", mj::Value((int64_t)rebuild_final));
+    out.set("log_wrap_first", mj::Value((int64_t)wrap_first));
+    out.set("log_wrap_during", mj::Value((int64_t)wraps_during));
+    out.set("log_wrap_final", mj::Value((int64_t)wrap_final));
+    out.set("full_paints_total", mj::Value((int64_t)(full_paints_ - full_before)));
+    (void)rebuild_final;
+    return mj::Value::dump(out);
 }
 
 // 测试用：强制打开任务右键菜单
