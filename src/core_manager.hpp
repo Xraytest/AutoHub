@@ -627,7 +627,7 @@ public:
             ? "MaaAssistantArknights/MaaAssistantArknights"
             : (kind == "maaend" ? "MaaEnd/MaaEnd" : "LmeSzinc/StarRailCopilot");
         std::string cdk = settings ? settings->mirrorchyan_cdk : "";
-        std::string ver_type = settings ? settings->update_version_type : "stable";
+        std::string ver_type = settings ? settings->update_channel_for(kind) : "stable";
         std::string src_pref = settings ? settings->update_source : "auto";
         std::string gh_token = settings ? settings->github_token : "";
 

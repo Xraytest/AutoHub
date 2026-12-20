@@ -8599,10 +8599,48 @@ void MaaHubWindow::page_cores(RECT content) {
             post_action([this, k] { action_check_update(k); }, "检查更新");
         }
 
-        // r28：「自动更新」开关 —— 读 live 设置渲染，变更当帧即落盘（线程安全 store.update）
         AppSettings live = hub_->app_settings();
-        bool auto_on = (std::string(kind_str) == "maa") ? live.update_auto_maa
-                                                        : live.update_auto_maaend;
+        const std::string kind_key = kind_str;
+        const std::vector<std::string> chans = kind_key == "maa"
+            ? std::vector<std::string>{ "stable", "beta", "nightly" }
+            : std::vector<std::string>{ "stable", "beta" };
+        const std::vector<std::wstring> ch_labels = kind_key == "maa"
+            ? std::vector<std::wstring>{ L"正式版", L"测试版", L"Nightly" }
+            : std::vector<std::wstring>{ L"正式版", L"测试版" };
+        const std::string cur_ch = live.update_channel_for(kind_key);
+        int cur_ch_idx = 0;
+        for (size_t i = 0; i < chans.size(); ++i) {
+            if (chans[i] == cur_ch) { cur_ch_idx = (int)i; break; }
+        }
+        gui_.text(card.right - 542, card.top + 15, L"更新通道", gui_.theme.dim, gui_.font_small);
+        int ch_hit = gui_.option_strip((std::string("core-channel-") + kind_str).c_str(),
+                                       { card.right - 484, card.top + 10, card.right - 278, card.top + 34 },
+                                       ch_labels, cur_ch_idx);
+        if (ch_hit >= 0 && ch_hit != cur_ch_idx && ch_hit < (int)chans.size()) {
+            const std::string nv = chans[(size_t)ch_hit];
+            const bool ok = hub_->settings().update([&](AppSettings& s) {
+                if (kind_key == "maa") s.update_channel_maa = nv;
+                else s.update_channel_maaend = nv;
+            });
+            if (ok) {
+                {
+                    std::lock_guard<std::mutex> lk(upd_mtx_);
+                    update_infos_.erase(kind_key);
+                    update_info_ = UpdateInfo{};
+                }
+                startup_checked_ = false;
+            }
+            const std::wstring ch_label = ch_hit == 0 ? L"正式版"
+                                       : ch_hit == 1 ? L"测试版" : L"Nightly";
+            set_notice(ok ? ((kind_key == "maa" ? std::string("MAA") : std::string("MaaEnd"))
+                             + " 更新通道已切换为 " + util::wide_to_utf8(ch_label))
+                          : "设置保存失败：无法写入 settings.json");
+            if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+
+        // r28：「自动更新」开关 —— 读 live 设置渲染，变更当帧即落盘（线程安全 store.update）
+        bool auto_on = (kind_key == "maa") ? live.update_auto_maa
+                                           : live.update_auto_maaend;
         CheckState acs = auto_on ? CheckState::On : CheckState::Off;
         RECT aub{ card.right - 268, card.top + 10, card.right - 114, card.top + 34 };
         gui_.checkbox3((std::string("core-auto-") + kind_str).c_str(), aub, L"自动更新", acs);
@@ -10689,12 +10727,8 @@ void MaaHubWindow::backend_loop() {
                     }
                     if (should_conn) {
                         last_auto_conn_[cid] = now;
-                        HWND fg = GetForegroundWindow();
                         apply_startup_connect(cid);
                         hub_->connect_executor(cid);
-                        if (fg == hwnd_ && GetForegroundWindow() != hwnd_) {
-                            SetForegroundWindow(hwnd_);
-                        }
                         refresh_snapshot();
                     }
                 }
@@ -11646,7 +11680,7 @@ void MaaHubWindow::page_settings(RECT content) {
             *u.val = (st == CheckState::On);
             y += 28;
         }
-        gui_.text(content.left, y + 4, L"\u66f4\u65b0\u6e20\u9053", gui_.theme.dim, gui_.font_small);
+        gui_.text(content.left, y + 4, L"\u9ed8\u8ba4\u66f4\u65b0\u6e20\u9053", gui_.theme.dim, gui_.font_small);
         int ch_hit = gui_.option_strip("set-upd-channel", { content.left + FORM_LBL, y, content.left + FORM_LBL + 300, y + 26 },
                                        { L"\u6b63\u5f0f\u7248", L"\u6d4b\u8bd5\u7248", L"Nightly" }, set_upd_channel_);
         if (ch_hit >= 0) set_upd_channel_ = ch_hit;
@@ -11661,6 +11695,7 @@ void MaaHubWindow::page_settings(RECT content) {
                         set_gh_token_, L"ghp_...\uff08\u53ef\u9009\uff0c\u63d0\u9ad8 API \u9650\u989d\uff09", 0, true);
         y += 36;
         note(L"\u66f4\u65b0\u94fe\u8def\uff1a\u68c0\u67e5 \u2192 \u4e0b\u8f7d \u2192 sha256 \u6821\u9a8c \u2192 \u89e3\u5305 \u2192 \u767b\u8bb0 \u2192 \u8bbe\u4e3a\u9ed8\u8ba4\u6838\u5fc3\u3002");
+        note(L"\u6838\u5fc3\u7ba1\u7406\u9875\u53ef\u4e3a MAA / MaaEnd \u5355\u72ec\u9009\u62e9\u66f4\u65b0\u901a\u9053\uff1bSRC \u4ec5\u6b63\u5f0f\u7248\u3002");
     }
 
 
@@ -11835,6 +11870,17 @@ void MaaHubWindow::action_save_settings() {
             hub_->reload_llm_config();
             const bool maa_changed = prev.inference_maa != inf_maa;
             const bool end_changed = prev.inference_maaend != inf_maaend;
+            const std::string new_chan = upd_channel == 1 ? "beta"
+                                       : upd_channel == 2 ? "nightly" : "stable";
+            if (prev.update_version_type != new_chan) {
+                {
+                    std::lock_guard<std::mutex> lk(upd_mtx_);
+                    update_infos_.erase("maa");
+                    update_infos_.erase("maaend");
+                    update_info_ = UpdateInfo{};
+                }
+                startup_checked_ = false;
+            }
             if (maa_changed) hub_->apply_inference_backend("maa");
             if (end_changed) hub_->apply_inference_backend("maaend");
             set_notice(maa_changed || end_changed ? "设置已保存，推理后端已应用"

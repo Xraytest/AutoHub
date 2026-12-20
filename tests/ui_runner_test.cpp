@@ -595,10 +595,53 @@ int main() {
         assert(l.update_auto_maaend == false);
         assert(l.update_auto_src == false);
         assert(l.update_check_on_start == true);
+        assert(l.update_channel_maa.empty());
+        assert(l.update_channel_maaend.empty());
         assert(hub::CoreManager::extract_src_version("StarRailCopilot 0.5.8") == "0.5.8");
         assert(hub::CoreManager::extract_src_version("StarRailCopilot_0.5.8_fullcn.7z") == "0.5.8");
         assert(hub::CoreManager::extract_src_version("v2026.10.31") == "2026.10.31");
         assert(hub::CoreManager::extract_src_version("no version").empty());
+    }
+
+    // 11b. 按核心更新通道：未单独设置时继承默认；MaaEnd 仅正式/测试；SRC 恒正式
+    {
+        hub::AppSettings cs;
+        assert(cs.update_channel_for("maa") == "stable");
+        assert(cs.update_channel_for("maaend") == "stable");
+        assert(cs.update_channel_for("src") == "stable");
+        cs.update_version_type = "beta";
+        assert(cs.update_channel_for("maa") == "beta");
+        assert(cs.update_channel_for("maaend") == "beta");
+        assert(cs.update_channel_for("src") == "stable");
+        cs.update_channel_maa = "nightly";
+        cs.update_channel_maaend = "stable";
+        assert(cs.update_channel_for("maa") == "nightly");
+        assert(cs.update_channel_for("maaend") == "stable");
+        cs.update_version_type = "nightly";
+        cs.update_channel_maa.clear();
+        cs.update_channel_maaend.clear();
+        assert(cs.update_channel_for("maa") == "nightly");
+        assert(cs.update_channel_for("maaend") == "beta");
+        assert(cs.update_channel_for("src") == "stable");
+        cs.update_channel_maa = "beta";
+        cs.update_channel_maaend = "stable";
+        hub::AppSettings cr = hub::AppSettings::from_json(cs.to_json());
+        assert(cr.update_channel_maa == "beta");
+        assert(cr.update_channel_maaend == "stable");
+        hub::AppSettings bad;
+        bad.update_channel_maa = "bogus";
+        bad.update_channel_maaend = "nightly";
+        assert(bad.update_channel_for("maa") == "stable");
+        assert(bad.update_channel_for("maaend") == "beta");
+        mj::Value lg = mj::Value::object();
+        mj::Value lsu = mj::Value::object();
+        lsu.set("update_version_type", mj::Value("beta"));
+        lg.set("startup_update", std::move(lsu));
+        hub::AppSettings la = hub::AppSettings::from_json(lg);
+        assert(la.update_channel_maa.empty() && la.update_channel_maaend.empty());
+        assert(la.update_channel_for("maa") == "beta");
+        assert(la.update_channel_for("maaend") == "beta");
+        assert(la.update_channel_for("src") == "stable");
     }
 
     // 12. 任务副本键：UI/持久化使用实例键，核心排序与执行使用基础类型。

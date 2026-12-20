@@ -37,7 +37,9 @@ struct AppSettings {
     bool update_auto_maa = false;           // MAA 核心自动更新
     bool update_auto_maaend = false;        // MaaEnd 核心自动更新
     bool update_auto_src = false;           // StarRailCopilot 核心自动更新
-    std::string update_version_type = "stable";  // 更新渠道：stable | beta | nightly
+    std::string update_version_type = "stable";  // 默认更新渠道（未单独设置的核心）：stable | beta | nightly
+    std::string update_channel_maa;               // MAA 更新渠道：空=沿用默认；stable | beta | nightly
+    std::string update_channel_maaend;            // MaaEnd 更新渠道：空=沿用默认；stable | beta
     std::string update_source = "auto";          // 更新源：auto | github | mirrorchyan
     std::string github_token;                    // GitHub API Token（提高限额）
     // 界面主题（官方 GuiSettings）：light | dark | system
@@ -61,6 +63,27 @@ struct AppSettings {
     static std::string normalize_inference_backend(const std::string& v) {
         if (v == "cpu" || v == "directml" || v == "webgpu") return v;
         return "auto";
+    }
+
+    static std::string normalize_update_channel(const std::string& v) {
+        if (v == "beta" || v == "nightly") return v;
+        return "stable";
+    }
+
+    // 按核心类型解析生效更新渠道。MAA 支持 stable/beta/nightly；MaaEnd 只有
+    // stable/beta（nightly 视为预发布测试版）；SRC 上游只有正式版。
+    std::string update_channel_for(const std::string& kind) const {
+        if (kind == "src") return "stable";
+        if (kind == "maa") {
+            return normalize_update_channel(
+                update_channel_maa.empty() ? update_version_type : update_channel_maa);
+        }
+        if (kind == "maaend") {
+            std::string ch = normalize_update_channel(
+                update_channel_maaend.empty() ? update_version_type : update_channel_maaend);
+            return ch == "nightly" ? "beta" : ch;
+        }
+        return normalize_update_channel(update_version_type);
     }
 
     mj::Value to_json() const {
@@ -92,6 +115,8 @@ struct AppSettings {
         st.set("update_auto_maaend", update_auto_maaend);
         st.set("update_auto_src", update_auto_src);
         st.set("update_version_type", update_version_type);
+        st.set("update_channel_maa", update_channel_maa);
+        st.set("update_channel_maaend", update_channel_maaend);
         st.set("update_source", update_source);
         st.set("github_token", github_token);
         v.set("startup_update", std::move(st));
@@ -143,6 +168,11 @@ struct AppSettings {
             s.update_auto_maaend = su->get_bool("update_auto_maaend", false);
             s.update_auto_src = su->get_bool("update_auto_src", false);
             s.update_version_type = su->get_str("update_version_type", "stable");
+            std::string cm = su->get_str("update_channel_maa", "");
+            std::string ce = su->get_str("update_channel_maaend", "");
+            s.update_channel_maa = cm.empty() ? "" : normalize_update_channel(cm);
+            s.update_channel_maaend = ce.empty() ? "" : normalize_update_channel(ce);
+            if (s.update_channel_maaend == "nightly") s.update_channel_maaend = "beta";
             s.update_source = su->get_str("update_source", "auto");
             s.github_token = su->get_str("github_token", "");
         }
