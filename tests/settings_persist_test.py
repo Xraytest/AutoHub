@@ -13,11 +13,13 @@ CASES = [
     {"auto_start": True, "start_minimized": True, "start_run": False,
      "update_check_on_start": False, "update_auto_download": True,
      "update_auto_install": False,
-     "update_auto_maa": False, "update_auto_maaend": True, "update_auto_src": True},
+     "update_auto_maa": False, "update_auto_maaend": True, "update_auto_src": True,
+     "update_channel_maa": "nightly", "update_channel_maaend": "beta"},
     {"auto_start": False, "start_minimized": False, "start_run": True,
      "update_check_on_start": True, "update_auto_download": False,
      "update_auto_install": True,
-     "update_auto_maa": True, "update_auto_maaend": False, "update_auto_src": False},
+     "update_auto_maa": True, "update_auto_maaend": False, "update_auto_src": False,
+     "update_channel_maa": "beta", "update_channel_maaend": "stable"},
 ]
 
 # 定时页布局样式（ui.sched_layout）：缺省/非法值回退双列，用户选择原样回读
@@ -107,7 +109,7 @@ def run_layout_case(i, ui, expected, exe, state):
     return ok
 
 
-def run_case(i, su, exe, state):
+def run_case(i, su, exe, state, expect=None):
     data = {
         "proxy": {"mode": "none", "host": "127.0.0.1", "port": 7890,
                   "user": "", "pass": ""},
@@ -135,14 +137,20 @@ def run_case(i, su, exe, state):
         print(f"  用例 {i}: FAIL（JSON 解析失败: {e}）")
         return False
 
-    ok = all(got.get(k) == v for k, v in su.items())
+    exp = expect if expect is not None else su
+    ok = all(got.get(k) == v for k, v in exp.items())
     print(f"  用例 {i}: {'PASS' if ok else 'FAIL'}")
     if not ok:
-        for k, v in su.items():
+        for k, v in exp.items():
             g = got.get(k)
             if g != v:
                 print(f"    {k}: 期望 {v} 实际 {g}")
     return ok
+
+
+def run_channel_default_case(exe, state):
+    su = {"update_channel_maa": "", "update_channel_maaend": ""}
+    return run_case("渠道缺省", su, exe, state, expect=su)
 
 
 def main():
@@ -159,6 +167,11 @@ def main():
         shutil.copyfile(source, exe)
         state = sandbox / "MaaHubData" / "state" / "settings.json"
         results = [run_case(i, su, exe, state) for i, su in enumerate(CASES, 1)]
+        results.append(run_channel_default_case(exe, state))
+        results.append(run_case(
+            "渠道非法值", {"update_channel_maa": "bogus", "update_channel_maaend": "nightly"},
+            exe, state,
+            expect={"update_channel_maa": "stable", "update_channel_maaend": "beta"}))
         results += [run_layout_case(i, ui, exp, exe, state)
                     for i, (ui, exp) in enumerate(LAYOUT_CASES, 1)]
         results += [run_inference_case(i, inf, exp, exe, state)
