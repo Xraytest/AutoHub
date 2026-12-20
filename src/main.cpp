@@ -1423,6 +1423,8 @@ std::string open_preview_id; // --emu-preview <id>：启动后直接打开该实
             win.debug_set_update_info(ui);
         }
         if (!apply_preset.empty()) win.debug_apply_end_preset(apply_preset);
+        if (page == "planner-attr") { page = "planner"; win.debug_set_prts_sub(1); }
+        else if (page == "planner-stage") { page = "planner"; win.debug_set_prts_sub(2); }
         if (!dump_exec.empty() && !dump_task.empty()) win.debug_select_task(dump_task, dump_exec);
         else if (!dump_task.empty()) win.debug_select_task(dump_task);
         else if (!dump_exec.empty()) win.debug_select_exec(dump_exec);

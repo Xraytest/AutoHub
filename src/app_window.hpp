@@ -51,6 +51,7 @@ public:
     void debug_refresh_snapshot() { refresh_snapshot(); }
     void debug_refresh_snapshot_fast() { refresh_snapshot_fast(); }
     void debug_set_page(const std::string& page) { page_ = page; }
+    void debug_set_prts_sub(int sub) { prts_sub_ = sub; prts_attr_new_ = false; }
     void debug_select_task(const std::string& task, const std::string& exec_id = "");
     void debug_select_exec(const std::string& exec_id);
     void debug_show_advanced() { advanced_view_ = true; }
@@ -349,7 +350,10 @@ private:
     void start_emu_preview(const std::string& id);
     void stop_emu_preview();
     bool emu_preview_active() const { return !emu_preview_id_.empty(); }
-    void page_planner(RECT content);
+    void page_prts(RECT content);
+    void draw_prts_planner(RECT content);
+    void draw_prts_attrs(RECT content);
+    void draw_prts_stage_research(RECT content);
     void page_events(RECT content);
     void page_settings(RECT content);
 
@@ -612,6 +616,23 @@ private:
     int planner_sel_ = 0;
     std::string goal_ = "清理所有执行器的今日日常，理智/体力富余时继续刷关";
     std::string last_plan_json_;
+    // PRTS 子页面 / 全属性配置
+    int prts_sub_ = 0;
+    std::string prts_attr_sig_;
+    std::string prts_attr_report_;
+    std::string prts_attr_sel_;
+    std::string prts_attr_buf_id_;
+    std::string prts_attr_label_, prts_attr_identifier_, prts_attr_notes_;
+    int prts_attr_game_ = 0;      // 0=MAA 1=MaaEnd
+    int prts_attr_server_ = 0;
+    int prts_attr_match_ = 0;
+    bool prts_attr_enabled_ = true;
+    bool prts_attr_new_ = false;
+    std::string prts_new_label_, prts_new_identifier_, prts_new_notes_;
+    int prts_new_game_ = 0, prts_new_server_ = 0, prts_new_match_ = 0;
+    std::string prts_stage_input_;
+    int prts_stage_kind_ = 0;
+    std::wstring prts_stage_notice_;
     // 核心
     std::string core_msg_;
     std::mutex msg_mtx_;   // 保护 core_msg_：backend/post_action 线程写，UI 绘制线程读

@@ -521,6 +521,7 @@ private:
     static const std::vector<SrcField>& task_fields(const std::string& task) {
         static const std::map<std::string, std::vector<SrcField>> table = {
             { "Dungeon", {
+                { "scheduler_enable", "Scheduler", "Enable", "Dungeon.Scheduler.Enable", "启用该功能" },
                 { "dungeon", "Dungeon", "Name", "Dungeon.Dungeon.Name", "副本名称" },
                 { "double_calyx", "Dungeon", "NameAtDoubleCalyx", "Dungeon.Dungeon.NameAtDoubleCalyx", "有双倍花活动时，选择副本" },
                 { "double_relic", "Dungeon", "NameAtDoubleRelic", "Dungeon.Dungeon.NameAtDoubleRelic", "有遗器活动时，选择副本" },
@@ -534,6 +535,7 @@ private:
                 { "fuel_reserve", "TrailblazePower", "FuelReserve", "Dungeon.TrailblazePower.FuelReserve", "保留 X 燃料" },
             } },
             { "Ornament", {
+                { "scheduler_enable", "Scheduler", "Enable", "Ornament.Scheduler.Enable", "启用该功能" },
                 { "dungeon", "Ornament", "Dungeon", "Ornament.Ornament.Dungeon", "副本名称" },
                 { "team", "Ornament", "Team40", "Ornament.Ornament.Team40", "打本队伍" },
                 { "use_immersifier", "Ornament", "UseImmersifier", "Ornament.Ornament.UseImmersifier", "使用沉浸器领取遗器" },
@@ -548,6 +550,7 @@ private:
                 { "fuel_reserve", "TrailblazePower", "FuelReserve", "Ornament.TrailblazePower.FuelReserve", "保留 X 燃料" },
             } },
             { "Assignment", {
+                { "scheduler_enable", "Scheduler", "Enable", "Assignment.Scheduler.Enable", "启用该功能" },
                 { "claim_all", "Assignment", "ClaimAll", "Assignment.Assignment.ClaimAll", "再次派遣先前委托" },
                 { "name_1", "Assignment", "Name_1", "Assignment.Assignment.Name_1", "第1个委托选择" },
                 { "name_2", "Assignment", "Name_2", "Assignment.Assignment.Name_2", "第2个委托选择" },
@@ -557,11 +560,13 @@ private:
                 { "event", "Assignment", "Event", "Assignment.Assignment.Event", "有活动时参加活动委托" },
             } },
             { "Freebies", {
+                { "scheduler_enable", "Scheduler", "Enable", "Freebies.Scheduler.Enable", "启用该功能" },
                 { "support_reward", "Freebies", "SupportReward", "Freebies.Freebies.SupportReward", "领取支援奖励" },
                 { "mail_reward", "Freebies", "MailReward", "Freebies.Freebies.MailReward", "领取邮件奖励" },
                 { "redemption_code", "Freebies", "RedemptionCode", "Freebies.Freebies.RedemptionCode", "领取前瞻兑换码" },
             } },
             { "Weekly", {
+                { "scheduler_enable", "Scheduler", "Enable", "Weekly.Scheduler.Enable", "启用该功能" },
                 { "weekly", "Weekly", "Name", "Weekly.Weekly.Name", "副本名称" },
                 { "team", "Weekly", "Team", "Weekly.Weekly.Team", "打本队伍" },
                 { "support_use", "DungeonSupport", "Use", "Weekly.DungeonSupport.Use", "使用支援" },
@@ -569,6 +574,7 @@ private:
                 { "support_replace", "DungeonSupport", "Replace", "Weekly.DungeonSupport.Replace", "支援角色替换位置" },
             } },
             { "Rogue", {
+                { "scheduler_enable", "Scheduler", "Enable", "Rogue.Scheduler.Enable", "启用该功能" },
                 { "world", "RogueWorld", "World", "Rogue.RogueWorld.World", "模拟宇宙关卡" },
                 { "path", "RogueWorld", "Path", "Rogue.RogueWorld.Path", "命途" },
                 { "bonus", "RogueWorld", "Bonus", "Rogue.RogueWorld.Bonus", "开拓祝福三选一" },
@@ -588,7 +594,20 @@ private:
                 { "team", "RogueWorld", "Team", "Rogue.RogueWorld.Team", "模拟宇宙队伍", true },
             } },
             { "Daemon", {
+                { "enable", "Daemon", "Enable", "Daemon.Daemon.Enable", "启用剧情连点器" },
                 { "aim_clicker", "Daemon", "AimClicker", "Daemon.Daemon.AimClicker", "点击被瞄准破坏物和敌人" },
+            } },
+            { "DailyQuest", {
+                { "scheduler_enable", "Scheduler", "Enable", "DailyQuest.Scheduler.Enable", "启用该功能" },
+            } },
+            { "BattlePass", {
+                { "scheduler_enable", "Scheduler", "Enable", "BattlePass.Scheduler.Enable", "启用该功能" },
+            } },
+            { "DataUpdate", {
+                { "scheduler_enable", "Scheduler", "Enable", "DataUpdate.Scheduler.Enable", "启用该功能" },
+            } },
+            { "Restart", {
+                { "scheduler_enable", "Scheduler", "Enable", "Restart.Scheduler.Enable", "启用该功能" },
             } },
             { "PlannerScan", {
                 { "result_add", "PlannerScan", "ResultAdd", "PlannerScan.PlannerScan.ResultAdd", "累加多次扫描结果" },

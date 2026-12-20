@@ -1112,7 +1112,7 @@ void MaaHubWindow::on_paint(HDC dc, RECT client) {
         else if (page_ == "executors") page_executors(content);
         else if (page_ == "cores") page_cores(content);
         else if (page_ == "emulators") page_emulators(content);
-        else if (page_ == "planner") page_planner(content);
+        else if (page_ == "planner") page_prts(content);
         else if (page_ == "events") page_events(content);
         else if (page_ == "settings") page_settings(content);
         else page_executor(content);
@@ -1282,7 +1282,7 @@ void MaaHubWindow::draw_top_tabs(RECT r) {
         else if (page_ == "executors") title = L"执行器管理";
         else if (page_ == "cores")     title = L"核心管理";
         else if (page_ == "emulators") title = L"模拟器管理";
-        else if (page_ == "planner")   title = L"智能规划";
+        else if (page_ == "planner")   title = L"PRTS";
         else if (page_ == "events")    title = L"事件日志";
         else if (page_ == "settings")  title = L"设置";
         if (*title) {
@@ -1352,7 +1352,7 @@ void MaaHubWindow::draw_left_rail(RECT r) {
         { "executors", L"执行器管理" },
         { "cores",     L"核心管理" },
         { "emulators", L"模拟器"   },
-        { "planner",   L"智能规划" },
+        { "planner",   L"PRTS" },
         { "events",    L"事件日志" },
         { "settings",  L"设置"     },
     };
@@ -9933,7 +9933,34 @@ void MaaHubWindow::emu_touch_end(int x, int y) {
 }
 
 // ================================================================ 规划页
-void MaaHubWindow::page_planner(RECT content) {
+void MaaHubWindow::page_prts(RECT content) {
+    std::vector<Account> accounts = hub_->accounts().list();
+    std::vector<ExecutorEntry> execs = hub_->executors();
+    std::string sig;
+    for (const auto& a : accounts) sig += mj::Value::dump(a.to_json());
+    for (const auto& e : execs) sig += e.id + "|" + e.kind + "|" + e.account_id + ";";
+    if (sig != prts_attr_sig_) {
+        prts_attr_sig_ = sig;
+        prts_attr_report_ = mj::Value::dump(hub_->apply_account_profiles());
+        panel_params_stale_ = true;
+    }
+    static const std::vector<std::wstring> subs = {
+        L"智能规划", L"全属性配置", L"关卡策略研究（预留）"
+    };
+    int clicked = gui_.option_strip("prts-sub",
+                                    { content.left, content.top, content.left + 480, content.top + 30 },
+                                    subs, prts_sub_, false, true);
+    if (clicked >= 0) {
+        prts_sub_ = clicked;
+        prts_attr_new_ = false;
+    }
+    RECT body{ content.left, content.top + 42, content.right, content.bottom };
+    if (prts_sub_ == 1) draw_prts_attrs(body);
+    else if (prts_sub_ == 2) draw_prts_stage_research(body);
+    else draw_prts_planner(body);
+}
+
+void MaaHubWindow::draw_prts_planner(RECT content) {
     mj::Value snap = snapshot_fields({ "plans" });
     RECT ir{ content.left, content.top, content.right - 348, content.top + 30 };
     gui_.text_input("goal-input", ir, goal_, L"输入目标，例如：清理所有执行器的今日日常");
@@ -10047,6 +10074,366 @@ void MaaHubWindow::page_planner(RECT content) {
         ry += row_h;
     }
     gui_.end_scroll();
+}
+
+void MaaHubWindow::draw_prts_attrs(RECT content) {
+    static const std::vector<std::string> kServers = {
+        "Official", "Bilibili", "txwy", "YoStarEN", "YoStarJP", "YoStarKR"
+    };
+    static const std::vector<std::wstring> kServerLabels = {
+        L"官服", L"B服", L"腾讯", L"YoStarEN", L"YoStarJP", L"YoStarKR"
+    };
+    static const std::vector<std::wstring> kGames = { L"MAA", L"MaaEnd" };
+    static const std::vector<std::wstring> kMatchLabels = {
+        L"手机号后四位", L"邮箱（完整匹配）"
+    };
+    std::vector<Account> accounts = hub_->accounts().list();
+    std::vector<ExecutorEntry> execs = hub_->executors();
+
+    int left_w = (std::min)(360, (int)(content.right - content.left) / 3);
+    RECT lp{ content.left, content.top, content.left + left_w, content.bottom };
+    gui_.panel(lp, L"👤 账号列表");
+    RECT newb{ lp.left + 12, lp.bottom - 40, lp.right - 12, lp.bottom - 10 };
+    const int row_h = 44;
+    int list_top = lp.top + 38;
+
+    bool sel_exists = false;
+    for (const auto& a : accounts) if (a.id == prts_attr_sel_) sel_exists = true;
+    if (!prts_attr_new_ && !accounts.empty() && !sel_exists) {
+        prts_attr_sel_ = accounts.front().id;
+        sel_exists = true;
+    }
+    if (!prts_attr_new_ && sel_exists && prts_attr_buf_id_ != prts_attr_sel_) {
+        for (const auto& a : accounts) {
+            if (a.id != prts_attr_sel_) continue;
+            prts_attr_label_ = a.label;
+            prts_attr_identifier_ = a.identifier;
+            prts_attr_notes_ = a.notes;
+            prts_attr_game_ = a.game == "maaend" ? 1 : 0;
+            prts_attr_server_ = 0;
+            for (int i = 0; i < (int)kServers.size(); ++i) {
+                if (kServers[i] == a.server) prts_attr_server_ = i;
+            }
+            prts_attr_match_ = a.match_mode == "Email" ? 1 : 0;
+            prts_attr_enabled_ = a.enabled;
+            prts_attr_buf_id_ = prts_attr_sel_;
+            break;
+        }
+    }
+
+    gui_.begin_scroll({ lp.left + 8, list_top, lp.right - 8, newb.top - 8 },
+                      (int)accounts.size() * row_h + 8, scroll_["prts-acc"]);
+    int ry = list_top + 4 - (int)scroll_["prts-acc"];
+    for (const auto& a : accounts) {
+        if (ry + row_h <= list_top || ry >= newb.top - 8) { ry += row_h; continue; }
+        RECT rr{ lp.left + 8, ry, lp.right - 8, ry + row_h - 4 };
+        bool sel = !prts_attr_new_ && a.id == prts_attr_sel_;
+        bool hov = gui_.hovered(rr);
+        if (sel) gui_.round_rect(rr, gui_.theme.primary_light, gui_.theme.primary, 4);
+        else if (hov) gui_.round_rect(rr, gui_.theme.hover, gui_.theme.border, 4);
+        std::wstring name = gui::widen(a.label.empty() ? a.id : a.label);
+        std::wstring sub = gui::widen(a.game.empty() ? "-" : a.game) + L" · " +
+                           gui::widen(a.identifier);
+        if (!a.enabled) sub += L" · 已停用";
+        gui_.text_clipped({ rr.left + 8, ry + 4, rr.right - 8, ry + 20 }, name,
+                          sel ? gui_.theme.accent_text : gui_.theme.text, gui_.font);
+        gui_.text_clipped({ rr.left + 8, ry + 21, rr.right - 8, ry + 37 }, sub,
+                          gui_.theme.dim, gui_.font_small);
+        if (hov && gui_.input().pressed) {
+            prts_attr_sel_ = a.id;
+            prts_attr_new_ = false;
+        }
+        ry += row_h;
+    }
+    gui_.end_scroll();
+    if (accounts.empty() && !prts_attr_new_) {
+        gui_.text(lp.left + 16, list_top + 10, L"暂无账号，点击下方新建", gui_.theme.dim, gui_.font_small);
+    }
+    if (gui_.button("prts-attr-new", newb, L"＋ 新建账号", 1)) {
+        prts_attr_new_ = true;
+        prts_new_label_.clear();
+        prts_new_identifier_.clear();
+        prts_new_notes_.clear();
+        prts_new_game_ = 0;
+        prts_new_server_ = 0;
+        prts_new_match_ = 0;
+    }
+
+    int x0 = lp.right + 12;
+    RECT ap{ x0, content.top, content.right, content.top + 330 };
+    gui_.panel(ap, L"📝 账号属性");
+    const int fx = ap.left + 78;
+    bool has_acc = false;
+    const Account* cur_acc = nullptr;
+    if (!prts_attr_new_) {
+        for (const auto& a : accounts) {
+            if (a.id == prts_attr_sel_) { has_acc = true; cur_acc = &a; break; }
+        }
+    }
+    if (prts_attr_new_ || has_acc) {
+        bool is_new = prts_attr_new_;
+        std::string& label_buf = is_new ? prts_new_label_ : prts_attr_label_;
+        std::string& ident_buf = is_new ? prts_new_identifier_ : prts_attr_identifier_;
+        std::string& notes_buf = is_new ? prts_new_notes_ : prts_attr_notes_;
+        int game_idx = is_new ? prts_new_game_ : prts_attr_game_;
+        int server_idx = is_new ? prts_new_server_ : prts_attr_server_;
+        int match_idx = is_new ? prts_new_match_ : prts_attr_match_;
+        bool enabled = is_new ? true : prts_attr_enabled_;
+        int y = ap.top + 40;
+        gui_.text(ap.left + 18, y + 7, L"名称", gui_.theme.text, gui_.font_small);
+        gui_.text_input(is_new ? "prts-new-label" : "prts-attr-label",
+                        { fx, y, ap.right - 18, y + 30 }, label_buf, L"展示名称");
+        y += 36;
+        gui_.text(ap.left + 18, y + 7, L"标识", gui_.theme.text, gui_.font_small);
+        gui_.text_input(is_new ? "prts-new-ident" : "prts-attr-ident",
+                        { fx, y, ap.right - 18, y + 30 }, ident_buf,
+                        game_idx == 1 ? L"手机号后四位或脱敏邮箱" : L"登录名 / 账号标识");
+        y += 36;
+        gui_.text(ap.left + 18, y + 7, L"备注", gui_.theme.text, gui_.font_small);
+        gui_.text_input(is_new ? "prts-new-notes" : "prts-attr-notes",
+                        { fx, y, ap.right - 18, y + 30 }, notes_buf, L"可选");
+        y += 38;
+        gui_.text(ap.left + 18, y + 6, L"核心", gui_.theme.text, gui_.font_small);
+        if (is_new) {
+            int c = gui_.option_strip("prts-new-game", { fx, y, fx + 180, y + 28 }, kGames,
+                                      game_idx, false, true);
+            if (c >= 0) { prts_new_game_ = c; game_idx = c; }
+        } else {
+            gui_.text(fx + 4, y + 6, kGames[game_idx], gui_.theme.text, gui_.font_small);
+        }
+        gui_.text(fx + 200, y + 6, L"区服", gui_.theme.text, gui_.font_small);
+        if (game_idx == 0) {
+            int c = gui_.option_strip(is_new ? "prts-new-server" : "prts-attr-server",
+                                      { fx + 244, y, fx + 244 + 340, y + 28 }, kServerLabels,
+                                      server_idx);
+            if (c >= 0) {
+                if (is_new) prts_new_server_ = c;
+                else prts_attr_server_ = c;
+                server_idx = c;
+            }
+        } else {
+            gui_.text(fx + 248, y + 6, L"MaaEnd 不使用区服", gui_.theme.dim, gui_.font_small);
+        }
+        y += 36;
+        gui_.text(ap.left + 18, y + 6, L"匹配", gui_.theme.text, gui_.font_small);
+        if (game_idx == 1) {
+            int c = gui_.option_strip(is_new ? "prts-new-match" : "prts-attr-match",
+                                      { fx, y, fx + 340, y + 28 }, kMatchLabels, match_idx, false, true);
+            if (c >= 0) {
+                if (is_new) prts_new_match_ = c;
+                else prts_attr_match_ = c;
+                match_idx = c;
+            }
+        } else {
+            gui_.text(fx + 4, y + 6, L"MAA 按登录名匹配账号", gui_.theme.dim, gui_.font_small);
+        }
+        y += 34;
+        if (!is_new) {
+            CheckState st = prts_attr_enabled_ ? CheckState::On : CheckState::Off;
+            gui_.checkbox3("prts-attr-enabled", { ap.left + 18, y, ap.left + 260, y + 26 },
+                           L"启用该账号", st);
+            prts_attr_enabled_ = st == CheckState::On;
+        }
+        if (is_new) {
+            RECT cb{ ap.right - 230, ap.bottom - 40, ap.right - 122, ap.bottom - 10 };
+            RECT xb{ ap.right - 112, ap.bottom - 40, ap.right - 16, ap.bottom - 10 };
+            if (gui_.button("prts-new-create", cb, L"创建账号", 1)) {
+                if (prts_new_identifier_.empty()) {
+                    set_notice("请填写账号标识");
+                } else {
+                    std::string game = prts_new_game_ == 1 ? "maaend" : "maa";
+                    std::string label = prts_new_label_.empty() ? prts_new_identifier_ : prts_new_label_;
+                    Account a = hub_->accounts().add(label, game, prts_new_identifier_,
+                                                     prts_new_match_ == 1 ? "Email" : "LastFourDigits",
+                                                     kServers[(std::min)((int)kServers.size() - 1, prts_new_server_)],
+                                                     prts_new_notes_);
+                    prts_attr_sel_ = a.id;
+                    prts_attr_new_ = false;
+                    prts_attr_buf_id_.clear();
+                    set_notice("账号已创建，绑定执行器后自动应用参数");
+                }
+            }
+            if (gui_.button("prts-new-cancel", xb, L"取消")) prts_attr_new_ = false;
+        } else {
+            RECT sb{ ap.right - 230, ap.bottom - 40, ap.right - 122, ap.bottom - 10 };
+            RECT db{ ap.right - 112, ap.bottom - 40, ap.right - 16, ap.bottom - 10 };
+            if (gui_.button("prts-attr-save", sb, L"保存并应用", 1)) {
+                mj::Value patch = mj::Value::object();
+                patch.set("label", prts_attr_label_);
+                patch.set("identifier", prts_attr_identifier_);
+                patch.set("notes", prts_attr_notes_);
+                patch.set("server", kServers[(std::min)((int)kServers.size() - 1, prts_attr_server_)]);
+                patch.set("match_mode", prts_attr_match_ == 1 ? "Email" : "LastFourDigits");
+                patch.set("enabled", prts_attr_enabled_);
+                if (hub_->accounts().update(prts_attr_sel_, patch)) {
+                    set_notice("账号已保存，自动应用执行器参数");
+                } else {
+                    set_notice("保存失败：账号不存在");
+                }
+            }
+            if (gui_.button("prts-attr-del", db, L"删除", 2)) {
+                std::string id = prts_attr_sel_;
+                for (const auto& e : execs) {
+                    if (e.account_id != id) continue;
+                    mj::Value patch = mj::Value::object();
+                    patch.set("account_id", "");
+                    std::string err;
+                    hub_->update_executor(e.id, patch, mj::Value::object(), err);
+                }
+                hub_->accounts().remove(id);
+                prts_attr_sel_.clear();
+                prts_attr_buf_id_.clear();
+                set_notice("账号已删除");
+            }
+        }
+    } else {
+        gui_.text(ap.left + 18, ap.top + 46, L"暂无账号。点击左侧「＋ 新建账号」创建账号属性。",
+                  gui_.theme.dim, gui_.font);
+        gui_.text(ap.left + 18, ap.top + 74,
+                  L"账号属性保存后，会自动调整已绑定执行器的核心参数。",
+                  gui_.theme.dim, gui_.font_small);
+        (void)cur_acc;
+    }
+
+    int bind_h = (std::max)(96, (std::min)(240, 54 + (int)execs.size() * 36));
+    RECT bp{ x0, ap.bottom + 12, content.right, ap.bottom + 12 + bind_h };
+    gui_.panel(bp, L"🔗 执行器账号绑定");
+    if (execs.empty()) {
+        gui_.text(bp.left + 18, bp.top + 44, L"暂无执行器", gui_.theme.dim, gui_.font_small);
+    } else {
+        const int brow_h = 34;
+        gui_.begin_scroll({ bp.left + 8, bp.top + 38, bp.right - 8, bp.bottom - 8 },
+                          (int)execs.size() * brow_h + 8, scroll_["prts-bind"]);
+        int by = bp.top + 42 - (int)scroll_["prts-bind"];
+        for (const auto& e : execs) {
+            if (by + brow_h <= bp.top + 38 || by >= bp.bottom - 8) { by += brow_h; continue; }
+            std::wstring elabel = gui::widen(e.label.empty() ? e.id : e.label);
+            gui_.text_clipped({ bp.left + 18, by + 7, bp.left + 200, by + 25 }, elabel,
+                              gui_.theme.text, gui_.font_small);
+            gui_.text(bp.left + 208, by + 7, gui::widen(e.kind), gui_.theme.dim, gui_.font_small);
+            std::vector<std::wstring> opts;
+            opts.push_back(L"未绑定");
+            for (const auto& a : accounts) {
+                std::wstring al = gui::widen(a.label.empty() ? a.id : a.label);
+                if (!a.enabled) al += L"（停用）";
+                opts.push_back(al);
+            }
+            int cur = 0;
+            for (int i = 0; i < (int)accounts.size(); ++i) {
+                if (accounts[i].id == e.account_id) { cur = i + 1; break; }
+            }
+            int c = gui_.option_strip("prts-bind-strip", { bp.left + 258, by, bp.right - 18, by + 28 },
+                                      opts, cur, false, false);
+            if (c >= 0 && c != cur) {
+                std::string aid = c == 0 ? "" : accounts[c - 1].id;
+                std::string eid = e.id;
+                post_action([this, eid, aid] {
+                    mj::Value patch = mj::Value::object();
+                    patch.set("account_id", aid);
+                    std::string err;
+                    if (!hub_->update_executor(eid, patch, mj::Value::object(), err)) {
+                        set_notice("绑定失败：" + err);
+                    } else {
+                        set_notice(aid.empty() ? "已解除执行器账号绑定" : "已绑定账号，将自动调整参数");
+                    }
+                }, "更新账号绑定");
+            }
+            by += brow_h;
+        }
+        gui_.end_scroll();
+    }
+
+    RECT rp{ x0, bp.bottom + 12, content.right, content.bottom };
+    gui_.panel(rp, L"⚙ 已自动应用的执行器参数");
+    mj::Value rep;
+    bool parsed = !prts_attr_report_.empty() && mj::try_parse(prts_attr_report_, rep) && rep.is_array();
+    if (!parsed || rep.items().empty()) {
+        gui_.text(rp.left + 18, rp.top + 46,
+                  L"暂无已绑定账号的执行器。绑定账号后，将按账号区服、标识、匹配模式、启用状态自动调整执行器参数。",
+                  gui_.theme.dim, gui_.font_small);
+    } else {
+        const int rrow_h = 30;
+        gui_.begin_scroll({ rp.left + 12, rp.top + 40, rp.right - 12, rp.bottom - 10 },
+                          (int)rep.items().size() * rrow_h + 10, scroll_["prts-report"]);
+        int yy = rp.top + 46 - (int)scroll_["prts-report"];
+        for (const auto& it : rep.items()) {
+            std::wstring line = gui::widen(it.get_str("exec_label", "")) + L" [" +
+                                gui::widen(it.get_str("kind", "")) + L"] ← " +
+                                gui::widen(it.get_str("account_label", ""));
+            std::string skipped = it.get_str("skipped", "");
+            if (!skipped.empty()) {
+                line += L" · 跳过：" + gui::widen(skipped);
+            } else if (auto* ch = it.find("changes"); ch && ch->is_array()) {
+                line += L" · 调整 " + std::to_wstring(ch->items().size()) + L" 项";
+                if (!ch->items().empty()) {
+                    line += L"：";
+                    bool first = true;
+                    for (const auto& c : ch->items()) {
+                        if (!first) line += L", ";
+                        line += gui::widen(c.as_string());
+                        first = false;
+                    }
+                }
+            }
+            if (yy + rrow_h > rp.top + 40 && yy < rp.bottom - 10) {
+                gui_.text_clipped({ rp.left + 18, yy, rp.right - 18, yy + 22 }, line,
+                                  gui_.theme.text, gui_.font_small);
+            }
+            yy += rrow_h;
+        }
+        gui_.end_scroll();
+    }
+}
+
+void MaaHubWindow::draw_prts_stage_research(RECT content) {
+    RECT p{ content.left, content.top, content.right, content.bottom };
+    gui_.panel(p, L"🧪 LLM 关卡策略研究（预留）");
+    const int x = p.left + 20;
+    int y = p.top + 48;
+    gui_.text(x, y, L"预留功能：面向任意关卡，结合账号属性与执行器全属性配置生成并验证 LLM 关卡策略。",
+              gui_.theme.dim, gui_.font);
+    y += 36;
+    gui_.text(x, y + 7, L"关卡", gui_.theme.text, gui_.font_small);
+    gui_.text_input("prts-stage-input", { x + 70, y, x + 490, y + 30 }, prts_stage_input_,
+                    L"输入任意关卡名 / 关卡代码");
+    y += 44;
+    gui_.text(x, y + 6, L"核心", gui_.theme.text, gui_.font_small);
+    static const std::vector<std::wstring> kinds = { L"MAA", L"MaaEnd", L"SRC" };
+    int k = gui_.option_strip("prts-stage-kind", { x + 70, y, x + 330, y + 30 }, kinds,
+                              prts_stage_kind_, false, true);
+    if (k >= 0) prts_stage_kind_ = k;
+    y += 48;
+    std::wstring llm = set_llm_enabled_
+                           ? (L"已启用 · 模型 " + gui::widen(set_llm_model_))
+                           : L"未启用（可在 设置 → 智能规划（LLM） 配置）";
+    gui_.text(x, y, L"LLM 配置：" + llm, gui_.theme.dim, gui_.font_small);
+    y += 24;
+    std::wstring ctx = L"可用执行器：" + std::to_wstring(hub_->executors().size()) +
+                       L" 个；可用账号：" + std::to_wstring(hub_->accounts().list().size()) + L" 个";
+    gui_.text(x, y, ctx, gui_.theme.dim, gui_.font_small);
+    y += 36;
+    RECT info{ x, y, p.right - 20, y + 150 };
+    gui_.panel(info, L"");
+    gui_.text(info.left + 16, info.top + 16, L"预留能力", gui_.theme.text, gui_.font);
+    gui_.text(info.left + 16, info.top + 46, L"· 任意关卡选择与关卡信息采集",
+              gui_.theme.dim, gui_.font_small);
+    gui_.text(info.left + 16, info.top + 70, L"· 结合账号属性与执行器全属性配置生成关卡策略",
+              gui_.theme.dim, gui_.font_small);
+    gui_.text(info.left + 16, info.top + 94, L"· 由 LLM 生成、评审并回写任务参数（后续版本开放）",
+              gui_.theme.dim, gui_.font_small);
+    y += 174;
+    (void)gui_.button("prts-stage-start", { x, y, x + 200, y + 32 }, L"开始研究（预留）", 1, false);
+    if (gui_.button("prts-stage-draft", { x + 212, y, x + 360, y + 32 }, L"记录研究草稿")) {
+        if (prts_stage_input_.empty()) {
+            prts_stage_notice_ = L"请先填写关卡";
+        } else {
+            prts_stage_notice_ = L"已记录草稿：" + kinds[prts_stage_kind_] + L" / " +
+                                 gui::widen(prts_stage_input_);
+        }
+    }
+    if (!prts_stage_notice_.empty()) {
+        gui_.text(x, y + 46, prts_stage_notice_, gui_.theme.primary, gui_.font_small);
+    }
 }
 
 // ================================================================ 事件页

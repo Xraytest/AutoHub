@@ -2764,6 +2764,78 @@ public:
         save_task_params_locked();
     }
 
+    static std::string maa_client_for_server(const std::string& server) {
+        if (server == "Official" || server == "官服") return "Official";
+        if (server == "Bilibili" || server == "B服") return "Bilibili";
+        if (server == "txwy" || server == "腾讯") return "txwy";
+        if (server == "YoStarEN" || server == "YoStarJP" || server == "YoStarKR") return server;
+        return server.empty() ? "" : "Official";
+    }
+
+    // 全属性配置：按账号属性自动调整其绑定执行器的任务参数。
+    // MAA -> StartUp/CloseDown.client_type(server)、account_name(identifier/enabled)
+    // MaaEnd -> AccountSwitch.enabled / AccountSwitchMatchMode(match_mode)
+    // 返回值列出每个执行器的调整项，供 PRTS 页面展示。
+    mj::Value apply_account_profiles(const std::string& only_exec = "") {
+        mj::Value report = mj::Value::array();
+        if (!accounts_) return report;
+        std::vector<ExecutorEntry> execs = executors();
+        bool changed_any = false;
+        for (const auto& e : execs) {
+            if (!only_exec.empty() && e.id != only_exec) continue;
+            if (e.account_id.empty()) continue;
+            Account a;
+            if (!accounts_->get(e.account_id, a)) continue;
+            mj::Value item = mj::Value::object();
+            item.set("exec_id", e.id);
+            item.set("exec_label", e.label.empty() ? e.id : e.label);
+            item.set("kind", e.kind);
+            item.set("account_id", a.id);
+            item.set("account_label", a.label.empty() ? a.id : a.label);
+            mj::Value changes = mj::Value::array();
+            std::string skipped;
+            const std::string game = a.game.empty() ? e.kind : a.game;
+            if (game != e.kind) {
+                skipped = "账号游戏类型与执行器不匹配";
+            } else {
+                auto mark = [&](const std::string& task, const std::string& key,
+                                const mj::Value& val) {
+                    mj::Value cur = task_params(e.id, task);
+                    if (cur.has(key) && mj::Value::dump(cur[key]) == mj::Value::dump(val)) return;
+                    set_task_param(e.id, task, key, val);
+                    changes.push(task + "." + key + "=" + mj::Value::dump(val));
+                    changed_any = true;
+                };
+                if (e.kind == "maa") {
+                    std::string client = maa_client_for_server(a.server);
+                    if (!client.empty()) {
+                        mark("StartUp", "client_type", client);
+                        mark("CloseDown", "client_type", client);
+                    }
+                    if (a.enabled && !a.identifier.empty()) {
+                        mark("StartUp", "account_name", a.identifier);
+                        mark("CloseDown", "account_name", a.identifier);
+                    } else if (!a.enabled) {
+                        mark("StartUp", "account_name", "");
+                        mark("CloseDown", "account_name", "");
+                    }
+                } else if (e.kind == "maaend") {
+                    const bool use = a.enabled && !a.identifier.empty();
+                    mark("AccountSwitch", "enabled", use);
+                    mark("AccountSwitch", "AccountSwitchMatchMode",
+                         a.match_mode == "Email" ? "脱敏邮箱 / 手机号（完整匹配）" : "手机号后四位");
+                } else {
+                    skipped = "该核心类型无账号属性映射";
+                }
+            }
+            if (!skipped.empty()) item.set("skipped", skipped);
+            item.set("changes", std::move(changes));
+            report.push(std::move(item));
+        }
+        if (changed_any) flush_task_params();
+        return report;
+    }
+
     // 自检/回归用：定时条目与执行器的绑定规则（纯函数，不写盘）
     static bool bind_schedule_entry_for_test(mj::Value& e, const std::vector<ExecutorEntry>& execs,
                                              std::string* rule = nullptr) {
