@@ -196,6 +196,22 @@ class EmulatorManager {
 public:
     static constexpr int kPortBase = 16484;
     static constexpr int kMaxInstances = 16;
+    static constexpr int kMinCpuCores = 1;
+    static constexpr int kMaxCpuCores = 16;
+    static constexpr int kMinRamMb = 1024;
+    static constexpr int kMaxRamMb = 32768;
+
+    static bool valid_performance(int cpu_cores, int ram_mb, std::string& err) {
+        if (cpu_cores < kMinCpuCores || cpu_cores > kMaxCpuCores) {
+            err = "CPU 核数需在 " + std::to_string(kMinCpuCores) + "–" + std::to_string(kMaxCpuCores) + " 之间";
+            return false;
+        }
+        if (ram_mb < kMinRamMb || ram_mb > kMaxRamMb) {
+            err = "内存需在 " + std::to_string(kMinRamMb) + "–" + std::to_string(kMaxRamMb) + " MB 之间";
+            return false;
+        }
+        return true;
+    }
 
     static const char* default_emulators_root() { return ""; }
 
@@ -277,15 +293,18 @@ public:
     }
 
     // 创建实例：若该游戏已有冻结基础镜像则自动从基础镜像克隆；否则从原厂模板新建。
-    bool create(const std::string& game, const std::string& name, EmulatorInstance& out, std::string& err) {
+    bool create(const std::string& game, const std::string& name, EmulatorInstance& out, std::string& err,
+                int cpu_cores = 4, int ram_mb = 5120) {
+        if (!valid_performance(cpu_cores, ram_mb, err)) return false;
         const std::string base_id = default_base_id(game);
-        if (!base_id.empty()) return clone_from(base_id, game, name, out, err);
-        return create_internal(game, name, "", "", out, err);
+        if (!base_id.empty()) return clone_from(base_id, game, name, out, err, cpu_cores, ram_mb);
+        return create_internal(game, name, "", "", out, err, cpu_cores, ram_mb);
     }
 
     // 从冻结的基础镜像克隆新实例；只有克隆副本可被正常托管/执行器调用。
     bool clone_from(const std::string& base_id, const std::string& game, const std::string& name,
-                    EmulatorInstance& out, std::string& err) {
+                    EmulatorInstance& out, std::string& err,
+                    int cpu_cores = 4, int ram_mb = 5120) {
         err.clear();
         EmulatorInstance base;
         if (!get(base_id, base)) return fail(err, "基础镜像不存在: " + base_id);
@@ -307,7 +326,7 @@ public:
             err.clear();
         }
         const std::string target_game = game.empty() ? base.game : game;
-        return create_internal(target_game, name, vm_dir(base.index), base.id, out, err);
+        return create_internal(target_game, name, vm_dir(base.index), base.id, out, err, cpu_cores, ram_mb);
     }
 
     // 冻结为基础镜像：先停止 VM，再持久化 is_base+frozen；基础镜像不显示在托管列表且不可被调用。
@@ -396,8 +415,10 @@ public:
 
     bool create_internal(const std::string& game, const std::string& name,
                          const std::string& base_vm_dir, const std::string& base_image_id,
-                         EmulatorInstance& out, std::string& err) {
+                         EmulatorInstance& out, std::string& err,
+                         int cpu_cores = 4, int ram_mb = 5120) {
         err.clear();
+        if (!valid_performance(cpu_cores, ram_mb, err)) return false;
         const auto* preset = find_game_preset(game);
         if (!preset) return fail(err, "未知游戏预设: " + game);
         const auto label = util::trim_ascii(name);
@@ -447,11 +468,13 @@ public:
         row.game = preset->key;
         row.width = preset->width;
         row.height = preset->height;
-        row.ram_mb = 5120;
+        row.cpu_cores = cpu_cores;
+        row.ram_mb = ram_mb;
         row.dpi = 280;
         row.base_image_id = base_image_id;
         row.created_at = util::now_sec();
-        if (!mumu_provision::create(index, row.width, row.height, err, base_vm_dir)) return false;
+        if (!mumu_provision::create(index, row.width, row.height, err, base_vm_dir,
+                                    row.cpu_cores, row.ram_mb)) return false;
         if (!open_vm(row, core, true, err)) {
             err += "; 未登记新实例，目录保留供检查: " + vm_dir(index);
             return false;
@@ -503,20 +526,29 @@ public:
 
     bool start(const std::string& id, std::string& err, int timeout_sec = 120) {
         if (reject_if_frozen(id, err, "启动")) return false;
-        return lifecycle(id, err, [timeout_sec](MumuCore& core, std::string& why) {
+        return lifecycle(id, err, [this, timeout_sec](MumuCore& core, std::string& why,
+                                                      const EmulatorInstance& row) {
+            std::string state;
+            if (!core.state(state, why) || state != "running") {
+                if (!apply_performance_xml(row, why)) return false;
+            }
             return core.start(std::clamp(timeout_sec, 1, 300), why, true);
         });
     }
 
     bool stop(const std::string& id, std::string& err) {
-        return lifecycle(id, err, [](MumuCore& core, std::string& why) { return core.stop(why); });
+        return lifecycle(id, err, [](MumuCore& core, std::string& why,
+                                     const EmulatorInstance&) { return core.stop(why); });
     }
 
     bool restart(const std::string& id, std::string& err, int timeout_sec = 120) {
         if (reject_if_frozen(id, err, "重启")) return false;
-        return lifecycle(id, err, [timeout_sec](MumuCore& core, std::string& why) {
+        return lifecycle(id, err, [this, timeout_sec](MumuCore& core, std::string& why,
+                                                      const EmulatorInstance& row) {
             if (!core.prepare_gpu(why)) return false;
-            return core.stop(why) && core.start(std::clamp(timeout_sec, 1, 300), why, true);
+            if (!core.stop(why)) return false;
+            if (!apply_performance_xml(row, why)) return false;
+            return core.start(std::clamp(timeout_sec, 1, 300), why, true);
         });
     }
 
@@ -635,7 +667,8 @@ public:
                 if (!mumu_provision::write_machine_files(
                         base_dir, base_index, row.width, row.height, d_uuid, o_uuid,
                         mumu_provision::normal_registry_xml(d_uuid),
-                        mumu_provision::normal_registry_xml(o_uuid), base_vm, false, werr))
+                        mumu_provision::normal_registry_xml(o_uuid), base_vm, false, werr,
+                        row.cpu_cores, row.ram_mb))
                     throw std::runtime_error("Cannot write base image config: " + werr);
                 if (!mumu_provision::make_diff_disk(base_data, data_path, werr))
                     throw std::runtime_error("Cannot create data differencing disk: " + werr);
@@ -651,7 +684,8 @@ public:
                 if (!mumu_provision::write_machine_files(
                         src_dir, row.index, row.width, row.height, cd, co,
                         mumu_provision::diff_registry_xml(base_data, data_path),
-                        mumu_provision::diff_registry_xml(base_ota, ota_path), src_vm, true, werr))
+                        mumu_provision::diff_registry_xml(base_ota, ota_path), src_vm, true, werr,
+                        row.cpu_cores, row.ram_mb))
                     throw std::runtime_error("Cannot write instance config: " + werr);
                 wrote_src_cfg = true;
                 std::string aerr;
@@ -938,7 +972,8 @@ private:
 public:
     bool wait_boot(const std::string& id, int timeout_sec, std::string& err) {
         if (reject_if_frozen(id, err, "等待启动")) return false;
-        return lifecycle(id, err, [timeout_sec](MumuCore& core, std::string& why) {
+        return lifecycle(id, err, [timeout_sec](MumuCore& core, std::string& why,
+                                                const EmulatorInstance&) {
             return core.start(std::clamp(timeout_sec, 1, 300), why, false);
         });
     }
@@ -974,6 +1009,73 @@ public:
         if (!persist(next, err)) return false;
         instances_.swap(next);
         return true;
+    }
+
+    // 性能分配（CPU 核数 / 内存）：落盘并同步 .nemu 配置；运行中的实例下次启动/重启生效。
+    bool set_performance(const std::string& id, int cpu_cores, int ram_mb, std::string& err) {
+        err.clear();
+        if (!valid_performance(cpu_cores, ram_mb, err)) return false;
+        auto tx = registry_lock(15000);
+        if (!tx.acquired) return fail(err, "模拟器管理操作正在进行");
+        std::lock_guard<std::mutex> guard(mtx_);
+        EmulatorInstance row;
+        if (!current_locked(id, row, err)) return false;
+        if (row.frozen || row.is_base) return fail(err, "基础镜像已冻结，不能修改性能");
+        if (row.cpu_cores == cpu_cores && row.ram_mb == ram_mb) return true;
+        const bool running = row.state == "running" || row.state == "starting";
+        const std::string path = vm_dir(row.index) + "\\" + MumuCore::vm_name(row.index) + ".nemu";
+        std::string old_xml;
+        const bool had_file = util::read_file(path, old_xml);
+        if (!running && had_file) {
+            std::string xml = old_xml;
+            if (replace_performance_xml(xml, cpu_cores, ram_mb) && !util::write_file(path, xml))
+                return fail(err, "无法写入 VM 性能配置: " + path);
+        }
+        auto next = instances_;
+        for (auto& item : next) {
+            if (item.id == id) {
+                item.cpu_cores = cpu_cores;
+                item.ram_mb = ram_mb;
+                break;
+            }
+        }
+        if (!persist(next, err)) {
+            if (!running && had_file) util::write_file(path, old_xml);
+            return false;
+        }
+        instances_.swap(next);
+        return true;
+    }
+
+    bool package_running(const EmulatorInstance& row, const std::string& pkg) const {
+        if (pkg.empty()) return false;
+        std::string out;
+        return MumuCore::run(adb_path(), "-s " + row.adb_serial() + " shell pidof " + pkg, out, 2500) &&
+               !util::trim_ascii(out).empty();
+    }
+
+    // 启动自动化前的托管准备：确保模拟器就绪；游戏进程未打开时自动发出启动指令并等待。
+    bool ensure_package_running(const std::string& id, const std::string& pkg, int wait_sec,
+                                bool& opened, std::string& err) {
+        opened = false;
+        err.clear();
+        if (pkg.empty()) { err = "未配置游戏包名"; return false; }
+        EmulatorInstance row;
+        if (!get(id, row)) { err = "模拟器实例不存在"; return false; }
+        if (row.frozen || row.is_base) { err = "基础镜像已冻结，不能打开游戏"; return false; }
+        if (!start(id, err, 120)) { err = "模拟器未就绪：" + err; return false; }
+        if (!get(id, row)) { err = "模拟器实例不存在"; return false; }
+        if (package_running(row, pkg)) return true;
+        opened = true;
+        std::string lerr;
+        if (!launch_package_once(row, pkg, lerr)) { err = lerr; return false; }
+        const ULONGLONG deadline = GetTickCount64() + (ULONGLONG)(std::max)(1, wait_sec) * 1000ULL;
+        while (GetTickCount64() < deadline) {
+            if (package_running(row, pkg)) return true;
+            Sleep(500);
+        }
+        err = "等待游戏进程超时";
+        return false;
     }
 
     bool install_apk(const std::string& id, const std::string& apk_path, std::string& err) {
@@ -1158,6 +1260,32 @@ private:
             if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE))) return false;
         }
         return !ec;
+    }
+    static bool replace_performance_xml(std::string& xml, int cpu_cores, int ram_mb) {
+        auto replace_attr = [&](const std::string& open, const std::string& close, const std::string& value) {
+            const size_t p = xml.find(open);
+            if (p == std::string::npos) return false;
+            const size_t begin = p + open.size();
+            const size_t q = xml.find(close, begin);
+            if (q == std::string::npos) return false;
+            if (xml.compare(begin, q - begin, value) == 0) return false;
+            xml.replace(begin, q - begin, value);
+            return true;
+        };
+        const bool cpu_changed = replace_attr("<CPU count=\"", "\"", std::to_string(cpu_cores));
+        const bool ram_changed = replace_attr("<Memory RAMSize=\"", "\"", std::to_string(ram_mb));
+        return cpu_changed || ram_changed;
+    }
+    bool apply_performance_xml(const EmulatorInstance& row, std::string& err) const {
+        err.clear();
+        const std::string path = vm_dir(row.index) + "\\" + MumuCore::vm_name(row.index) + ".nemu";
+        const DWORD attrs = GetFileAttributesW(util::utf8_to_wide(path).c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES) return true;   // 测试夹具/无配置文件由 open_vm 校验
+        std::string xml;
+        if (!util::read_file(path, xml)) return fail(err, "无法读取 VM 配置: " + path);
+        if (!replace_performance_xml(xml, row.cpu_cores, row.ram_mb)) return true;
+        if (!util::write_file(path, xml)) return fail(err, "无法写入 VM 性能配置: " + path);
+        return true;
     }
     bool open_vm(const EmulatorInstance& row, MumuCore& core, bool inspect_tree, std::string& err, const std::string& expected_uuid = {}) const {
         const auto path = vm_dir(row.index);
@@ -1362,10 +1490,10 @@ private:
         err.clear();
         MumuCore core;
         std::unique_ptr<MumuCore::VmLock> vm;
+        EmulatorInstance row;
         {
             auto tx = registry_lock(15000);
             if (!tx.acquired) return fail(err, "模拟器管理操作正在进行");
-            EmulatorInstance row;
             {
                 std::lock_guard<std::mutex> guard(mtx_);
                 if (!current_locked(id, row, err)) return false;
@@ -1382,7 +1510,7 @@ private:
             vm = std::make_unique<MumuCore::VmLock>(core.uuid, 15000);
             if (!vm->acquired) return fail(err, "模拟器正在执行其他操作");
         }
-        const bool ok = action(core, err);
+        const bool ok = action(core, err, row);
         vm.reset();
         refresh_status();
         return ok;

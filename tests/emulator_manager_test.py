@@ -213,6 +213,22 @@ def run_suite(sandbox, exe):
     vm.mkdir(parents=True)
     witness = vm / "do-not-delete.txt"
     witness.write_bytes(sentinel)
+    # 性能分配：落盘 JSON 并同步 .nemu 的 CPU/RAM；非法值不改写登记或配置。
+    nemu = vm / "MaaHub-MuMu-3.nemu"
+    nemu.write_text('<Hardware><CPU count="4"/><Memory RAMSize="5120"/></Hardware>', encoding="utf-8")
+    rc_p, out_p, err_p = cli("perf", "emu-test1", "8", "8192")
+    data_p = json.loads(emulators.read_bytes())["emulators"][0]
+    nemu_p = nemu.read_text(encoding="utf-8")
+    check("perf 原子落盘并同步 .nemu",
+          rc_p == 0 and "PERF_SET" in out_p and data_p.get("cpu_cores") == 8 and
+          data_p.get("ram_mb") == 8192 and '<CPU count="8"' in nemu_p and 'RAMSize="8192"' in nemu_p,
+          f"rc={rc_p} {(out_p + err_p).strip()}")
+    before_perf = (emulators.read_bytes(), nemu.read_bytes())
+    rejected("拒绝越界 CPU 核数", ("perf", "emu-test1", "0", "8192"), 1, "PERF_FAILED")
+    rejected("拒绝越界内存", ("perf", "emu-test1", "4", "100"), 1, "PERF_FAILED")
+    rejected("拒绝非数字性能参数", ("perf", "emu-test1", "cpu", "8192"), 2, "emulators perf")
+    check("性能拒绝后登记与 .nemu 均保留",
+          (emulators.read_bytes(), nemu.read_bytes()) == before_perf)
     fixture = json.loads(executors.read_bytes())
     fixture["executors"][0]["emulator_id"] = "emu-test1"
     executors.write_text(json.dumps(fixture), encoding="utf-8")

@@ -336,7 +336,8 @@ private:
     void page_emulators(RECT content);
     void draw_emu_management_overlay(RECT client);
     void open_new_emu();
-    bool queue_emu_management(bool create, std::string game = {}, std::string name = {});
+    bool queue_emu_management(bool create, std::string game = {}, std::string name = {},
+                              int cpu_cores = 4, int ram_mb = 5120);
     void draw_emu_preview_overlay();
     void start_emu_preview(const std::string& id);
     void stop_emu_preview();
@@ -629,6 +630,8 @@ private:
     std::string emu_management_pending_;  // msg_mtx_
     bool show_new_emu_ = false;
     int new_emu_game_ = 0;
+    int new_emu_cpu_ = 4;
+    int new_emu_ram_mb_ = 5120;
     std::string new_emu_name_;
     std::string emu_confirm_del_;
     std::string emu_confirm_name_;

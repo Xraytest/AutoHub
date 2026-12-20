@@ -2744,7 +2744,7 @@ static std::wstring connected_text(const std::string& conn) {
 
 // 右列日志区（官方 TaskQueueView Column=2）
 // 官方结构：顶部下载卡片（有下载任务时显示）+ 信息流日志列表。
-// 仅 MAA 复刻官方日志展示（人类可读中文 + 级别配色 + 清空）；MaaEnd 保持原有日志展示。
+// MAA 与 MaaEnd 均按事件格式化中文日志并保留逐条事件数量；SRC 保持原始文本。
 void MaaHubWindow::draw_log_column(RECT area, const std::string& id, const std::string& kind) {
     const bool is_maa = (kind == "maa");
     int x = area.left;
@@ -3010,6 +3010,144 @@ void MaaHubWindow::draw_log_column(RECT area, const std::string& id, const std::
         return true;
     };
 
+    // MaaEnd（MaaFramework）事件格式化：框架事件 many 但字段统一，
+    // 把错误/节点/动作/任务事件翻成可读中文，逐条显示不丢事件量。
+    auto format_maaend_event = [&](const mj::Value& e, std::string& out_text, COLORREF& out_col) -> bool {
+        const std::string what = e.get_str("what", "");
+        const std::string raw = e.get_str("raw", "");
+        const std::string cat = e.get_str("category", "");
+        mj::Value det;
+        const bool parsed = !raw.empty() && mj::try_parse(raw, det) && det.is_object();
+        auto fstr = [&](const char* key) -> std::string {
+            if (parsed) return det.get_str(key, "");
+            const std::string pat = std::string("\"") + key + "\":\"";
+            size_t p = raw.find(pat);
+            if (p == std::string::npos) return "";
+            p += pat.size();
+            std::string val;
+            for (size_t i = p; i < raw.size(); ++i) {
+                const char ch = raw[i];
+                if (ch == '\\' && i + 1 < raw.size()) {
+                    const char nx = raw[++i];
+                    val += (nx == 'n' || nx == 'r' || nx == 't') ? ' ' : nx;
+                } else if (ch == '"') {
+                    break;
+                } else {
+                    val += ch;
+                }
+            }
+            return val;
+        };
+        auto reason_cn = [](const std::string& r) -> std::string {
+            if (r == "recognition_timeout") return "识别超时";
+            if (r == "action_failed") return "动作失败";
+            if (r == "timeout") return "超时";
+            if (r == "completed") return "完成";
+            if (r == "cancelled") return "已取消";
+            if (r == "unknown") return "未知";
+            if (r == "interrupted") return "被中断";
+            if (r == "not_connected") return "未连接";
+            if (r == "internal_error") return "内部错误";
+            return r;
+        };
+        std::string prefix = what, action;
+        const size_t dot = what.rfind('.');
+        if (dot != std::string::npos) {
+            prefix = what.substr(0, dot);
+            action = what.substr(dot + 1);
+        }
+        std::string name = fstr("name");
+        if (name.empty()) name = fstr("entry");
+        if (name.empty()) name = e.get_str("task", "");
+        const std::string reason = fstr("reason");
+        out_col = cat == "error" ? gui_.theme.err
+                : (cat == "warning" || cat == "connection") ? gui_.theme.warn
+                                                            : gui_.theme.text;
+        if (prefix == "Resource.Loading") {
+            std::string path = fstr("path");
+            const size_t slash = path.find_last_of("\\/");
+            if (slash != std::string::npos && slash + 1 < path.size()) path = path.substr(slash + 1);
+            if (path.empty()) path = fstr("type");
+            if (action == "Starting") {
+                out_text = "资源加载开始：" + path;
+                out_col = gui_.theme.dim;
+            } else if (action == "Succeeded") {
+                out_text = "资源加载完成：" + path;
+                out_col = gui_.theme.dim;
+            } else if (action == "Failed") {
+                out_text = "资源加载失败：" + path;
+                out_col = gui_.theme.err;
+            } else {
+                out_text = what + (path.empty() ? "" : ("：" + path));
+            }
+            return true;
+        }
+        if (prefix == "Node.Transition") {
+            const std::string from = fstr("from"), to = fstr("to");
+            out_text = "节点切换：" + from + " → " + to;
+            return true;
+        }
+        if (prefix == "Node.NextList") {
+            out_text = action == "Failed" ? "候选未命中：" + name
+                     : action == "Succeeded" ? "候选命中：" + name
+                     : (action == "Starting" ? "候选列表识别：" + name : "候选列表：" + name);
+            out_col = action == "Failed" ? gui_.theme.dim
+                    : (action == "Succeeded" ? gui_.theme.text : gui_.theme.text);
+            return true;
+        }
+        if (prefix == "Node.WaitFreezes") {
+            if (!parsed) {
+                const std::string pat = "\"elapsed\":";
+                const size_t p = raw.find(pat);
+                if (p != std::string::npos) {
+                    size_t q = p + pat.size();
+                    while (q < raw.size() && raw[q] >= '0' && raw[q] <= '9') ++q;
+                }
+            }
+            out_text = (action == "Starting" ? "等待画面静止：" : "画面已静止：") + name;
+            out_col = gui_.theme.dim;
+            return true;
+        }
+        std::string label;
+        if (prefix == "Tasker.Task") label = "任务";
+        else if (prefix == "Context.Task") label = "子任务";
+        else if (prefix == "Node.PipelineNode") label = "节点";
+        else if (prefix == "Node.Action") label = "动作";
+        else if (prefix == "Node.Recognition") label = "识别";
+        else if (prefix == "Node.ActionNode") label = "动作节点";
+        else if (prefix == "Node.RecognitionNode") label = "识别节点";
+        if (!label.empty()) {
+            if (action == "Starting") {
+                out_text = label + "开始：" + name;
+                out_col = (prefix == "Tasker.Task" || prefix == "Context.Task")
+                    ? gui_.theme.primary : gui_.theme.text;
+            } else if (action == "Succeeded") {
+                const bool success_word = (label == "识别" || label == "识别节点");
+                out_text = label + (success_word ? "成功：" : "完成：") + name;
+                out_col = (prefix == "Tasker.Task" || prefix == "Context.Task")
+                    ? gui_.theme.ok : gui_.theme.text;
+            } else if (action == "Failed") {
+                out_text = label + "失败：" + name;
+                if (!reason.empty()) out_text += "（" + reason_cn(reason) + "）";
+                const bool quiet = (prefix == "Node.Recognition" || prefix == "Node.NextList"
+                                    || prefix == "Node.RecognitionNode");
+                out_col = quiet ? gui_.theme.dim : gui_.theme.err;
+            } else if (action == "Cancelled") {
+                out_text = label + "取消：" + name;
+                out_col = gui_.theme.warn;
+            } else {
+                out_text = what + (name.empty() ? "" : ("：" + name));
+            }
+            return true;
+        }
+        if (action == "Failed") out_col = gui_.theme.err;
+        else if (action == "Cancelled") out_col = gui_.theme.warn;
+        out_text = what;
+        if (!name.empty()) out_text += "：" + name;
+        if (action == "Failed" && !reason.empty()) out_text += "（" + reason_cn(reason) + "）";
+        return true;
+    };
+
     int64_t cleared_ts = is_maa ? maa_log_cleared_ts_[id] : 0;
 
     auto build_row = [&](const mj::Value& e, LogRow& r) -> bool {
@@ -3029,6 +3167,10 @@ void MaaHubWindow::draw_log_column(RECT area, const std::string& id, const std::
         if (is_maa) {
             std::string formatted;
             if (!format_maa_event(e, formatted, r.col)) return false;
+            r.text = gui::widen(formatted);
+        } else if (kind == "maaend") {
+            std::string formatted;
+            format_maaend_event(e, formatted, r.col);
             r.text = gui::widen(formatted);
         } else {
             std::string what = e.get_str("what", "");
@@ -8728,7 +8870,7 @@ void MaaHubWindow::page_emulators(RECT content) {
     if (auto* arr = snap.find("gpu_devices"); arr && arr->is_array()) gpus = arr->items();
 
     int list_top = panel.top + 38;
-    int row_h = 136;   // 多两行放「绑定执行器」与「模拟 GPU」
+    int row_h = 164;   // 四行：绑定执行器、模拟 GPU、性能分配与标题/规格
     gui_.begin_scroll({ panel.left + 10, list_top, panel.right - 10, panel.bottom - 10 },
                       (int)emus.size() * row_h + 10, scroll_["emus"]);
     int ry = list_top + 4 - (int)scroll_["emus"];
@@ -8910,6 +9052,57 @@ void MaaHubWindow::page_emulators(RECT content) {
                 }, "设置模拟器 GPU");
         }
 
+        // 性能分配：CPU 核数 / 内存；运行中的实例重启后生效，停止状态下次启动生效。
+        std::vector<int> cpu_vals{ 2, 4, 6, 8, 12, 16 };
+        int cpu_idx = -1;
+        for (size_t i = 0; i < cpu_vals.size(); ++i) if (cpu_vals[i] == cpu) cpu_idx = (int)i;
+        if (cpu_idx < 0) { cpu_idx = (int)cpu_vals.size(); cpu_vals.push_back(cpu); }
+        std::vector<std::wstring> cpu_opts;
+        for (int v : cpu_vals) cpu_opts.push_back(std::to_wstring(v) + L" 核");
+        std::vector<int> ram_vals{ 2048, 4096, 5120, 6144, 8192, 12288, 16384 };
+        int ram_idx = -1;
+        for (size_t i = 0; i < ram_vals.size(); ++i) if (ram_vals[i] == ram) ram_idx = (int)i;
+        if (ram_idx < 0) { ram_idx = (int)ram_vals.size(); ram_vals.push_back(ram); }
+        auto fmt_ram = [](int mb) -> std::wstring {
+            return mb % 1024 == 0 ? (std::to_wstring(mb / 1024) + L" GB")
+                                  : (std::to_wstring(mb) + L" MB");
+        };
+        std::vector<std::wstring> ram_opts;
+        for (int v : ram_vals) ram_opts.push_back(fmt_ram(v));
+        gui_.text(card.left + 28, card.top + 118, L"性能分配", gui_.theme.dim, gui_.font_small);
+        int cpusel = gui_.combo(("emu-cpu-" + id).c_str(),
+                                { card.left + 96, card.top + 114, card.left + 196, card.top + 138 },
+                                cpu_opts, cpu_idx);
+        int ramsel = gui_.combo(("emu-ram-" + id).c_str(),
+                                { card.left + 204, card.top + 114, card.left + 304, card.top + 138 },
+                                ram_opts, ram_idx);
+        if (emu_busy) { cpusel = -1; ramsel = -1; }
+        const bool perf_running = (state == "running");
+        gui_.text_clipped({ card.left + 312, card.top + 118, card.right - 12, card.top + 138 },
+                          L"改动" + std::wstring(perf_running ? L"重启后生效" : L"下次启动生效"),
+                          gui_.theme.dim, gui_.font_small);
+        if ((cpusel >= 0 && cpusel != cpu_idx) || (ramsel >= 0 && ramsel != ram_idx)) {
+            const int next_cpu = (cpusel >= 0 && cpusel != cpu_idx) ? cpu_vals[(size_t)cpusel] : cpu;
+            const int next_ram = (ramsel >= 0 && ramsel != ram_idx) ? ram_vals[(size_t)ramsel] : ram;
+            post_emu_action(id, "已受理：设置性能分配…",
+                [this, id, next_cpu, next_ram, name, perf_running] {
+                    std::string err;
+                    const bool ok = hub_->emulators().set_performance(id, next_cpu, next_ram, err);
+                    {
+                        std::lock_guard<std::mutex> lk(msg_mtx_);
+                        emu_pending_.erase(id);
+                        if (ok) {
+                            emu_msg_ = "已把 " + name + " 的性能设为 " + std::to_string(next_cpu)
+                                     + " 核 / " + std::to_string(next_ram) + " MB"
+                                     + (perf_running ? "（重启后生效）" : "");
+                        } else {
+                            emu_msg_ = "性能设置失败：" + err;
+                        }
+                    }
+                    refresh_snapshot();
+                }, "设置模拟器性能");
+        }
+
         int by = card.top + 7;   // 与标题/状态点同一中线（26px 按钮中心 card.top+20）
         int rx = card.right - 12;
         RECT del_b{ rx - 54, by, rx, by + 26 };
@@ -9000,20 +9193,23 @@ void MaaHubWindow::page_emulators(RECT content) {
 
 void MaaHubWindow::open_new_emu() {
     new_emu_game_ = 0;
+    new_emu_cpu_ = 4;
+    new_emu_ram_mb_ = 5120;
     new_emu_name_.clear();
     gui_.clear_focus();
     show_new_emu_ = true;
     if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
-bool MaaHubWindow::queue_emu_management(bool create, std::string game, std::string name) {
+bool MaaHubWindow::queue_emu_management(bool create, std::string game, std::string name,
+                                        int cpu_cores, int ram_mb) {
     {
         std::lock_guard<std::mutex> lk(msg_mtx_);
         if (!emu_management_pending_.empty()) return false;
         emu_msg_.clear();
         emu_management_pending_ = create ? "已受理：正在准备新实例…" : "已受理：正在部署 MuMu 核心…";
     }
-    const bool queued = post_action([this, create, game, name] {
+    const bool queued = post_action([this, create, game, name, cpu_cores, ram_mb] {
         std::string message;
         const std::string failure = create ? "创建失败：" : "部署失败：";
         try {
@@ -9021,7 +9217,7 @@ bool MaaHubWindow::queue_emu_management(bool create, std::string game, std::stri
             std::string err;
             if (create) {
                 EmulatorInstance instance;
-                if (manager.create(game, name, instance, err)) {
+                if (manager.create(game, name, instance, err, cpu_cores, ram_mb)) {
                     message = (!instance.base_image_id.empty()
                                ? "已基于基础镜像创建 " + instance.name + "，请自行安装/登录游戏。"
                                : "已创建 " + instance.name + "，请自行安装游戏。");
@@ -9057,7 +9253,7 @@ bool MaaHubWindow::queue_emu_management(bool create, std::string game, std::stri
 void MaaHubWindow::draw_emu_management_overlay(RECT client) {
     if (!show_new_emu_ && emu_confirm_del_.empty()) return;
     gui_.scrim(client);
-    constexpr int W = 424, H = 218;
+    constexpr int W = 424, H = 272;
     const int x = (client.left + client.right - W) / 2;
     const int y = (client.top + client.bottom - H) / 2;
     RECT card{ x, y, x + W, y + H };
@@ -9099,12 +9295,40 @@ void MaaHubWindow::draw_emu_management_overlay(RECT client) {
         gui_.text(x + 16, y + 85, L"实例名称", gui_.theme.dim, gui_.font_small);
         gui_.text_input("newemu-name", { x + 86, y + 79, card.right - 16, y + 106 },
                         new_emu_name_, hint.c_str());
-        gui_.text(x + 16, y + 116,
+
+        // 性能分配：新建实例时直接写入 .nemu 的 CPU / 内存配置。
+        std::vector<int> cpu_vals{ 2, 4, 6, 8, 12, 16 };
+        int cpu_idx = -1;
+        for (size_t i = 0; i < cpu_vals.size(); ++i) if (cpu_vals[i] == new_emu_cpu_) cpu_idx = (int)i;
+        if (cpu_idx < 0) { cpu_idx = (int)cpu_vals.size(); cpu_vals.push_back(new_emu_cpu_); }
+        std::vector<std::wstring> cpu_opts;
+        for (int v : cpu_vals) cpu_opts.push_back(std::to_wstring(v) + L" 核");
+        std::vector<int> ram_vals{ 2048, 4096, 5120, 6144, 8192, 12288, 16384 };
+        int ram_idx = -1;
+        for (size_t i = 0; i < ram_vals.size(); ++i) if (ram_vals[i] == new_emu_ram_mb_) ram_idx = (int)i;
+        if (ram_idx < 0) { ram_idx = (int)ram_vals.size(); ram_vals.push_back(new_emu_ram_mb_); }
+        auto fmt_ram = [](int mb) -> std::wstring {
+            return mb % 1024 == 0 ? (std::to_wstring(mb / 1024) + L" GB")
+                                  : (std::to_wstring(mb) + L" MB");
+        };
+        std::vector<std::wstring> ram_opts;
+        for (int v : ram_vals) ram_opts.push_back(fmt_ram(v));
+        gui_.text(x + 16, y + 134, L"性能分配", gui_.theme.dim, gui_.font_small);
+        const int csel = gui_.combo("newemu-cpu", { x + 86, y + 127, x + 230, y + 153 },
+                                    cpu_opts, cpu_idx);
+        if (csel >= 0 && csel < (int)cpu_vals.size()) new_emu_cpu_ = cpu_vals[(size_t)csel];
+        gui_.text(x + 240, y + 134, L"内存", gui_.theme.dim, gui_.font_small);
+        const int rsel = gui_.combo("newemu-ram", { x + 282, y + 127, card.right - 16, y + 153 },
+                                    ram_opts, ram_idx);
+        if (rsel >= 0 && rsel < (int)ram_vals.size()) new_emu_ram_mb_ = ram_vals[(size_t)rsel];
+
+        gui_.text(x + 16, y + 162,
                   has_base ? L"基于已冻结的基础镜像克隆（独立副本，请自行安装/登录游戏）。"
                            : L"创建纯净的独立 Android 实例，不含游戏，请自行安装。",
                   gui_.theme.text, gui_.font_small);
-        gui_.text(x + 16, y + 139, L"分辨率 " + std::to_wstring(preset->width) + L" × " +
-                  std::to_wstring(preset->height) + L"；不自动绑定执行器。",
+        gui_.text_clipped({ x + 16, y + 188, card.right - 16, y + 208 },
+                  L"分辨率 " + std::to_wstring(preset->width) + L" × " +
+                  std::to_wstring(preset->height) + L"；性能在实例启动时生效，不自动绑定执行器。",
                   gui_.theme.dim, gui_.font_small);
         if (gui_.button("newemu-cancel", cancel, L"取消", 0) || input_.vk == VK_ESCAPE) {
             show_new_emu_ = false;
@@ -9112,8 +9336,10 @@ void MaaHubWindow::draw_emu_management_overlay(RECT client) {
         } else if (gui_.button("newemu-ok", ok, L"确认创建", 1)) {
             // Return to the page so both queue rejection and async results are visible.
             show_new_emu_ = false;
-            queue_emu_management(true, key, new_emu_name_.empty() ? suggested : new_emu_name_);
+            queue_emu_management(true, key, new_emu_name_.empty() ? suggested : new_emu_name_,
+                                 new_emu_cpu_, new_emu_ram_mb_);
         }
+        gui_.flush_combo_popup();
     } else {
         gui_.text(x + 16, y + 14, L"确认删除模拟器", gui_.theme.text, gui_.font_title);
         gui_.text_clipped({ x + 16, y + 48, card.right - 16, y + 76 },
@@ -9280,8 +9506,11 @@ bool MaaHubWindow::start_emu_scrcpy(const std::string& id, const std::string& se
     if (ph > wh - 80) { ph = wh - 80; pw = ph * 16 / 9; }
     px = (std::max)((int)work.left + 8, (std::min)(px, (int)work.right - pw - 8));
     py = (std::max)((int)work.top + 8, (std::min)(py, (int)work.bottom - ph - 8));
+    // 键盘显式走 SDK 文本事件：避免默认物理键盘/组合键模式在游戏输入框里
+    // 中途触发全选或清空已输入内容；关闭剪贴板自动同步避免覆盖本机剪贴板。
     std::wstring cmd = L"\"" + util::utf8_to_wide(scrcpy) + L"\" -s " + util::utf8_to_wide(serial) +
                        L" --no-audio --window-title \"" + util::utf8_to_wide(emu_scrcpy_title_) + L"\"" +
+                       L" --keyboard=sdk --prefer-text --no-clipboard-autosync" +
                        L" --max-fps 30 --video-bit-rate 4M" +
                        L" --window-width " + std::to_wstring(pw) +
                        L" --window-height " + std::to_wstring(ph) +

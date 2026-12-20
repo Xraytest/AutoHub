@@ -24,7 +24,7 @@ inline constexpr char vm_xml[] = R"nemu(<?xml version="1.0"?>
       <ExtraDataItem name="VBoxInternal/PDM/Devices/VAddressDevice/Path" value="@DEVICE@"/>
     </ExtraData>
     <Hardware>
-      <CPU count="4">
+      <CPU count="@CPU_CORES@">
         <PAE enabled="true"/>
         <SpecCtrl enabled="true"/>
         <L1DFlushOn scheduling="false"/>
@@ -33,7 +33,7 @@ inline constexpr char vm_xml[] = R"nemu(<?xml version="1.0"?>
         <X2APIC enabled="true"/>
         <HardwareVirtExLargePages enabled="true"/>
       </CPU>
-      <Memory RAMSize="5120"/>
+      <Memory RAMSize="@RAM_MB@"/>
       <HID Pointing="USBTablet"/>
       <Chipset type="ICH9"/>
       <Paravirt provider="KVM"/>
