@@ -526,14 +526,16 @@ public:
 
     bool start(const std::string& id, std::string& err, int timeout_sec = 120) {
         if (reject_if_frozen(id, err, "启动")) return false;
-        return lifecycle(id, err, [this, timeout_sec](MumuCore& core, std::string& why,
-                                                      const EmulatorInstance& row) {
+        const bool ok = lifecycle(id, err, [this, timeout_sec](MumuCore& core, std::string& why,
+                                                               const EmulatorInstance& row) {
             std::string state;
             if (!core.state(state, why) || state != "running") {
                 if (!apply_performance_xml(row, why)) return false;
             }
             return core.start(std::clamp(timeout_sec, 1, 300), why, true);
         });
+        if (ok) suppress_input_churn(id);
+        return ok;
     }
 
     bool stop(const std::string& id, std::string& err) {
@@ -543,13 +545,15 @@ public:
 
     bool restart(const std::string& id, std::string& err, int timeout_sec = 120) {
         if (reject_if_frozen(id, err, "重启")) return false;
-        return lifecycle(id, err, [this, timeout_sec](MumuCore& core, std::string& why,
-                                                      const EmulatorInstance& row) {
+        const bool ok = lifecycle(id, err, [this, timeout_sec](MumuCore& core, std::string& why,
+                                                               const EmulatorInstance& row) {
             if (!core.prepare_gpu(why)) return false;
             if (!core.stop(why)) return false;
             if (!apply_performance_xml(row, why)) return false;
             return core.start(std::clamp(timeout_sec, 1, 300), why, true);
         });
+        if (ok) suppress_input_churn(id);
+        return ok;
     }
 
     // ---------------------------------------------------------------- 旧全量镜像 → 差分盘迁移通道
@@ -972,10 +976,12 @@ private:
 public:
     bool wait_boot(const std::string& id, int timeout_sec, std::string& err) {
         if (reject_if_frozen(id, err, "等待启动")) return false;
-        return lifecycle(id, err, [timeout_sec](MumuCore& core, std::string& why,
-                                                const EmulatorInstance&) {
+        const bool ok = lifecycle(id, err, [timeout_sec](MumuCore& core, std::string& why,
+                                                         const EmulatorInstance&) {
             return core.start(std::clamp(timeout_sec, 1, 300), why, false);
         });
+        if (ok) suppress_input_churn(id);
+        return ok;
     }
 
     bool set_gpu(const std::string& id, const std::string& spec, std::string& err) {
@@ -1045,6 +1051,18 @@ public:
         }
         instances_.swap(next);
         return true;
+    }
+
+    // MuMu Core 以 headless 启动时 guest 的 nemuinput 服务会每 5 秒重启一次，短暂创建
+    // 带 TOUCH 能力的 uinput 触屏（Xiaomi Input）后退出；触屏有无切换触发 Android
+    // TOUCHSCREEN 配置变更，未声明 configChanges 的 Activity（如米哈游 SDK 登录页）被销毁
+    // 重建并清空输入。运行期通过 init 控制属性停用该服务，而非用户主动触发，不涉及宿主窗口。
+    bool suppress_input_churn(const std::string& id) {
+        EmulatorInstance row;
+        if (!get(id, row)) return false;
+        std::string out;
+        return MumuCore::run(adb_path(), "-s " + row.adb_serial() +
+                             " shell setprop ctl.stop nemuinput", out, 2500);
     }
 
     bool package_running(const EmulatorInstance& row, const std::string& pkg) const {
