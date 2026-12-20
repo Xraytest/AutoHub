@@ -1230,6 +1230,9 @@ std::string open_preview_id; // --emu-preview <id>：启动后直接打开该实
     std::string dump_page;
     std::string dump_task;
     std::string dump_exec;
+    bool resize_bench = false;    // --resize-bench [steps] [page] [task]：离屏缩放绘制基准
+    int resize_steps = 48;
+    int resize_logs = 600;
     int dump_w = 0, dump_h = 0;   // --dump-size WxH：覆盖离屏画布客户区尺寸
     bool dump_update_demo = false; // --dump-update-demo：注入假更新结果核对面板排版
     bool cli_mode = false;
@@ -1270,6 +1273,18 @@ std::string open_preview_id; // --emu-preview <id>：启动后直接打开该实
         }
         else if (a == "--dump-update-demo") {
             dump_update_demo = true;   // 注入一条假更新结果，核对「更新检查」面板排版
+        }
+        else if (a == "--resize-bench") {
+            resize_bench = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                int n = atoi(argv[++i].c_str());
+                if (n > 0) resize_steps = n;
+            }
+            if (i + 1 < argc && argv[i + 1][0] != '-') dump_page = argv[++i];
+            if (i + 1 < argc && argv[i + 1][0] != '-') dump_task = argv[++i];
+        }
+        else if (a == "--resize-logs" && i + 1 < argc) {
+            resize_logs = atoi(argv[++i].c_str());
         }
         else if (a == "--cli") {
             for (int j = i + 1; j < argc; ++j) cli_args.emplace_back(argv[j]);
@@ -1324,7 +1339,7 @@ std::string open_preview_id; // --emu-preview <id>：启动后直接打开该实
         }
     }
 
-    if (cli_mode || check_only || self_test || startup_bench || settings_dump || dump_render) {
+    if (cli_mode || check_only || self_test || startup_bench || settings_dump || dump_render || resize_bench) {
         attach_parent_console_if_needed();
     }
 
@@ -1423,6 +1438,35 @@ std::string open_preview_id; // --emu-preview <id>：启动后直接打开该实
         if (!open_preview_id.empty()) win.debug_open_emu_preview(open_preview_id);
         Sleep(200);   // 等面板切换过渡（PANEL_ANIM_MS=140）落定，否则截到滑入中途
         win.render_to_file(page, dump_render_path);
+        Gdiplus::GdiplusShutdown(gdiplus_token);
+        return 0;
+    }
+
+    // ---------------- 离屏缩放基准（不显示窗口、不抢焦点） ----------------
+    if (resize_bench) {
+        Gdiplus::GdiplusStartupInput gpsi;
+        ULONG_PTR gdiplus_token = 0;
+        Gdiplus::GdiplusStartup(&gdiplus_token, &gpsi, nullptr);
+        HINSTANCE hInst = GetModuleHandleW(nullptr);
+        MaaHubWindow win(hInst, config, /*offscreen=*/true, /*no_backend=*/true);
+        if (dump_w > 0 && dump_h > 0) win.debug_set_client_size(dump_w, dump_h);
+        if (!win.create()) {
+            Gdiplus::GdiplusShutdown(gdiplus_token);
+            printf("RESIZE BENCH FAILED: create\n");
+            return 1;
+        }
+        win.debug_set_page(dump_page.empty() ? "executor" : dump_page);
+        win.debug_refresh_snapshot_fast();
+        std::string exec = dump_exec;
+        if (exec.empty()) {
+            auto ids = win.debug_executors();
+            if (!ids.empty()) exec = ids[0].id;
+        }
+        if (!dump_task.empty()) win.debug_select_task(dump_task, exec);
+        else if (!exec.empty()) win.debug_select_exec(exec);
+        if (resize_logs > 0) win.debug_seed_logs(resize_logs);
+        std::string result = win.debug_resize_bench(resize_steps);
+        printf("%s\n", result.c_str());
         Gdiplus::GdiplusShutdown(gdiplus_token);
         return 0;
     }

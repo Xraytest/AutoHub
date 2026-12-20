@@ -1155,6 +1155,28 @@ int main() {
             frame(idle, draw_infrast);
             assert(infra_params["mode"].as_int() == 1);
 
+            // wrap_text（日志折行快路径）：所有行不超过列宽，拼接后与原文一致，不拆代理对
+            {
+                std::wstring longline;
+                for (int i = 0; i < 40; ++i) longline += L"\u8fd9\u662f\u4e00\u6761\u6d4b\u8bd5\u65e5\u5fd7 Mixed text 0123456789 ";
+                longline += L"\U0001F600\u7ed3\u675f";
+                for (int avail : { 60, 90, 140, 260 }) {
+                    auto rows = g.wrap_text(longline, avail, g.font_small);
+                    assert(!rows.empty());
+                    std::wstring joined;
+                    for (const auto& row : rows) {
+                        assert(!row.empty());
+                        if (row.size() > 1) assert(g.text_size(row, g.font_small).cx <= avail);
+                        assert(!((row.back() & 0xFC00) == 0xD800 && row.back() <= 0xDBFF));
+                        joined += row;
+                    }
+                    assert(joined == longline);
+                }
+                auto short_rows = g.wrap_text(L"\u77ed\u884c", 300, g.font_small);
+                assert(short_rows.size() == 1 && short_rows[0] == L"\u77ed\u884c");
+                assert(g.wrap_text(L"", 300, g.font_small).empty());
+            }
+
             SelectObject(mem, old_bitmap);
             DeleteObject(bitmap);
             DeleteDC(mem);
