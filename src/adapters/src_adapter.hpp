@@ -31,6 +31,7 @@ public:
         st_.task_count = (int64_t)catalog_.size();
         src_dir_ = util::trim_ascii(st_.install_dir);
         while (!src_dir_.empty() && (src_dir_.back() == '\\' || src_dir_.back() == '/')) src_dir_.pop_back();
+        refresh_catalog();
         python_exe_ = find_python(src_dir_);
         bridge_ok_ = !src_dir_.empty() && util::file_exists(src_dir_ + "\\src.py") &&
                      util::file_exists(src_dir_ + "\\module\\alas.py") && !python_exe_.empty();
@@ -289,17 +290,17 @@ private:
         return "";
     }
     static std::string task_label(const std::string& name) {
-        if (name == "Dungeon") return "每日副本（刷开拓力）";
-        if (name == "Ornament") return "历战余响 / 内圈遗器";
-        if (name == "DailyQuest") return "每日实训";
+        if (name == "Dungeon") return "每日副本";
+        if (name == "Ornament") return "饰品提取";
+        if (name == "DailyQuest") return "每日任务";
         if (name == "BattlePass") return "无名勋礼";
-        if (name == "Assignment") return "委托派遣";
-        if (name == "DataUpdate") return "更新资源数据";
-        if (name == "Freebies") return "兑换码 / 支援奖励";
-        if (name == "Weekly") return "历战余响（每周）";
+        if (name == "Assignment") return "委托";
+        if (name == "DataUpdate") return "仪表盘更新";
+        if (name == "Freebies") return "白嫖奖励";
+        if (name == "Weekly") return "历战余响";
         if (name == "Rogue") return "模拟宇宙";
-        if (name == "Daemon") return "后台守护";
-        if (name == "PlannerScan") return "养成规划扫描";
+        if (name == "Daemon") return "剧情连点器";
+        if (name == "PlannerScan") return "角色养成规划";
         if (name == "Start") return "启动游戏";
         if (name == "Stop") return "关闭游戏";
         if (name == "Restart") return "重启游戏";
@@ -409,37 +410,7 @@ private:
         setv("Alas.Optimization.WhenTaskQueueEmpty", mj::Value("goto_main"));
         if (!task.empty()) {
             auto apply_one = [&](const std::string& key, const mj::Value& v) {
-                std::string p;
-                if (task == "Dungeon") {
-                    if (key == "dungeon") p = "Dungeon.Dungeon.Name";
-                    else if (key == "team") p = "Dungeon.Dungeon.Team";
-                    else if (key == "use_fuel") p = "Dungeon.TrailblazePower.UseFuel";
-                    else if (key == "fuel_reserve") p = "Dungeon.TrailblazePower.FuelReserve";
-                } else if (task == "Ornament") {
-                    if (key == "dungeon") p = "Ornament.Ornament.Dungeon";
-                    else if (key == "use_stamina") p = "Ornament.Ornament.UseStamina";
-                    else if (key == "use_immersifier") p = "Ornament.Ornament.UseImmersifier";
-                } else if (task == "Assignment") {
-                    if (key == "claim_all") p = "Assignment.Assignment.ClaimAll";
-                    else if (key == "duration") p = "Assignment.Assignment.Duration";
-                    else if (key == "event") p = "Assignment.Assignment.Event";
-                } else if (task == "Freebies") {
-                    if (key == "support_reward") p = "Freebies.Freebies.SupportReward";
-                    else if (key == "mail_reward") p = "Freebies.Freebies.MailReward";
-                    else if (key == "redemption_code") p = "Freebies.Freebies.RedemptionCode";
-                } else if (task == "Weekly") {
-                    if (key == "weekly") p = "Weekly.Weekly.Name";
-                    else if (key == "team") p = "Weekly.Weekly.Team";
-                } else if (task == "Rogue") {
-                    if (key == "world") p = "Rogue.RogueWorld.World";
-                    else if (key == "path") p = "Rogue.RogueWorld.Path";
-                    else if (key == "bonus") p = "Rogue.RogueWorld.Bonus";
-                    else if (key == "use_immersifier") p = "Rogue.RogueWorld.UseImmersifier";
-                    else if (key == "weekly_farming") p = "Rogue.RogueWorld.WeeklyFarming";
-                    else if (key == "team") p = "Rogue.RogueWorld.Team";
-                } else if (task == "PlannerScan") {
-                    if (key == "result_add") p = "PlannerScan.PlannerScan.ResultAdd";
-                }
+                std::string p = field_path(task, key);
                 if (!p.empty()) set_db_path(doc, p, v);
             };
             if (params.is_object()) {
@@ -538,6 +509,211 @@ private:
         running_.store(false);
     }
 
+    struct SrcField {
+        const char* key;
+        const char* group;
+        const char* field;
+        const char* path;
+        const char* label;
+        bool hidden = false;
+    };
+
+    static const std::vector<SrcField>& task_fields(const std::string& task) {
+        static const std::map<std::string, std::vector<SrcField>> table = {
+            { "Dungeon", {
+                { "dungeon", "Dungeon", "Name", "Dungeon.Dungeon.Name", "副本名称" },
+                { "double_calyx", "Dungeon", "NameAtDoubleCalyx", "Dungeon.Dungeon.NameAtDoubleCalyx", "有双倍花活动时，选择副本" },
+                { "double_relic", "Dungeon", "NameAtDoubleRelic", "Dungeon.Dungeon.NameAtDoubleRelic", "有遗器活动时，选择副本" },
+                { "team", "Dungeon", "Team", "Dungeon.Dungeon.Team", "打本队伍" },
+                { "support_use", "DungeonSupport", "Use", "Dungeon.DungeonSupport.Use", "使用支援" },
+                { "support_character", "DungeonSupport", "Character", "Dungeon.DungeonSupport.Character", "支援角色" },
+                { "support_replace", "DungeonSupport", "Replace", "Dungeon.DungeonSupport.Replace", "支援角色替换位置" },
+                { "extract_reserved", "TrailblazePower", "ExtractReservedTrailblazePower", "Dungeon.TrailblazePower.ExtractReservedTrailblazePower", "取出后备开拓力" },
+                { "use_fuel", "TrailblazePower", "UseFuel", "Dungeon.TrailblazePower.UseFuel", "使用燃料" },
+                { "fuel_only_planner", "TrailblazePower", "FuelOnlyPlanner", "Dungeon.TrailblazePower.FuelOnlyPlanner", "仅在养成规划时使用燃料" },
+                { "fuel_reserve", "TrailblazePower", "FuelReserve", "Dungeon.TrailblazePower.FuelReserve", "保留 X 燃料" },
+            } },
+            { "Ornament", {
+                { "dungeon", "Ornament", "Dungeon", "Ornament.Ornament.Dungeon", "副本名称" },
+                { "team", "Ornament", "Team40", "Ornament.Ornament.Team40", "打本队伍" },
+                { "use_immersifier", "Ornament", "UseImmersifier", "Ornament.Ornament.UseImmersifier", "使用沉浸器领取遗器" },
+                { "double_event", "Ornament", "DoubleEvent", "Ornament.Ornament.DoubleEvent", "参与双倍内圈仪器活动" },
+                { "use_stamina", "Ornament", "UseStamina", "Ornament.Ornament.UseStamina", "使用开拓力刷内圈遗器" },
+                { "support_use", "DungeonSupport", "Use", "Ornament.DungeonSupport.Use", "使用支援" },
+                { "support_character", "DungeonSupport", "Character", "Ornament.DungeonSupport.Character", "支援角色" },
+                { "support_replace", "DungeonSupport", "Replace", "Ornament.DungeonSupport.Replace", "支援角色替换位置" },
+                { "extract_reserved", "TrailblazePower", "ExtractReservedTrailblazePower", "Ornament.TrailblazePower.ExtractReservedTrailblazePower", "取出后备开拓力" },
+                { "use_fuel", "TrailblazePower", "UseFuel", "Ornament.TrailblazePower.UseFuel", "使用燃料" },
+                { "fuel_only_planner", "TrailblazePower", "FuelOnlyPlanner", "Ornament.TrailblazePower.FuelOnlyPlanner", "仅在养成规划时使用燃料" },
+                { "fuel_reserve", "TrailblazePower", "FuelReserve", "Ornament.TrailblazePower.FuelReserve", "保留 X 燃料" },
+            } },
+            { "Assignment", {
+                { "claim_all", "Assignment", "ClaimAll", "Assignment.Assignment.ClaimAll", "再次派遣先前委托" },
+                { "name_1", "Assignment", "Name_1", "Assignment.Assignment.Name_1", "第1个委托选择" },
+                { "name_2", "Assignment", "Name_2", "Assignment.Assignment.Name_2", "第2个委托选择" },
+                { "name_3", "Assignment", "Name_3", "Assignment.Assignment.Name_3", "第3个委托选择" },
+                { "name_4", "Assignment", "Name_4", "Assignment.Assignment.Name_4", "第4个委托选择" },
+                { "duration", "Assignment", "Duration", "Assignment.Assignment.Duration", "派遣时长" },
+                { "event", "Assignment", "Event", "Assignment.Assignment.Event", "有活动时参加活动委托" },
+            } },
+            { "Freebies", {
+                { "support_reward", "Freebies", "SupportReward", "Freebies.Freebies.SupportReward", "领取支援奖励" },
+                { "mail_reward", "Freebies", "MailReward", "Freebies.Freebies.MailReward", "领取邮件奖励" },
+                { "redemption_code", "Freebies", "RedemptionCode", "Freebies.Freebies.RedemptionCode", "领取前瞻兑换码" },
+            } },
+            { "Weekly", {
+                { "weekly", "Weekly", "Name", "Weekly.Weekly.Name", "副本名称" },
+                { "team", "Weekly", "Team", "Weekly.Weekly.Team", "打本队伍" },
+                { "support_use", "DungeonSupport", "Use", "Weekly.DungeonSupport.Use", "使用支援" },
+                { "support_character", "DungeonSupport", "Character", "Weekly.DungeonSupport.Character", "支援角色" },
+                { "support_replace", "DungeonSupport", "Replace", "Weekly.DungeonSupport.Replace", "支援角色替换位置" },
+            } },
+            { "Rogue", {
+                { "world", "RogueWorld", "World", "Rogue.RogueWorld.World", "模拟宇宙关卡" },
+                { "path", "RogueWorld", "Path", "Rogue.RogueWorld.Path", "命途" },
+                { "bonus", "RogueWorld", "Bonus", "Rogue.RogueWorld.Bonus", "开拓祝福三选一" },
+                { "domain_strategy", "RogueWorld", "DomainStrategy", "Rogue.RogueWorld.DomainStrategy", "区域策略" },
+                { "use_immersifier", "RogueWorld", "UseImmersifier", "Rogue.RogueWorld.UseImmersifier", "使用沉浸器领取遗器" },
+                { "double_event", "RogueWorld", "DoubleEvent", "Rogue.RogueWorld.DoubleEvent", "参与双倍内圈遗器活动" },
+                { "weekly_farming", "RogueWorld", "WeeklyFarming", "Rogue.RogueWorld.WeeklyFarming", "每周刷100精英怪" },
+                { "use_stamina", "RogueWorld", "UseStamina", "Rogue.RogueWorld.UseStamina", "使用开拓力刷内圈遗器" },
+                { "preset_blessing_filter", "RogueBlessing", "PresetBlessingFilter", "Rogue.RogueBlessing.PresetBlessingFilter", "祝福过滤器" },
+                { "custom_blessing_filter", "RogueBlessing", "CustomBlessingFilter", "Rogue.RogueBlessing.CustomBlessingFilter", "自定义祝福过滤器" },
+                { "preset_curio_filter", "RogueBlessing", "PresetCurioFilter", "Rogue.RogueBlessing.PresetCurioFilter", "奇物过滤器" },
+                { "custom_curio_filter", "RogueBlessing", "CustomCurioFilter", "Rogue.RogueBlessing.CustomCurioFilter", "自定义奇物过滤器" },
+                { "preset_resonance_filter", "RogueBlessing", "PresetResonanceFilter", "Rogue.RogueBlessing.PresetResonanceFilter", "回响构音过滤器" },
+                { "custom_resonance_filter", "RogueBlessing", "CustomResonanceFilter", "Rogue.RogueBlessing.CustomResonanceFilter", "自定义回响构音过滤器" },
+                { "selection_strategy", "RogueBlessing", "SelectionStrategy", "Rogue.RogueBlessing.SelectionStrategy", "对于未解锁的图鉴" },
+                { "debug_mode", "RogueDebug", "DebugMode", "Rogue.RogueDebug.DebugMode", "调试模式" },
+                { "team", "RogueWorld", "Team", "Rogue.RogueWorld.Team", "模拟宇宙队伍", true },
+            } },
+            { "Daemon", {
+                { "aim_clicker", "Daemon", "AimClicker", "Daemon.Daemon.AimClicker", "点击被瞄准破坏物和敌人" },
+            } },
+            { "PlannerScan", {
+                { "result_add", "PlannerScan", "ResultAdd", "PlannerScan.PlannerScan.ResultAdd", "累加多次扫描结果" },
+            } },
+        };
+        static const std::vector<SrcField> empty;
+        auto it = table.find(task);
+        return it == table.end() ? empty : it->second;
+    }
+
+    static std::string field_path(const std::string& task, const std::string& key) {
+        for (const auto& f : task_fields(task)) {
+            if (key == f.key) return f.path;
+        }
+        return "";
+    }
+
+    static const mj::Value& zh_field(const mj::Value& zh, const char* group, const char* field) {
+        static const mj::Value empty = mj::Value::object();
+        const mj::Value* g = zh.find(group);
+        if (!g || !g->is_object()) return empty;
+        const mj::Value* f = g->find(field);
+        return (f && f->is_object()) ? *f : empty;
+    }
+
+    void refresh_catalog() {
+        if (src_dir_.empty()) return;
+        std::string args_txt, zh_txt, tpl_txt;
+        if (!util::read_file(src_dir_ + "\\module\\config\\argument\\args.json", args_txt)) return;
+        mj::Value args;
+        if (!mj::try_parse(args_txt, args) || !args.is_object()) return;
+        mj::Value zh, tpl;
+        bool have_zh = util::read_file(src_dir_ + "\\module\\config\\i18n\\zh-CN.json", zh_txt) &&
+                       mj::try_parse(zh_txt, zh) && zh.is_object();
+        bool have_tpl = util::read_file(src_dir_ + "\\config\\template.json", tpl_txt) &&
+                        mj::try_parse(tpl_txt, tpl) && tpl.is_object();
+        std::vector<mj::Value> cat = build_catalog();
+        for (auto& t : cat) {
+            const std::string task = t.get_str("name", "");
+            t.set("label", mj::Value(task_label(task)));
+            t.set("description", mj::Value(task_label(task)));
+            mj::Value params = mj::Value::array();
+            for (const auto& f : task_fields(task)) {
+                if (f.hidden) continue;
+                const mj::Value* g = args.find(task);
+                const mj::Value* gg = (g && g->is_object()) ? g->find(f.group) : nullptr;
+                const mj::Value* spec = (gg && gg->is_object()) ? gg->find(f.field) : nullptr;
+                if (!spec || !spec->is_object()) continue;
+                mj::Value p = mj::Value::object();
+                p.set("name", mj::Value(f.key));
+                p.set("required", false);
+                p.set("group", mj::Value(f.group));
+                std::string label = f.label, help, glabel = f.group, ghelp;
+                if (have_zh) {
+                    const mj::Value* zg = zh.find(f.group);
+                    if (zg && zg->is_object()) {
+                        if (const mj::Value* gi = zg->find("_info"); gi && gi->is_object()) {
+                            glabel = gi->get_str("name", glabel);
+                            ghelp = gi->get_str("help", "");
+                        }
+                    }
+                    const mj::Value& zf = zh_field(zh, f.group, f.field);
+                    label = zf.get_str("name", label);
+                    help = zf.get_str("help", "");
+                }
+                p.set("description", mj::Value(label));
+                if (!help.empty()) p.set("help", mj::Value(help));
+                p.set("group_label", mj::Value(glabel));
+                if (!ghelp.empty()) p.set("group_help", mj::Value(ghelp));
+                const std::string otype = spec->get_str("type", "");
+                const mj::Value* op = spec->find("option");
+                const bool has_opts = op && op->is_array() && !op->items().empty();
+                std::string ptype = "string";
+                if (otype == "checkbox" || otype == "state") ptype = "bool";
+                else if (otype == "select" || (otype == "input" && has_opts)) ptype = "select";
+                else if (otype == "input" || otype == "lock") {
+                    const mj::Value* vv = spec->find("value");
+                    ptype = (vv && vv->is_number()) ? "number" : "string";
+                } else if (otype == "textarea") {
+                    ptype = "text";
+                }
+                p.set("type", mj::Value(ptype));
+                bool has_def = false;
+                mj::Value defv;
+                if (have_tpl) {
+                    if (const mj::Value* tv = tpl.find_path(task + "." + f.group + "." + f.field);
+                        tv && !tv->is_null()) {
+                        defv = *tv;
+                        has_def = true;
+                    }
+                }
+                if (!has_def) {
+                    if (const mj::Value* av = spec->find("value"); av && !av->is_null()) {
+                        defv = *av;
+                        has_def = true;
+                    }
+                }
+                if (ptype == "bool" && !has_def) { defv = mj::Value(false); has_def = true; }
+                if (has_def) p.set("default", defv);
+                if (ptype == "select" && has_opts) {
+                    mj::Value opts = mj::Value::array();
+                    const mj::Value& zf = have_zh ? zh_field(zh, f.group, f.field) : mj::Value::object();
+                    for (auto& o : op->items()) {
+                        mj::Value oo = mj::Value::object();
+                        oo.set("value", o);
+                        std::string okey;
+                        if (o.is_bool()) okey = o.as_bool() ? "True" : "False";
+                        else if (o.is_number()) okey = std::to_string(o.as_int());
+                        else okey = o.as_string();
+                        std::string olab = okey;
+                        if (const mj::Value* lv = zf.find(okey); lv && lv->is_string()) {
+                            olab = lv->as_string();
+                        }
+                        oo.set("label", mj::Value(olab));
+                        opts.push(std::move(oo));
+                    }
+                    p.set("options", mj::Value(std::move(opts)));
+                }
+                params.push(std::move(p));
+            }
+            t.set("params", mj::Value(std::move(params)));
+        }
+        catalog_ = std::move(cat);
+    }
+
     static mj::Value mk_param(const char* name, const char* type, mj::Value defv, const char* desc) {
         mj::Value p = mj::Value::object();
         p.set("name", mj::Value(name));
@@ -566,31 +742,31 @@ private:
             for (auto& p : params) t["params"].push(std::move(p));
             v.push_back(std::move(t));
         };
-        add("Dungeon", "Daily", 1, "每日副本（刷开拓力）", {
+        add("Dungeon", "Daily", 1, "每日副本", {
             mk_param("dungeon", "string", mj::Value("Calyx_Golden_Treasures_Jarilo_VI"), "副本关卡名"),
             mk_param("team", "number", mj::Value((int64_t)1), "使用编队"),
             mk_param("use_fuel", "bool", mj::Value(false), "使用燃料补充开拓力"),
             mk_param("fuel_reserve", "number", mj::Value((int64_t)5), "保留燃料数量"),
         });
-        add("Ornament", "Daily", 1, "历战余响 / 内圈遗器", {
+        add("Ornament", "Daily", 1, "饰品提取", {
             mk_param("dungeon", "string", mj::Value("Divergent_Universe_Eternal_Comedy"), "副本关卡名"),
             mk_param("use_stamina", "bool", mj::Value(false), "使用开拓力"),
             mk_param("use_immersifier", "bool", mj::Value(true), "使用沉浸器"),
         });
-        add("DailyQuest", "Daily", 1, "每日实训", {});
+        add("DailyQuest", "Daily", 1, "每日任务", {});
         add("BattlePass", "Daily", 1, "无名勋礼", {});
-        add("Assignment", "Daily", 1, "委托派遣", {
+        add("Assignment", "Daily", 1, "委托", {
             mk_param("claim_all", "bool", mj::Value(true), "一键领取"),
             mk_param("duration", "number", mj::Value((int64_t)20), "委托时长（小时）"),
             mk_param("event", "bool", mj::Value(true), "活动委托"),
         });
-        add("DataUpdate", "Daily", 1, "更新资源数据", {});
-        add("Freebies", "Daily", 1, "兑换码 / 支援奖励", {
+        add("DataUpdate", "Daily", 1, "仪表盘更新", {});
+        add("Freebies", "Daily", 1, "白嫖奖励", {
             mk_param("support_reward", "bool", mj::Value(true), "支援奖励"),
             mk_param("mail_reward", "bool", mj::Value(true), "邮件奖励"),
             mk_param("redemption_code", "bool", mj::Value(true), "兑换码"),
         });
-        add("Weekly", "Weekly", 2, "历战余响（每周）", {
+        add("Weekly", "Weekly", 2, "历战余响", {
             mk_param("weekly", "string", mj::Value("Echo_of_War_The_Comedy_of_Doom"), "周本关卡名"),
             mk_param("team", "number", mj::Value((int64_t)1), "使用编队"),
         });
@@ -602,8 +778,8 @@ private:
             mk_param("weekly_farming", "bool", mj::Value(false), "每周积分 farming"),
             mk_param("team", "string", mj::Value(""), "使用编队"),
         });
-        add("Daemon", "Tool", 3, "后台守护", {});
-        add("PlannerScan", "Tool", 3, "养成规划扫描", {
+        add("Daemon", "Tool", 3, "剧情连点器", {});
+        add("PlannerScan", "Tool", 3, "角色养成规划", {
             mk_param("result_add", "bool", mj::Value(false), "把扫描结果加入规划"),
         });
         add("Start", "System", 4, "启动游戏", {});

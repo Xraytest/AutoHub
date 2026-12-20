@@ -23,6 +23,7 @@ struct PanelCtx {
     ParamMap& params;     // 任务参数（读/写）
     const std::string& exec_id;
     const std::string& task;
+    std::string kind;        // maa | maaend | src
     bool advanced = false;   // 官方「常规设置 / 高级设置」两页：同一面板只画其中一页
     std::function<std::string(const wchar_t*, const wchar_t*)> pick_file = nullptr;
     std::function<void(const std::string&, const wchar_t*, const wchar_t*)> pick_file_async = nullptr;
@@ -333,6 +334,220 @@ inline int pc_select(PanelCtx& c, const std::string& key,
     c.y += 36;
     c.note_bottom(y0 + 30);
     return cur;
+}
+
+inline bool panel_generic(PanelCtx& c, const std::vector<mj::Value>* specs);
+
+// ---- SRC（StarRailCopilot）通用面板 ----
+// 参数元数据由 src_adapter 从核心 module/config/argument/args.json 与
+// module/config/i18n/zh-CN.json 加载：分组标题/说明、字段标签/帮助、枚举选项
+// 均与官方一致；选项显示中文本地化标签，落盘仍写上游配置值。
+inline std::string pc_src_scalar_key(const mj::Value& v) {
+    if (v.is_bool()) return v.as_bool() ? "true" : "false";
+    if (v.is_int()) return std::to_string(v.as_int());
+    if (v.is_number()) {
+        char buf[40];
+        snprintf(buf, sizeof(buf), "%g", v.as_double());
+        return buf;
+    }
+    if (v.is_string()) return v.as_string();
+    return "";
+}
+
+inline std::vector<std::wstring> pc_wrap_lines(gui::Gui& g, const std::wstring& text,
+                                               int avail, HFONT f, int max_lines) {
+    std::vector<std::wstring> out;
+    if (text.empty() || avail <= 0 || max_lines <= 0) return out;
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        size_t nl = text.find(L'\n', pos);
+        std::wstring para = text.substr(pos, nl == std::wstring::npos ? std::wstring::npos : nl - pos);
+        if (!para.empty()) {
+            std::wstring line;
+            int used = 0;
+            for (wchar_t ch : para) {
+                if (ch == L'\r') continue;
+                int cw = g.text_size(std::wstring(1, ch), f).cx;
+                if (used + cw > avail && !line.empty()) {
+                    out.push_back(line);
+                    line.clear();
+                    used = 0;
+                }
+                line += ch;
+                used += cw;
+            }
+            if (!line.empty()) out.push_back(line);
+        }
+        if (nl == std::wstring::npos) break;
+        pos = nl + 1;
+    }
+    if ((int)out.size() > max_lines) {
+        out.resize((size_t)max_lines);
+        out.back() = g.ellipsize(out.back() + L"\u2026", avail, f);
+    } else if (!out.empty() && g.text_size(out.back(), f).cx > avail) {
+        out.back() = g.ellipsize(out.back(), avail, f);
+    }
+    return out;
+}
+
+inline bool panel_src(PanelCtx& c, const std::vector<mj::Value>* specs) {
+    if (!specs || specs->empty()) {
+        c.g.tip_line(c.x, c.y, c.right, L"\u8be5\u4efb\u52a1\u65e0\u53ef\u914d\u7f6e\u53c2\u6570");
+        c.note_bottom(c.y + 16);
+        c.y += 20;
+        return true;
+    }
+    bool grouped = false;
+    for (auto& p : *specs) {
+        if (p.has("group")) { grouped = true; break; }
+    }
+    if (!grouped) return panel_generic(c, specs);
+
+    const int total_w = c.right - c.x;
+    const int ctrl_w = total_w >= 340 ? 200 : (total_w >= 270 ? 160 : (std::max)(100, total_w * 45 / 100));
+    const int gap = 8;
+    const int lbl_w = (std::max)(72, total_w - ctrl_w - gap);
+    std::string cur_group;
+    bool first_group = true;
+
+    for (auto& p : *specs) {
+        const std::string key = p.get_str("name", "");
+        if (key.empty()) continue;
+        const std::string group = p.get_str("group", "");
+        if (group != cur_group) {
+            cur_group = group;
+            if (!first_group) c.y += 8;
+            first_group = false;
+            const std::wstring glabel = gui::widen(p.get_str("group_label", group));
+            c.g.text(c.x, c.y + 1, glabel, c.g.theme.text, c.g.font_bold);
+            c.y += 20;
+            c.g.divider({ c.x, c.y, c.right, c.y + 1 });
+            c.y += 6;
+            const std::wstring ghelp = gui::widen(p.get_str("group_help", ""));
+            if (!ghelp.empty()) {
+                auto gl = pc_wrap_lines(c.g, ghelp, total_w, c.g.font_small, 4);
+                for (auto& l : gl) {
+                    c.g.text_clipped({ c.x, c.y, c.right, c.y + 16 }, l, c.g.theme.dim, c.g.font_small);
+                    c.y += 15;
+                }
+                c.y += 2;
+            }
+            c.y += 2;
+            c.note_bottom(c.y);
+        }
+
+        const std::string type = p.get_str("type", "string");
+        const std::wstring label = gui::widen(p.get_str("description", key));
+        const std::wstring help = gui::widen(p.get_str("help", ""));
+        const std::string id = c.exec_id + ":" + c.task + ":" + key;
+
+        if (type == "bool") {
+            const int y0 = c.y;
+            CheckState st = c.get_once(key) ? CheckState::Once
+                          : (c.get_bool(key, p.get_bool("default", false))
+                                 ? CheckState::On : CheckState::Off);
+            RECT r{ c.x, c.y + 2, c.right, c.y + 26 };
+            int lines = 1;
+            bool chg = c.g.checkbox3(id.c_str(), r, label, st, &lines);
+            c.set_bool(key, st == CheckState::On, chg);
+            c.set_once(key, st == CheckState::Once, chg);
+            c.y += 26 + (lines > 1 ? 16 : 0);
+            if (!help.empty()) {
+                auto hl = pc_wrap_lines(c.g, help, c.right - (c.x + 24), c.g.font_small, 3);
+                for (auto& l : hl) {
+                    c.g.text_clipped({ c.x + 24, c.y, c.right, c.y + 16 }, l, c.g.theme.dim, c.g.font_small);
+                    c.y += 15;
+                }
+            }
+            c.y += 8;
+            c.note_bottom(y0 + 26);
+            continue;
+        }
+
+        const int row_top = c.y;
+        int ly = row_top;
+        auto ll = pc_wrap_lines(c.g, label, lbl_w, c.g.font_small, 2);
+        for (auto& l : ll) {
+            c.g.text_clipped({ c.x, ly, c.x + lbl_w, ly + 16 }, l, c.g.theme.text, c.g.font_small);
+            ly += 15;
+        }
+        if (!help.empty()) {
+            auto hl = pc_wrap_lines(c.g, help, lbl_w, c.g.font_small, 3);
+            for (auto& l : hl) {
+                c.g.text_clipped({ c.x, ly, c.x + lbl_w, ly + 16 }, l, c.g.theme.dim, c.g.font_small);
+                ly += 15;
+            }
+        }
+        RECT cr{ c.x + lbl_w + gap, row_top, c.right, row_top + 28 };
+        int row_bottom = cr.bottom + 2;
+
+        if (type == "select") {
+            std::vector<std::wstring> labels;
+            std::vector<mj::Value> vals;
+            if (const mj::Value* opts = p.find("options"); opts && opts->is_array()) {
+                for (auto& o : opts->items()) {
+                    std::string lab = o.get_str("label", "");
+                    const mj::Value* ov = o.find("value");
+                    mj::Value val = ov ? *ov : mj::Value(lab);
+                    if (lab.empty()) lab = pc_src_scalar_key(val);
+                    labels.push_back(gui::widen(lab));
+                    vals.push_back(std::move(val));
+                }
+            }
+            auto pit = c.params.find(key);
+            std::string cur_key;
+            if (pit != c.params.end()) cur_key = pc_src_scalar_key(pit->second);
+            else if (p.has("default")) cur_key = pc_src_scalar_key(p["default"]);
+            int cur_idx = -1;
+            for (size_t i = 0; i < vals.size(); ++i) {
+                if (pc_src_scalar_key(vals[i]) == cur_key ||
+                    (i < labels.size() && util::wide_to_utf8(labels[i]) == cur_key)) {
+                    cur_idx = (int)i;
+                    break;
+                }
+            }
+            if (cur_idx < 0) {
+                if (!cur_key.empty()) {
+                    labels.push_back(gui::widen(cur_key));
+                    vals.push_back(pit != c.params.end() ? pit->second
+                                                         : (p.has("default") ? p["default"] : mj::Value(cur_key)));
+                    cur_idx = (int)labels.size() - 1;
+                } else {
+                    cur_idx = 0;
+                }
+            }
+            int hit = labels.empty() ? -1
+                    : c.g.combo(id.c_str(), cr, labels, cur_idx, L"", false, labels.size() > 12);
+            int chosen = (hit >= 0 && hit < (int)vals.size()) ? hit : cur_idx;
+            if (chosen >= 0 && chosen < (int)vals.size()) {
+                auto it = c.params.find(key);
+                if (it == c.params.end() ||
+                    pc_src_scalar_key(it->second) != pc_src_scalar_key(vals[(size_t)chosen])) {
+                    c.params[key] = vals[(size_t)chosen];
+                }
+            }
+        } else if (type == "number") {
+            int v = c.get_int(key, (int)p.get_int("default", 0));
+            const int before = v;
+            c.g.number_input(id.c_str(), cr, L"", v, 1, -999999, 999999);
+            c.set_int(key, v, v != before);
+        } else if (type == "text") {
+            std::string v = c.get_str(key, p.get_str("default", ""));
+            const std::string before = v;
+            cr.bottom = cr.top + c.g.textarea_height(v, cr.right - cr.left);
+            row_bottom = cr.bottom + 2;
+            c.g.textarea(id.c_str(), cr, v, nullptr);
+            c.set_str(key, v, v != before);
+        } else {
+            std::string v = c.get_str(key, p.get_str("default", ""));
+            const std::string before = v;
+            c.g.text_input(id.c_str(), cr, v, nullptr);
+            c.set_str(key, v, v != before);
+        }
+        c.y = (std::max)(row_bottom, ly) + 8;
+        c.note_bottom(row_bottom);
+    }
+    return true;
 }
 
 // ================================================================ 各任务面板
@@ -1427,6 +1642,7 @@ inline bool panel_generic(PanelCtx& c, const std::vector<mj::Value>* specs) {
 inline bool draw_task_panel(PanelCtx& c, const std::vector<mj::Value>* specs = nullptr) {
     // 先用官方 default 预填充，保证面板打开即显示默认值
     c.apply_defaults(specs);
+    if (c.kind == "src") return panel_src(c, specs);
     if (c.task == "StartUp") return panel_startup(c);
     if (c.task == "Fight") return panel_fight(c);
     if (c.task == "Infrast") return panel_infrast(c);

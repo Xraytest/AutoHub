@@ -49,7 +49,8 @@ public:
         return hub_->executor_catalog(id, ttl);
     }
     void debug_refresh_snapshot() { refresh_snapshot(); }
-    void debug_select_task(const std::string& task);
+    void debug_select_task(const std::string& task, const std::string& exec_id = "");
+    void debug_select_exec(const std::string& exec_id);
     void debug_show_advanced() { advanced_view_ = true; }
     void debug_open_add_task();
     void debug_open_end_preset();

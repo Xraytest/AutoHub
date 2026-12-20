@@ -46,7 +46,60 @@ def run_suite(sandbox, exe):
     (fake / "src.py").write_text("class StarRailCopilot: pass\n", encoding="utf-8")
     (fake / "module" / "alas.py").write_text("class AzurLaneAutoScript: pass\n", encoding="utf-8")
     (fake / "toolkit" / "python.exe").write_bytes(b"MZ fixture")
-    (fake / "config" / "template.json").write_text("{}", encoding="utf-8")
+    arg_dir = fake / "module" / "config" / "argument"
+    i18n_dir = fake / "module" / "config" / "i18n"
+    arg_dir.mkdir(parents=True)
+    i18n_dir.mkdir(parents=True)
+    args = {
+        "Dungeon": {
+            "Dungeon": {
+                "Name": {"type": "select", "value": "do_not_use", "option": ["do_not_use", "Calyx_X"]},
+                "Team": {"type": "select", "value": 1, "option": [1, 2]},
+            },
+            "TrailblazePower": {
+                "UseFuel": {"type": "checkbox", "value": False},
+                "FuelReserve": {"type": "input", "value": 5},
+            },
+        },
+        "Ornament": {
+            "Ornament": {
+                "Dungeon": {"type": "select", "value": "Divergent_A", "option": ["Divergent_A", "Divergent_B"]},
+                "UseImmersifier": {"type": "state", "value": True, "option": [True, False]},
+            },
+        },
+        "Rogue": {
+            "RogueWorld": {
+                "World": {"type": "select", "value": "World_8", "option": ["World_8", "World_9"]},
+            },
+            "RogueBlessing": {
+                "CustomBlessingFilter": {"type": "textarea", "value": "A > B"},
+            },
+        },
+    }
+    zh = {
+        "Dungeon": {
+            "_info": {"name": "每日副本设置", "help": "打本清体力直到清空"},
+            "Name": {"name": "副本名称", "help": "默认打本设置", "do_not_use": "不参与每日副本", "Calyx_X": "材料：信用点（测试）"},
+            "Team": {"name": "打本队伍", "1": "1", "2": "2"},
+            "UseFuel": {"name": "使用燃料"},
+            "FuelReserve": {"name": "保留 X 燃料"},
+        },
+        "Ornament": {
+            "_info": {"name": "饰品提取设置", "help": ""},
+            "Dungeon": {"name": "副本名称", "Divergent_A": "饰品：测试 A", "Divergent_B": "饰品：测试 B"},
+            "UseImmersifier": {"name": "使用沉浸器领取遗器", "True": "已启用"},
+        },
+        "RogueWorld": {"_info": {"name": "模拟宇宙设置", "help": ""}, "World": {"name": "模拟宇宙关卡", "World_8": "第八世界", "World_9": "第九世界"}},
+        "RogueBlessing": {"_info": {"name": "祝福设置", "help": ""}, "CustomBlessingFilter": {"name": "自定义祝福过滤器", "help": "仅自定义时生效"}},
+    }
+    tpl = {
+        "Dungeon": {"Dungeon": {"Name": "do_not_use", "Team": 1}, "TrailblazePower": {"UseFuel": False, "FuelReserve": 5}},
+        "Ornament": {"Ornament": {"Dungeon": "Divergent_A", "UseImmersifier": True}},
+        "Rogue": {"RogueWorld": {"World": "World_8"}, "RogueBlessing": {"CustomBlessingFilter": "A > B"}},
+    }
+    (arg_dir / "args.json").write_text(json.dumps(args, ensure_ascii=False), encoding="utf-8")
+    (i18n_dir / "zh-CN.json").write_text(json.dumps(zh, ensure_ascii=False), encoding="utf-8")
+    (fake / "config" / "template.json").write_text(json.dumps(tpl, ensure_ascii=False), encoding="utf-8")
 
     rc, out, err = run(exe, ["--import-core", "src", str(fake)])
     check("--import-core src 导入最小 SRC 目录", rc == 0 and "IMPORTED" in out and "version=0.5.8" in out,
@@ -78,11 +131,58 @@ def run_suite(sandbox, exe):
     check("SRC 任务目录完整（14 项）", rc == 0 and expected.issubset(names) and "tasks=14" in out,
           f"rc={rc} missing={sorted(expected - names)}")
 
-    # 任务参数面板：选中 Dungeon 的渲染路径（真实核心下走通用参数面板）
+    # 任务参数目录：从核心 args.json / zh-CN.json / template.json 动态生成类型与下拉选项
+    src_id = src_execs[0]["id"]
+    rc, out, err = run(exe, ["--cli", "tasks", src_id, "--json"], timeout=60)
+    lines = [ln for ln in out.splitlines() if ln.strip().startswith("[")]
+    cat = {t["name"]: t for t in json.loads(lines[-1])} if rc == 0 and lines else {}
+    dparams = {p["name"]: p for p in cat.get("Dungeon", {}).get("params", [])}
+    dname = dparams.get("dungeon", {})
+    dteam = dparams.get("team", {})
+    check("SRC 任务显示名对齐官方中文名",
+          cat.get("Dungeon", {}).get("description") == "每日副本"
+          and cat.get("Ornament", {}).get("description") == "饰品提取"
+          and cat.get("Assignment", {}).get("description") == "委托"
+          and cat.get("Daemon", {}).get("description") == "剧情连点器",
+          str({k: cat.get(k, {}).get("description") for k in ("Dungeon", "Ornament", "Assignment", "Daemon")}))
+    check("枚举项渲染为 select 并带本地化选项",
+          dname.get("type") == "select" and dname.get("description") == "副本名称"
+          and [o.get("label") for o in dname.get("options", [])] == ["不参与每日副本", "材料：信用点（测试）"]
+          and dname.get("default") == "do_not_use",
+          json.dumps(dname, ensure_ascii=False)[:220])
+    check("数字选项保留整数类型供配置写回",
+          dteam.get("type") == "select" and dteam.get("description") == "打本队伍"
+          and [o.get("value") for o in dteam.get("options", [])] == [1, 2]
+          and dteam.get("default") == 1,
+          json.dumps(dteam, ensure_ascii=False)[:180])
+    dfuel = dparams.get("use_fuel", {})
+    dres = dparams.get("fuel_reserve", {})
+    check("勾选项为 bool、数值项为 number",
+          dfuel.get("type") == "bool" and dfuel.get("default") is False
+          and dres.get("type") == "number" and dres.get("default") == 5,
+          f"use_fuel={dfuel.get('type')} fuel_reserve={dres.get('type')}")
+    rparams = {p["name"]: p for p in cat.get("Rogue", {}).get("params", [])}
+    rfilter = rparams.get("custom_blessing_filter", {})
+    check("textarea 字段识别为多行文本并带分组元数据",
+          rfilter.get("type") == "text" and rfilter.get("group") == "RogueBlessing"
+          and rfilter.get("group_label") == "祝福设置"
+          and rfilter.get("description") == "自定义祝福过滤器",
+          json.dumps(rfilter, ensure_ascii=False)[:220])
+
+    # 任务参数面板：--dump-exec 直接选中 SRC 执行器与任务离屏渲染
     png = sandbox / "executor.png"
-    rc, out, err = run(exe, ["--dump-render", str(png), "executor", "--task", "Dungeon"], timeout=120)
-    check("SRC 执行器页离屏渲染成功", rc == 0 and png.is_file() and png.stat().st_size > 1000,
+    rc, out, err = run(exe, ["--dump-size", "1400x900", "--dump-exec", src_id,
+                             "--dump-render", str(png), "executor", "Dungeon"], timeout=120)
+    check("SRC 执行器页离屏渲染成功（--dump-exec 选中 SRC）",
+          rc == 0 and png.is_file() and png.stat().st_size > 1000 and f"selected exec={src_id}" in (out + err),
           f"rc={rc} size={png.stat().st_size if png.exists() else 0}")
+
+    png_rogue = sandbox / "executor_rogue.png"
+    rc, out, err = run(exe, ["--dump-size", "1400x900", "--dump-exec", src_id,
+                             "--dump-render", str(png_rogue), "executor", "Rogue"], timeout=120)
+    check("SRC 多行文本配置页离屏渲染成功",
+          rc == 0 and png_rogue.is_file() and png_rogue.stat().st_size > 1000,
+          f"rc={rc} size={png_rogue.stat().st_size if png_rogue.exists() else 0}")
 
     png_core = sandbox / "cores.png"
     rc, out, err = run(exe, ["--dump-render", str(png_core), "cores"], timeout=120)
