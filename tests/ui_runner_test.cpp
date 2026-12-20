@@ -578,11 +578,13 @@ int main() {
         s.update_auto_install = true;
         s.update_auto_maa = true;
         s.update_auto_maaend = false;
+        s.update_auto_src = true;
         hub::AppSettings r = hub::AppSettings::from_json(s.to_json());
         assert(r.update_auto_download == true);
         assert(r.update_auto_install == true);
         assert(r.update_auto_maa == true);      // 开关经 to_json/from_json 不丢
         assert(r.update_auto_maaend == false);
+        assert(r.update_auto_src == true);
         // 旧配置（无 update_auto_* 键）→ 默认 false，绝不能凭空开启自动更新
         mj::Value legacy = mj::Value::object();
         mj::Value su = mj::Value::object();
@@ -591,7 +593,12 @@ int main() {
         hub::AppSettings l = hub::AppSettings::from_json(legacy);
         assert(l.update_auto_maa == false);
         assert(l.update_auto_maaend == false);
+        assert(l.update_auto_src == false);
         assert(l.update_check_on_start == true);
+        assert(hub::CoreManager::extract_src_version("StarRailCopilot 0.5.8") == "0.5.8");
+        assert(hub::CoreManager::extract_src_version("StarRailCopilot_0.5.8_fullcn.7z") == "0.5.8");
+        assert(hub::CoreManager::extract_src_version("v2026.10.31") == "2026.10.31");
+        assert(hub::CoreManager::extract_src_version("no version").empty());
     }
 
     // 12. 任务副本键：UI/持久化使用实例键，核心排序与执行使用基础类型。

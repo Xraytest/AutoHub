@@ -73,7 +73,7 @@ struct CoreInfo {
 struct UpdateInfo {
     bool ok = false;
     std::string error;
-    std::string kind;            // maa | maaend（由调用方填充）
+    std::string kind;            // maa | maaend | src（由调用方填充）
     std::string current;         // 当前版本（探测值）
     std::string current_tag;     // 当前核心记录的 release tag（可空）
     std::string latest;          // 上游版本名（tag_name / Mirror酱 version_name）
@@ -596,6 +596,24 @@ public:
         return false;
     }
 
+    // 从 StarRailCopilot 发行名/资产名（如 StarRailCopilot 0.5.8 / StarRailCopilot_0.5.8_fullcn.7z）
+    // 提取语义版本号，避免用发布日期 tag(v2026.10.31) 与包内版本(0.5.8) 直接比较。
+    static std::string extract_src_version(const std::string& text) {
+        for (size_t i = 0; i < text.size(); ++i) {
+            if (text[i] < '0' || text[i] > '9') continue;
+            if (i > 0 && ((text[i - 1] >= '0' && text[i - 1] <= '9') || text[i - 1] == '.')) continue;
+            size_t j = i, dots = 0, digits = 0;
+            while (j < text.size()) {
+                if (text[j] >= '0' && text[j] <= '9') { ++digits; ++j; }
+                else if (text[j] == '.' && dots < 2 && j + 1 < text.size()
+                         && text[j + 1] >= '0' && text[j + 1] <= '9') { ++dots; ++j; }
+                else break;
+            }
+            if (dots == 2 && digits >= 3) return text.substr(i, j - i);
+        }
+        return "";
+    }
+
     // ---------------------------------------------------------------- 更新检查
     // 对齐 MAA 官方 Update 组：VersionType(stable/beta/nightly) / UpdateSource / GitHubToken
     // current: 当前版本（探测值）；current_tag: 当前核心记录的 release tag（可空）
@@ -607,7 +625,7 @@ public:
         ui.current_tag = current_tag;
         std::string repo = kind == "maa"
             ? "MaaAssistantArknights/MaaAssistantArknights"
-            : "MaaEnd/MaaEnd";
+            : (kind == "maaend" ? "MaaEnd/MaaEnd" : "LmeSzinc/StarRailCopilot");
         std::string cdk = settings ? settings->mirrorchyan_cdk : "";
         std::string ver_type = settings ? settings->update_version_type : "stable";
         std::string src_pref = settings ? settings->update_source : "auto";
@@ -617,13 +635,15 @@ public:
         if (!gh_token.empty()) headers.push_back({ "Authorization", "Bearer " + gh_token });
         headers.push_back({ "Accept", "application/vnd.github+json" });
 
-        // stable 用 /releases/latest（GitHub 自动跳过 prerelease）；beta/nightly 用列表过滤
+        // stable 用 /releases/latest（GitHub 自动跳过 prerelease）；beta/nightly 用列表过滤。
+        // StarRailCopilot 只有 stable 发行线（发布 tag 是日期），始终取 latest。
         std::string gh_path = "/releases/latest";
-        if (ver_type == "beta" || ver_type == "nightly") gh_path = "/releases?per_page=20";
+        if (kind != "src" && (ver_type == "beta" || ver_type == "nightly"))
+            gh_path = "/releases?per_page=20";
 
         std::vector<std::pair<std::string, std::string>> sources;
         auto add_mirror = [&]() {
-            if (cdk.empty()) return;
+            if (kind == "src" || cdk.empty()) return;
             std::string rid = kind == "maa" ? "MAA" : "MaaEnd";
             std::string ch = ver_type.empty() ? "stable" : ver_type;
             sources.push_back({ "Mirror酱",
@@ -682,37 +702,42 @@ public:
                 ui.source_name = name;
                 auto* assets = rel->find("assets");
                 if (assets && assets->is_array()) {
-                    for (auto& a : assets->items()) {
-                        std::string n = a.get_str("name", "");
-                        std::string lower = n;
-                        std::transform(lower.begin(), lower.end(), lower.begin(),
-                                       [](int c) { return (char)::tolower(c); });
-                        // 注意 "x86_64" 不含 "x64" 子串，必须显式枚举；并排除 arm 包
-                        bool is_arm = lower.find("aarch64") != std::string::npos
-                                   || lower.find("arm64") != std::string::npos;
-                        bool is_x64 = lower.find("x86_64") != std::string::npos
-                                   || lower.find("x64") != std::string::npos
-                                   || lower.find("amd64") != std::string::npos;
-                        if (!is_arm && is_x64
-                            && lower.find("win") != std::string::npos
-                            && lower.size() > 4 && lower.substr(lower.size() - 4) == ".zip") {
-                            ui.download_url = a.get_str("browser_download_url", "");
-                            ui.asset_name = n;
-                            ui.asset_size = a.get_int("size", 0);
-                            ui.asset_sha256 = a.get_str("digest", "");
-                            break;
-                        }
-                    }
-                    if (ui.download_url.empty()) {
+                    if (kind == "src") {
+                        // 官方提供 fullcn.7z（中文）与 full.7z（英文完整包）；优先 fullcn，兼容未来 zip。
+                        const mj::Value* best = nullptr;
+                        int best_rank = 99;
                         for (auto& a : assets->items()) {
                             std::string n = a.get_str("name", "");
                             std::string lower = n;
                             std::transform(lower.begin(), lower.end(), lower.begin(),
-                                       [](int c) { return (char)::tolower(c); });
-                            // 回退时同样排除 arm 包，避免在 x64 机器上拉到 aarch64 核心
+                                           [](int c) { return (char)::tolower(c); });
+                            bool is_7z = lower.size() > 3 && lower.substr(lower.size() - 3) == ".7z";
+                            bool is_zip = lower.size() > 4 && lower.substr(lower.size() - 4) == ".zip";
+                            if ((!is_7z && !is_zip) || lower.find("source") != std::string::npos) continue;
+                            int rank = lower.find("fullcn") != std::string::npos ? 0
+                                     : (lower.find("full") != std::string::npos ? 1 : 2);
+                            if (rank < best_rank) { best = &a; best_rank = rank; }
+                        }
+                        if (best) {
+                            ui.download_url = best->get_str("browser_download_url", "");
+                            ui.asset_name = best->get_str("name", "");
+                            ui.asset_size = best->get_int("size", 0);
+                            ui.asset_sha256 = best->get_str("digest", "");
+                        }
+                    } else {
+                        for (auto& a : assets->items()) {
+                            std::string n = a.get_str("name", "");
+                            std::string lower = n;
+                            std::transform(lower.begin(), lower.end(), lower.begin(),
+                                           [](int c) { return (char)::tolower(c); });
+                            // 注意 "x86_64" 不含 "x64" 子串，必须显式枚举；并排除 arm 包
                             bool is_arm = lower.find("aarch64") != std::string::npos
                                        || lower.find("arm64") != std::string::npos;
-                            if (!is_arm
+                            bool is_x64 = lower.find("x86_64") != std::string::npos
+                                       || lower.find("x64") != std::string::npos
+                                       || lower.find("amd64") != std::string::npos;
+                            if (!is_arm && is_x64
+                                && lower.find("win") != std::string::npos
                                 && lower.size() > 4 && lower.substr(lower.size() - 4) == ".zip") {
                                 ui.download_url = a.get_str("browser_download_url", "");
                                 ui.asset_name = n;
@@ -721,15 +746,47 @@ public:
                                 break;
                             }
                         }
+                        if (ui.download_url.empty()) {
+                            for (auto& a : assets->items()) {
+                                std::string n = a.get_str("name", "");
+                                std::string lower = n;
+                                std::transform(lower.begin(), lower.end(), lower.begin(),
+                                           [](int c) { return (char)::tolower(c); });
+                                // 回退时同样排除 arm 包，避免在 x64 机器上拉到 aarch64 核心
+                                bool is_arm = lower.find("aarch64") != std::string::npos
+                                           || lower.find("arm64") != std::string::npos;
+                                if (!is_arm
+                                    && lower.size() > 4 && lower.substr(lower.size() - 4) == ".zip") {
+                                    ui.download_url = a.get_str("browser_download_url", "");
+                                    ui.asset_name = n;
+                                    ui.asset_size = a.get_int("size", 0);
+                                    ui.asset_sha256 = a.get_str("digest", "");
+                                    break;
+                                }
+                            }
+                        }
                     }
+                }
+                if (kind == "src") {
+                    std::string ver = extract_src_version(rel->get_str("name", ""));
+                    if (ver.empty()) ver = extract_src_version(ui.asset_name);
+                    if (ver.empty()) ver = ui.latest_tag;
+                    ui.latest = ver;
                 }
             }
             if (ui.latest.empty()) continue;
             if (ui.download_url.empty()) continue;
             ui.ok = true;
             // 版本比较优先 tag vs tag：MaaEnd 的 release tag(v3.0.0) 与 interface.json 版本
-            // (5.15.0-beta.1) 口径不同，用数字比较会永远判「有更新」
-            if (!current_tag.empty()) {
+            // (5.15.0-beta.1) 口径不同，用数字比较会永远判「有更新」。
+            // StarRailCopilot 的 release tag 是日期(v2026.10.31)、包版本是 0.5.8，按包版本比较。
+            if (kind == "src") {
+                std::string cur = !current.empty() ? current : current_tag;
+                std::string latest_v = extract_src_version(ui.latest);
+                if (latest_v.empty()) latest_v = ui.latest;
+                ui.has_update = cur.empty() || normalize_ver(cur) != normalize_ver(latest_v);
+                ui.tag_mismatch = false;
+            } else if (!current_tag.empty()) {
                 ui.has_update = normalize_ver(ui.latest_tag) != normalize_ver(current_tag);
             } else {
                 ui.has_update = normalize_ver(ui.latest_tag) != normalize_ver(current);
@@ -760,6 +817,37 @@ public:
         return http_download(url, dest, progress, settings);
     }
 
+    // StarRailCopilot 官方完整包（full/fullcn.7z）只带 bootstrap、工具链与 .git 对象库，
+    // 解包后需用包内自带 Git 执行一次离线 reset --hard，把任务代码（src.py/module 等）检出到工作区。
+    static bool materialize_src_tree(const std::string& root) {
+        std::vector<std::string> queue{ root };
+        for (int depth = 0; depth < 4 && !queue.empty(); ++depth) {
+            std::vector<std::string> next;
+            for (auto& d : queue) {
+                const std::string git = d + "\\toolkit\\Git\\bin\\git.exe";
+                if (util::file_exists(git) && util::dir_exists(d + "\\.git")) {
+                    std::string out, err;
+                    const std::wstring cmd = L"\"" + util::utf8_to_wide(git) + L"\" -C \"" +
+                                             util::utf8_to_wide(d) + L"\" reset --hard";
+                    (void)util::run_capture(cmd, out, 180000, &err);
+                    return valid_core_dir("src", d);
+                }
+                WIN32_FIND_DATAW fd;
+                HANDLE h = FindFirstFileW(util::utf8_to_wide(d + "\\*").c_str(), &fd);
+                if (h == INVALID_HANDLE_VALUE) continue;
+                do {
+                    if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+                    std::wstring name = fd.cFileName;
+                    if (name == L"." || name == L"..") continue;
+                    next.push_back(d + "\\" + util::wide_to_utf8(name));
+                } while (FindNextFileW(h, &fd));
+                FindClose(h);
+            }
+            queue = next;
+        }
+        return false;
+    }
+
     static bool extract_zip(const std::string& zip_path, const std::string& out_dir,
                             DWORD timeout_ms = 600000) {
         util::ensure_dir(out_dir);
@@ -767,8 +855,21 @@ public:
         const auto temp = util::utf8_to_wide(util::runtime_temp_dir());
         auto env = util::make_env_block(L"", temp);
         if (wd.empty() || temp.empty() || env.empty()) return false;
-        std::wstring cmd = L"tar.exe -xf \"" + util::utf8_to_wide(util::absolute_path(zip_path)) + L"\" -C \""
-                           + util::utf8_to_wide(util::absolute_path(out_dir)) + L"\"";
+        std::string lower = zip_path;
+        std::transform(lower.begin(), lower.end(), lower.begin(),
+                       [](unsigned char c) { return (char)::tolower(c); });
+        const bool is_7z = lower.size() >= 3 && lower.compare(lower.size() - 3, 3, ".7z") == 0;
+        std::wstring extractor = L"tar.exe";
+        if (is_7z) {
+            // SRC 官方发行包是 .7z；Windows 11 自带 System32\tar.exe（bsdtar/libarchive）可解。
+            wchar_t win_dir[MAX_PATH] = { 0 };
+            const UINT n = GetWindowsDirectoryW(win_dir, MAX_PATH);
+            if (!n || n >= MAX_PATH) return false;
+            extractor = std::wstring(win_dir) + L"\\System32\\tar.exe";
+            if (!util::file_exists(util::wide_to_utf8(extractor))) return false;
+        }
+        std::wstring cmd = L"\"" + extractor + L"\" -xf \"" + util::utf8_to_wide(util::absolute_path(zip_path))
+                           + L"\" -C \"" + util::utf8_to_wide(util::absolute_path(out_dir)) + L"\"";
         STARTUPINFOW si{};
         si.cb = sizeof(si);
         si.dwFlags = STARTF_USESHOWWINDOW;
@@ -808,7 +909,8 @@ public:
                                  const std::string& expected_sha256 = "",
                                  std::string* installed_version = nullptr,
                                  bool* already_latest = nullptr,
-                                 std::mutex* stage_mtx = nullptr) {
+                                 std::mutex* stage_mtx = nullptr,
+                                 const std::string& version_hint = "") {
         auto set_stage = [&](const std::string& s) {
             if (!stage) return;
             if (stage_mtx) {
@@ -852,9 +954,17 @@ public:
         }
         set_stage("解压中");
         std::string out_dir = tmp + "\\extract";
-        if (!extract_zip(zip, out_dir, 300000)) return "";
+        if (!extract_zip(zip, out_dir, kind == "src" ? 900000 : 300000)) {
+            set_stage("解压失败");
+            return "";
+        }
 
         set_stage("校验中");
+        if (kind == "src") {
+            set_stage("初始化核心工作区");
+            materialize_src_tree(out_dir);
+            set_stage("校验中");
+        }
         // 在解包目录中查找核心目录（可能在子目录里）
         std::string core_dir = find_core_dir(kind, out_dir);
         if (core_dir.empty()) {
@@ -865,6 +975,8 @@ public:
         // 移入 MaaHub 内部 cores 目录：<cores_root>\<kind>-<version>
         CoreManager self(dir_of_state(), default_cores_root());
         std::string version = probe_version(kind, core_dir);
+        // SRC 官方包内目录名固定为 StarRailCopilot，不含版本号；版本由调用方从 release 名称提供。
+        if (kind == "src" && !version_hint.empty()) version = version_hint;
         if (installed_version) *installed_version = version;
 
         // 同版本 / 同 tag 已登记 → 直接复用（不重复占盘）
@@ -924,13 +1036,16 @@ public:
         c.kind = kind;
         c.path = dest;
         c.name = display_name.empty()
-            ? (std::string(kind == "maa" ? "MAA Core" : "MaaEnd Core"))
+            ? (kind == "maa" ? std::string("MAA Core")
+               : (kind == "maaend" ? std::string("MaaEnd Core") : std::string("StarRailCopilot")))
             : display_name;
         c.source = "download";
         c.release_tag = release_tag;
         c.created_at = util::now_sec();
         c.version = version;
-        c.core_ver = probe_dll_version(kind, dest);
+        c.core_ver = kind == "src" ? version : probe_dll_version(kind, dest);
+        if (kind == "src" && !version.empty())
+            util::write_file(dest + "\\.maahub-src-version", version);
         {
             std::lock_guard<std::mutex> lk(self.mtx_);
             self.cores_.push_back(c);

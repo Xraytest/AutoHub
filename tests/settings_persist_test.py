@@ -13,11 +13,11 @@ CASES = [
     {"auto_start": True, "start_minimized": True, "start_run": False,
      "update_check_on_start": False, "update_auto_download": True,
      "update_auto_install": False,
-     "update_auto_maa": False, "update_auto_maaend": True},
+     "update_auto_maa": False, "update_auto_maaend": True, "update_auto_src": True},
     {"auto_start": False, "start_minimized": False, "start_run": True,
      "update_check_on_start": True, "update_auto_download": False,
      "update_auto_install": True,
-     "update_auto_maa": True, "update_auto_maaend": False},
+     "update_auto_maa": True, "update_auto_maaend": False, "update_auto_src": False},
 ]
 
 # 定时页布局样式（ui.sched_layout）：缺省/非法值回退双列，用户选择原样回读

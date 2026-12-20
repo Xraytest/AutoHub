@@ -36,6 +36,7 @@ struct AppSettings {
     // 检查到新版后按 update_auto_download / update_auto_install 两级策略处理
     bool update_auto_maa = false;           // MAA 核心自动更新
     bool update_auto_maaend = false;        // MaaEnd 核心自动更新
+    bool update_auto_src = false;           // StarRailCopilot 核心自动更新
     std::string update_version_type = "stable";  // 更新渠道：stable | beta | nightly
     std::string update_source = "auto";          // 更新源：auto | github | mirrorchyan
     std::string github_token;                    // GitHub API Token（提高限额）
@@ -89,6 +90,7 @@ struct AppSettings {
         st.set("update_auto_install", update_auto_install);
         st.set("update_auto_maa", update_auto_maa);
         st.set("update_auto_maaend", update_auto_maaend);
+        st.set("update_auto_src", update_auto_src);
         st.set("update_version_type", update_version_type);
         st.set("update_source", update_source);
         st.set("github_token", github_token);
@@ -139,6 +141,7 @@ struct AppSettings {
             s.update_auto_install = su->get_bool("update_auto_install", false);
             s.update_auto_maa = su->get_bool("update_auto_maa", false);
             s.update_auto_maaend = su->get_bool("update_auto_maaend", false);
+            s.update_auto_src = su->get_bool("update_auto_src", false);
             s.update_version_type = su->get_str("update_version_type", "stable");
             s.update_source = su->get_str("update_source", "auto");
             s.github_token = su->get_str("github_token", "");
