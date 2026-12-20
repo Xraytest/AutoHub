@@ -1120,17 +1120,23 @@ public:
         int vpad = ((r.bottom - r.top) - box) / 2;
         if (vpad < 0) vpad = 0;
         RECT br{ r.left, r.top + vpad, r.left + box, r.top + vpad + box };
-        // 未选中 = 白/浅底 + 独立方框描边（border 过淡，白底仅 1.2:1）；
-        // 选中 = DarkPrimaryBrush 实底 + 白勾；null（仅一次）视觉等同未选中。
+        // HandyControl CheckBoxBaseStyle：
+        //   未选中 = 浅底 + 方框描边；选中 = DarkPrimaryBrush 实底 + 白勾；
+        //   IsChecked=null（右键「仅一次」）= 框内主色圆角方块（Margin 2、Radius 2），
+        //   文字保持正常颜色（只有中间态标记不同）。
         COLORREF fill_c = theme.checkbox_bg, line_c = theme.checkbox_border;
-        COLORREF label_c = (st == CheckState::Once) ? theme.trace_text : theme.text;
+        COLORREF label_c = theme.text;
         COLORREF check_c = RGB(255, 255, 255);
+        COLORREF mark_c = theme.primary;
         if (!enabled) {
             // 先定禁用配色再画：原顺序把 fill/line 的覆盖写在 round_rect 之后，禁用了也显示成可用态
             fill_c = theme.disabled_bg;
             line_c = theme.disabled_border;
             label_c = theme.disabled_text;
             check_c = theme.disabled_text;
+            mark_c = RGB((GetRValue(theme.primary) * 2 + GetRValue(fill_c) * 3) / 5,
+                         (GetGValue(theme.primary) * 2 + GetGValue(fill_c) * 3) / 5,
+                         (GetBValue(theme.primary) * 2 + GetBValue(fill_c) * 3) / 5);
         } else if (st == CheckState::On) {
             fill_c = theme.primary;
             line_c = theme.primary;
@@ -1144,9 +1150,11 @@ public:
             LineTo(dc_, br.left + 13, br.top + 4);
             SelectObject(dc_, old);
             DeleteObject(p);
+        } else if (st == CheckState::Once) {
+            RECT mark{ br.left + 2, br.top + 2, br.right - 2, br.bottom - 2 };
+            round_rect(mark, mark_c, CLR_INVALID, 2);
         }
         // 官方 CheckBox 文字 TextWrapping=Wrap：窄列下长标签换行显示，不被裁切
-        // null 态文字色 = TraceLogBrush（Light #808080），这是官方唯一的「仅一次」提示
         int tx = r.left + box + 8;
         int avail = r.right - tx;
         SIZE full = text_size(label, font);

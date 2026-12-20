@@ -60,12 +60,14 @@ def run_suite(sandbox, exe):
                 "UseFuel": {"type": "checkbox", "value": False},
                 "FuelReserve": {"type": "input", "value": 5},
             },
+            "Scheduler": {"Enable": {"type": "checkbox", "value": True}},
         },
         "Ornament": {
             "Ornament": {
                 "Dungeon": {"type": "select", "value": "Divergent_A", "option": ["Divergent_A", "Divergent_B"]},
                 "UseImmersifier": {"type": "state", "value": True, "option": [True, False]},
             },
+            "Scheduler": {"Enable": {"type": "checkbox", "value": True}},
         },
         "Rogue": {
             "RogueWorld": {
@@ -74,8 +76,15 @@ def run_suite(sandbox, exe):
             "RogueBlessing": {
                 "CustomBlessingFilter": {"type": "textarea", "value": "A > B"},
             },
+            "Scheduler": {"Enable": {"type": "checkbox", "value": True}},
+        },
+        "Daemon": {
+            "Daemon": {"Enable": {"type": "checkbox", "value": True}},
         },
     }
+    for sched_task in ("Assignment", "Freebies", "Weekly", "DailyQuest", "BattlePass",
+                       "DataUpdate", "Restart"):
+        args[sched_task] = {"Scheduler": {"Enable": {"type": "checkbox", "value": True}}}
     zh = {
         "Dungeon": {
             "_info": {"name": "每日副本设置", "help": "打本清体力直到清空"},
@@ -91,12 +100,20 @@ def run_suite(sandbox, exe):
         },
         "RogueWorld": {"_info": {"name": "模拟宇宙设置", "help": ""}, "World": {"name": "模拟宇宙关卡", "World_8": "第八世界", "World_9": "第九世界"}},
         "RogueBlessing": {"_info": {"name": "祝福设置", "help": ""}, "CustomBlessingFilter": {"name": "自定义祝福过滤器", "help": "仅自定义时生效"}},
+        "Scheduler": {"_info": {"name": "启用该功能", "help": ""}, "Enable": {"name": "启用该功能"}},
+        "Daemon": {"_info": {"name": "剧情连点器设置", "help": ""}, "Enable": {"name": "启用剧情连点器"}},
     }
     tpl = {
         "Dungeon": {"Dungeon": {"Name": "do_not_use", "Team": 1}, "TrailblazePower": {"UseFuel": False, "FuelReserve": 5}},
         "Ornament": {"Ornament": {"Dungeon": "Divergent_A", "UseImmersifier": True}},
-        "Rogue": {"RogueWorld": {"World": "World_8"}, "RogueBlessing": {"CustomBlessingFilter": "A > B"}},
+        "Rogue": {"RogueWorld": {"World": "World_8"}, "RogueBlessing": {"CustomBlessingFilter": "A > B"}, "Scheduler": {"Enable": True}},
+        "Daemon": {"Daemon": {"Enable": True}},
     }
+    tpl["Dungeon"]["Scheduler"] = {"Enable": True}
+    tpl["Ornament"]["Scheduler"] = {"Enable": True}
+    for sched_task in ("Assignment", "Freebies", "Weekly", "DailyQuest", "BattlePass",
+                       "DataUpdate", "Restart"):
+        tpl[sched_task] = {"Scheduler": {"Enable": True}}
     (arg_dir / "args.json").write_text(json.dumps(args, ensure_ascii=False), encoding="utf-8")
     (i18n_dir / "zh-CN.json").write_text(json.dumps(zh, ensure_ascii=False), encoding="utf-8")
     (fake / "config" / "template.json").write_text(json.dumps(tpl, ensure_ascii=False), encoding="utf-8")
@@ -161,6 +178,20 @@ def run_suite(sandbox, exe):
           dfuel.get("type") == "bool" and dfuel.get("default") is False
           and dres.get("type") == "number" and dres.get("default") == 5,
           f"use_fuel={dfuel.get('type')} fuel_reserve={dres.get('type')}")
+    sched_tasks = ("Dungeon", "Ornament", "Assignment", "Freebies", "Weekly", "Rogue",
+                   "DailyQuest", "BattlePass", "DataUpdate", "Restart")
+    sched_missing = []
+    for t in sched_tasks:
+        sp = {p["name"]: p for p in cat.get(t, {}).get("params", [])}.get("scheduler_enable")
+        if not sp or sp.get("type") != "bool" or sp.get("default") is not True:
+            sched_missing.append(t)
+    dparams_all = {p["name"]: p for p in cat.get("Daemon", {}).get("params", [])}
+    daemon_enable = dparams_all.get("enable", {})
+    check("Core 默认勾选项补全（Scheduler.Enable / Daemon.Enable）",
+          not sched_missing and daemon_enable.get("type") == "bool"
+          and daemon_enable.get("default") is True
+          and daemon_enable.get("description") == "启用剧情连点器",
+          f"missing={sched_missing} daemon={daemon_enable}")
     rparams = {p["name"]: p for p in cat.get("Rogue", {}).get("params", [])}
     rfilter = rparams.get("custom_blessing_filter", {})
     check("textarea 字段识别为多行文本并带分组元数据",

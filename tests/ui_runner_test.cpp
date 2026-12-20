@@ -1177,6 +1177,21 @@ int main() {
                 assert(g.wrap_text(L"", 300, g.font_small).empty());
             }
 
+            // checkbox3 \u4e2d\u95f4\u6001\uff08Once\uff0cIsChecked=null\uff09\uff1a\u6846\u5185\u4e3b\u8272\u5706\u89d2\u65b9\u5757\uff0c\u4e0d\u518d\u4e0e\u672a\u9009\u4e2d\u76f8\u540c
+            {
+                gui::Input none{};
+                g.begin(none);
+                gui::CheckState off = gui::CheckState::Off, once = gui::CheckState::Once;
+                g.checkbox3("vis-off", { 20, 20, 160, 40 }, L"off", off);
+                g.checkbox3("vis-once", { 20, 50, 160, 70 }, L"once", once);
+                COLORREF off_px = GetPixel(mem, 20 + 8, 20 + 8);
+                COLORREF once_px = GetPixel(mem, 20 + 8, 50 + 8);
+                COLORREF once_corner = GetPixel(mem, 20 + 2, 50 + 2);
+                assert(off_px != g.theme.primary);
+                assert(once_px == g.theme.primary);
+                assert(once_corner != g.theme.primary);
+            }
+
             SelectObject(mem, old_bitmap);
             DeleteObject(bitmap);
             DeleteDC(mem);
