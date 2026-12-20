@@ -8503,6 +8503,11 @@ void MaaHubWindow::page_cores(RECT content) {
                     L"⬇ 更新 MaaEnd Core", 1, dl_progress_.load() < 0)) {
         post_action([this] { action_auto_update("maaend"); }, "更新 MaaEnd Core");
     }
+    bx += 188;
+    if (gui_.button("core-pull-src", { bx, bar.top + 8, bx + 168, bar.top + 32 },
+                    L"⬇ 更新 SRC Core", 1, dl_progress_.load() < 0)) {
+        post_action([this] { action_auto_update("src"); }, "更新 SRC Core");
+    }
     std::string notice;
     { std::lock_guard<std::mutex> lk(msg_mtx_); notice = core_msg_; }
     if (!notice.empty()) {
@@ -8700,7 +8705,7 @@ void MaaHubWindow::page_cores(RECT content) {
         gui_.round_rect(card, gui_.theme.card_bg_soft, gui_.theme.border, 4);
         gui_.text(card.left + 14, card.top + 12, L"StarRailCopilot（崩坏：星穹铁道）",
                   gui_.theme.primary, gui_.font_bold);
-        RECT ib{ card.right - 148, card.top + 10, card.right - 14, card.top + 34 };
+        RECT ib{ card.right - 144, card.top + 10, card.right - 14, card.top + 34 };
         if (gui_.button("core-import-src", ib, L"导入/更换目录", 0, dl_progress_.load() < 0)) {
             std::string picked = browse_folder_or_config_dialog();
             if (!picked.empty()) {
@@ -8724,23 +8729,83 @@ void MaaHubWindow::page_cores(RECT content) {
                 }, "导入 StarRailCopilot");
             }
         }
+        RECT ckb{ card.right - 252, card.top + 10, card.right - 152, card.top + 34 };
+        if (gui_.button("core-ck-src", ckb, L"检查更新", 0)) {
+            post_action([this] { action_check_update("src"); }, "检查更新");
+        }
+        AppSettings live = hub_->app_settings();
+        const bool auto_on = live.update_auto_src;
+        CheckState acs = auto_on ? CheckState::On : CheckState::Off;
+        RECT aub{ card.right - 408, card.top + 10, card.right - 258, card.top + 34 };
+        gui_.checkbox3("core-auto-src", aub, L"自动更新", acs);
+        if ((acs == CheckState::On) != auto_on) {
+            const bool now_on = (acs == CheckState::On);
+            bool also_enabled = false;
+            const bool ok = hub_->settings().update([&](AppSettings& s) {
+                s.update_auto_src = now_on;
+                if (now_on && (!s.update_auto_download || !s.update_auto_install)) {
+                    s.update_auto_download = true;
+                    s.update_auto_install = true;
+                    also_enabled = true;
+                }
+            });
+            set_notice(ok ? (std::string("SRC 核心自动更新已") + (now_on ? "开启" : "关闭")
+                             + (also_enabled ? "（已同时开启自动下载/自动安装）" : ""))
+                          : "设置保存失败：无法写入 settings.json");
+            if (now_on) startup_checked_ = false;
+            if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+        }
         const bool has_core = c.is_object() && !c.get_str("id", "").empty();
         std::string ver = has_core ? c.get_str("version", "") : "";
         if (ver.empty()) ver = rt_ver;
         std::string path = has_core ? c.get_str("path", "") : "";
         int ly = card.top + 42;
         if (!has_core) {
-            gui_.text(card.left + 14, ly, L"尚未导入 StarRailCopilot 完整包（选中含 toolkit/python.exe 的目录）",
-                      gui_.theme.warn, gui_.font);
+            gui_.text_clipped({ card.left + 14, ly, card.right - 14, ly + 20 },
+                              L"尚未导入 StarRailCopilot 完整包（可直接在线更新，或导入含 toolkit/python.exe 的目录）",
+                              gui_.theme.warn, gui_.font_small);
         } else {
             gui_.text(card.left + 14, ly, L"StarRailCopilot 版本: " + gui::widen(ver.empty() ? "-" : ver),
                       gui_.theme.text, gui_.font);
-            ly += 26;
+        }
+        ly += 26;
+
+        UpdateInfo ui = upds.count("src") ? upds["src"] : UpdateInfo{};
+        std::wstring uline;
+        COLORREF ucol = gui_.theme.dim;
+        if (!ui.latest.empty() || !ui.error.empty()) {
+            if (ui.ok) {
+                uline = L"上游最新: " + gui::widen(ui.latest);
+                if (!ui.source_name.empty()) uline += L"  (" + gui::widen(ui.source_name) + L")";
+                if (ui.asset_size > 0) {
+                    wchar_t sz[32];
+                    swprintf_s(sz, L"  %.1f MB", (double)ui.asset_size / (1024.0 * 1024.0));
+                    uline += sz;
+                }
+                uline += ui.has_update ? L"  [发现新版本]" : L"  [已是最新]";
+                ucol = ui.has_update ? gui_.theme.ok : gui_.theme.dim;
+            } else {
+                uline = L"更新检查失败: " + gui::widen(ui.error);
+                ucol = gui_.theme.err;
+            }
+        } else {
+            uline = L"上游最新: 点击「检查更新」获取";
+        }
+        int umax_r = (ui.ok && ui.has_update && !ui.download_url.empty()) ? (card.right - 134) : (card.right - 14);
+        gui_.text_clipped({ card.left + 14, ly, umax_r, ly + 20 }, uline, ucol, gui_.font_small);
+        if (ui.ok && ui.has_update && !ui.download_url.empty()) {
+            RECT pb{ card.right - 124, ly - 3, card.right - 14, ly + 21 };
+            if (gui_.button("core-pull-one-src", pb, L"⬇ 下载并更新", 1, dl_progress_.load() < 0)) {
+                post_action([this] { action_auto_update("src"); }, "更新核心");
+            }
+        }
+        ly += 24;
+        if (has_core) {
             gui_.text_clipped({ card.left + 14, ly, card.right - 14, ly + 18 },
                               L"核心路径: " + gui::widen(path), gui_.theme.dim, gui_.font_small);
             ly += 22;
             gui_.text(card.left + 14, ly,
-                      L"已同步执行器: " + std::to_wstring(sync_cnt) + L" 个（Python 桥接执行；更新目录可覆盖导入）",
+                      L"已同步执行器: " + std::to_wstring(sync_cnt) + L" 个（Python 桥接执行；核心更新后自动重启同步）",
                       gui_.theme.ok, gui_.font_small);
         }
     };
@@ -10475,7 +10540,7 @@ void MaaHubWindow::backend_loop() {
                 due = true;
             }
             if (due && !update_checking_.exchange(true)) {
-                for (const char* k : { "maa", "maaend" }) {
+                for (const char* k : { "maa", "maaend", "src" }) {
                     CoreInfo c = hub_->cores().default_core(k);
                     if (c.id.empty()) continue;
                     UpdateInfo ui = CoreManager::check_update(k, c.version, c.release_tag, &st);
@@ -10486,20 +10551,19 @@ void MaaHubWindow::backend_loop() {
                         update_info_ = ui;
                         has_update_info_ = true;
                     }
+                    // r28 两级开关：核心管理页每类核心的「自动更新」决定是否自动处理；
+                    // 处理粒度由设置页「自动下载/自动安装」决定。
+                    const std::string ks = k;
+                    const bool auto_on = ks == "maa" ? st.update_auto_maa
+                                       : ks == "maaend" ? st.update_auto_maaend : st.update_auto_src;
                     util::trace(std::string("autoupd k=") + k + " ok=" + (ui.ok ? "1" : "0") +
                                 " has_update=" + (ui.has_update ? "1" : "0") +
-                                " auto=" + ((std::string(k) == "maa" ? st.update_auto_maa
-                                                                     : st.update_auto_maaend) ? "1" : "0") +
+                                " auto=" + (auto_on ? "1" : "0") +
                                 " dl=" + (st.update_auto_download ? "1" : "0") +
                                 " inst=" + (st.update_auto_install ? "1" : "0") +
                                 " url=" + (ui.download_url.empty() ? "0" : "1") +
                                 (ui.ok ? "" : (" err=" + ui.error)));
                     if (ui.ok && ui.has_update) {
-                        // r28 两级开关：核心管理页每类核心的「自动更新」（update_auto_maa/
-                        // maaend）决定是否自动处理；处理粒度由设置页「自动下载/自动安装」决定。
-                        // 修复：原先 set_default 硬编码 true，勾不勾「自动安装」都会切默认核心。
-                        bool auto_on = (std::string(k) == "maa") ? st.update_auto_maa
-                                                                 : st.update_auto_maaend;
                         if (auto_on && st.update_auto_download && !ui.download_url.empty()) {
                             set_notice("发现新版本 " + ui.latest + "，自动下载中…");
                             dl_progress_ = 0;
@@ -10511,11 +10575,12 @@ void MaaHubWindow::backend_loop() {
                             std::string id = CoreManager::pull_core(
                                 k, ui.download_url, "", &dl_progress_, &dl_stage_, &st,
                                 ui.latest_tag, /*set_default=*/st.update_auto_install,
-                                ui.asset_sha256, &installed, nullptr, &msg_mtx_);
+                                ui.asset_sha256, &installed, nullptr, &msg_mtx_, ui.latest);
                             dl_progress_ = -1;
                             if (!id.empty()) {
                                 hub_->cores().reload();
                                 if (st.update_auto_install) {
+                                    hub_->ensure_default_executors();
                                     hub_->sync_executors_to_latest_core(k);
                                     std::lock_guard<std::mutex> lk(upd_mtx_);
                                     update_infos_[k].has_update = false;
@@ -11254,7 +11319,7 @@ void MaaHubWindow::action_stop_exec() {
 void MaaHubWindow::action_check_update(const std::string& core_id) {
     AppSettings st = hub_->app_settings();
     std::vector<std::string> kinds;
-    if (core_id == "maa" || core_id == "maaend") {
+    if (core_id == "maa" || core_id == "maaend" || core_id == "src") {
         kinds.push_back(core_id);
     } else if (!core_id.empty()) {
         CoreInfo c;
@@ -11263,12 +11328,16 @@ void MaaHubWindow::action_check_update(const std::string& core_id) {
     if (kinds.empty()) {
         kinds.push_back("maa");
         kinds.push_back("maaend");
+        kinds.push_back("src");
     }
+    auto kind_label = [](const std::string& k) {
+        return k == "maa" ? std::string("MAA")
+             : (k == "maaend" ? std::string("MaaEnd") : std::string("SRC"));
+    };
     int upd_cnt = 0;
     std::string summary;
     std::string first_err;
     for (const std::string& k : kinds) {
-        if (k == "src") continue;   // StarRailCopilot 暂不接入 MAA/MaaEnd 更新通道
         CoreInfo c = hub_->cores().default_core(k);
         UpdateInfo ui = CoreManager::check_update(k, c.version, c.release_tag, &st);
         ui.kind = k;
@@ -11282,7 +11351,7 @@ void MaaHubWindow::action_check_update(const std::string& core_id) {
             if (ui.has_update) {
                 ++upd_cnt;
                 if (!summary.empty()) summary += " / ";
-                summary += std::string(k == "maa" ? "MAA " : "MaaEnd ") + ui.latest;
+                summary += kind_label(k) + " " + ui.latest;
             }
         } else if (first_err.empty()) {
             first_err = ui.error;
@@ -11300,6 +11369,7 @@ void MaaHubWindow::action_check_update(const std::string& core_id) {
 
 // 一键更新：检查 → 下载 → 校验 sha256 → 安装 → 同步复制给全部同类执行器
 void MaaHubWindow::action_auto_update(const std::string& kind) {
+    const std::string label = kind == "maa" ? "MAA" : (kind == "maaend" ? "MaaEnd" : "SRC");
     CoreInfo c = hub_->cores().default_core(kind);
     AppSettings st = hub_->app_settings();
     UpdateInfo ui = CoreManager::check_update(kind, c.version, c.release_tag, &st);
@@ -11316,8 +11386,7 @@ void MaaHubWindow::action_auto_update(const std::string& kind) {
         return;
     }
     if (!ui.has_update) {
-        set_notice((kind == "maa" ? std::string("MAA ") : std::string("MaaEnd "))
-                   + "已是最新版本 " + ui.latest);
+        set_notice(label + " 已是最新版本 " + ui.latest);
         return;
     }
     if (ui.download_url.empty()) {
@@ -11334,7 +11403,7 @@ void MaaHubWindow::action_auto_update(const std::string& kind) {
     bool unchanged = false;
     std::string id = CoreManager::pull_core(kind, ui.download_url, "", &dl_progress_, &dl_stage_,
                                             &st, ui.latest_tag, /*set_default=*/true,
-                                            ui.asset_sha256, &installed, &unchanged, &msg_mtx_);
+                                            ui.asset_sha256, &installed, &unchanged, &msg_mtx_, ui.latest);
     dl_progress_ = -1;
     if (id.empty()) {
         std::string err_stage;
@@ -11346,6 +11415,7 @@ void MaaHubWindow::action_auto_update(const std::string& kind) {
         return;
     }
     hub_->cores().reload();
+    hub_->ensure_default_executors();
     hub_->sync_executors_to_latest_core(kind);
     {
         std::lock_guard<std::mutex> lk(upd_mtx_);

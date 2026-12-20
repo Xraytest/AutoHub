@@ -219,7 +219,7 @@ static std::string cli_read_blob(const std::string& s) {
 static int run_cli(const std::vector<std::string>& args, const mj::Value& config) {
     std::string cmd = args.empty() ? "" : args[0];
     if (cmd.empty() || cmd == "help" || cmd == "--help" || cmd == "-h") {
-        printf("usage: MaaHub --cli ping|devices|tasks|presets|import|sched-list|sched-tasks|sched-eval|sched-run|sched-tick|serve|connect|run|seq|stop|events|get-connect|set-connect|override|accounts|add-account|use-account|link|core-check|core-update|emulators|mumu\n");
+        printf("usage: MaaHub --cli ping|devices|tasks|presets|import|sched-list|sched-tasks|sched-eval|sched-run|sched-tick|serve|connect|run|seq|stop|events|get-connect|set-connect|override|accounts|add-account|use-account|link|core-check|core-update|core-pull|emulators|mumu\n");
         // help 显式请求返回 0；空命令保持 rc=2 兼容旧脚本
         return cmd.empty() ? 2 : 0;
     }
@@ -337,6 +337,43 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
     };
 
     // 核心更新：自动更新链路的命令行入口（便于脚本化实测）
+    if (cmd == "core-pull") {
+        // 直接按 URL 拉取核心（离线回归/镜像测试入口）：core-pull <kind> <url> <release_tag> [sha256]
+        if (args.size() < 4) {
+            printf("usage: MaaHub --cli core-pull <kind> <url> <release_tag> [sha256] [version]\n");
+            return 2;
+        }
+        const std::string kind = args[1];
+        if (kind != "maa" && kind != "maaend" && kind != "src") {
+            printf("PULL_FAILED unknown kind=%s\n", kind.c_str());
+            return 2;
+        }
+        const std::string url = args[2], tag = args[3];
+        const std::string sha = args.size() > 4 ? args[4] : "";
+        const std::string ver_hint = args.size() > 5 ? args[5] : "";
+        std::string state = util::data_sub("state");
+        util::ensure_dir(state);
+        SettingsStore ss(state);
+        AppSettings st = ss.get();
+        std::atomic<int> prog{ 0 };
+        std::string stage, installed;
+        bool unchanged = false;
+        std::string id = CoreManager::pull_core(kind, url, "", &prog, &stage, &st, tag,
+                                                /*set_default=*/true, sha, &installed,
+                                                &unchanged, nullptr, ver_hint);
+        if (id.empty()) {
+            printf("PULL_FAILED stage=%s\n", stage.c_str());
+            return 1;
+        }
+        CoreManager cm2(state, CoreManager::default_cores_root());
+        CoreInfo c;
+        cm2.get(id, c);
+        printf("PULLED id=%s version=%s tag=%s unchanged=%d is_default=%d path=%s\n",
+               c.id.c_str(), c.version.c_str(), c.release_tag.c_str(),
+               (int)unchanged, (int)c.is_default, c.path.c_str());
+        return 0;
+    }
+
     if (cmd == "core-check" || cmd == "core-update") {
         std::string kind = args.size() > 1 ? args[1] : "maaend";
         std::string state = util::data_sub("state");
@@ -365,7 +402,8 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
         bool unchanged = false;
         std::string id = CoreManager::pull_core(kind, ui.download_url, "", &prog, &stage, &st,
                                                 ui.latest_tag, /*set_default=*/true,
-                                                ui.asset_sha256, &installed, &unchanged);
+                                                ui.asset_sha256, &installed, &unchanged, nullptr,
+                                                ui.latest);
         if (id.empty()) {
             printf("UPDATE_FAILED stage=%s\n", stage.c_str());
             return 1;
