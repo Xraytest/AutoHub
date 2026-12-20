@@ -58,6 +58,8 @@ public:
     void debug_open_new_exec();
     void debug_open_new_emu();
     void debug_open_edit_schedule(bool smart_agent);
+    void debug_open_sched_detail(const std::string& exec_id = "");
+    void debug_open_sched_batch_edit();
     void debug_open_emu_preview(const std::string& id) { start_emu_preview(id); }
     static std::string task_type_name(const std::string& key);
     std::vector<std::string> debug_task_keys(const std::string& id);
@@ -152,7 +154,9 @@ private:
     // 官方 ToolboxView（小工具）
     void page_toolbox(RECT content);
     void page_schedules(RECT content);
+    void page_schedule_detail(RECT content, const mj::Value& snap);
     void draw_edit_schedule_overlay();
+    void draw_batch_edit_schedule_overlay();
     void open_edit_schedule(const mj::Value* entry = nullptr, const std::string& default_exec = "");
     std::string browse_file_dialog(const wchar_t* title, const wchar_t* filter);
     std::string browse_folder_or_config_dialog();
@@ -294,7 +298,25 @@ private:
 
     // 统一 MaaHub 定时计划页与编辑弹窗
     int sched_filter_ = 0;            // 0=全部 1=已启用 2=MAA 3=MaaEnd
-    std::set<std::string> sched_collapsed_;   // 定时页里折叠起来的执行器分组
+    std::set<std::string> sched_collapsed_;   // 兼容旧状态（新界面改为进入详情）
+    bool sched_detail_open_ = false;          // 当前进入某执行器的全部定时详情
+    std::string sched_detail_exec_;            // 详情对应的执行器 id
+    std::set<std::string> sched_selected_;     // 详情中勾选的定时 id（批量操作）
+    bool sched_batch_del_armed_ = false;       // 批量删除二次确认
+    bool show_batch_sched_ = false;
+    bool batch_sched_enabled_apply_ = false;
+    bool batch_sched_enabled_ = true;
+    bool batch_sched_times_apply_ = false;
+    std::string batch_sched_times_ = "04:00";
+    bool batch_sched_wd_apply_ = false;
+    bool batch_sched_wd_[7] = { true, true, true, true, true, true, true };
+    bool batch_sched_force_apply_ = false;
+    bool batch_sched_force_ = false;
+    bool batch_sched_close_apply_ = false;
+    bool batch_sched_close_ = false;
+    bool batch_sched_config_apply_ = false;
+    std::string batch_sched_config_ = "Default";
+    std::string batch_sched_error_;
     bool show_edit_sched_ = false;
     std::string edit_sched_id_;
     int edit_sched_exec_idx_ = 0;

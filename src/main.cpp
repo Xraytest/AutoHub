@@ -1149,6 +1149,8 @@ int main() {
 bool show_new_emu = false;   // --show-new-emu：离屏渲染「新建自托管模拟器」浮层
 bool show_edit_sched = false; // --show-edit-sched：离屏渲染定时编辑浮层
 bool edit_sched_smart = false; // --smart-sched：配合 --show-edit-sched 选中智能代理
+bool show_sched_detail = false; // --show-sched-detail：离屏渲染执行器全部定时详情
+bool show_sched_batch = false;  // --show-sched-batch：离屏渲染定时批量编辑浮层
 std::string open_preview_id; // --emu-preview <id>：启动后直接打开该实例的画面预览（联调 scrcpy 用）
     std::string ctx_menu_task;
     bool dump_render = false;
@@ -1175,6 +1177,8 @@ std::string open_preview_id; // --emu-preview <id>：启动后直接打开该实
         else if (a == "--show-new-emu") show_new_emu = true;
         else if (a == "--show-edit-sched") show_edit_sched = true;
         else if (a == "--smart-sched") edit_sched_smart = true;
+        else if (a == "--show-sched-detail") show_sched_detail = true;
+        else if (a == "--show-sched-batch") show_sched_batch = true;
                         else if (a == "--emu-preview" && i + 1 < argc) open_preview_id = argv[++i];
         else if (a == "--show-ctx-menu" && i + 1 < argc) {
             show_ctx_menu = true;
@@ -1337,6 +1341,8 @@ std::string open_preview_id; // --emu-preview <id>：启动后直接打开该实
         if (show_new_exec) win.debug_open_new_exec();
         if (show_new_emu) win.debug_open_new_emu();
         if (show_edit_sched) win.debug_open_edit_schedule(edit_sched_smart);
+        if (show_sched_batch) win.debug_open_sched_batch_edit();
+        else if (show_sched_detail) win.debug_open_sched_detail();
         if (!open_preview_id.empty()) win.debug_open_emu_preview(open_preview_id);
         Sleep(200);   // 等面板切换过渡（PANEL_ANIM_MS=140）落定，否则截到滑入中途
         win.render_to_file(page, dump_render_path);
