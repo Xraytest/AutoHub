@@ -19,6 +19,7 @@ inline bool startup_error_permanent(const std::string& err) {
     static const char* keys[] = {
         "operation in progress", "identity changed", "identity mismatch",
         "belongs to another", "different process", "core restart cooldown",
+        "failed to create the virtualbox object", "cannot register the hard disk",
         "invalid", "unsupported", "not installed", "no local core", "not found",
         "cannot query adb port", "adapter", "未找到", "未检测到", "未部署",
         "不存在", "正在进行", "正在执行其他操作", "无效", "不支持", "无法指定",

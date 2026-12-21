@@ -400,7 +400,11 @@ private:
         setv("Alas.Emulator.Serial", mj::Value(address_));
         setv("Alas.Emulator.GameClient", mj::Value("android"));
         setv("Alas.Emulator.PackageName", mj::Value(server_));
-        setv("Alas.Emulator.GameLanguage", mj::Value("auto"));
+        // 保留核心已识别并写回的游戏语言（cn/en），仅在未识别时使用 auto；
+        // 否则任务从非主界面开始时核心会以 lang=auto 初始化 OCR 并报 ScriptError。
+        std::string keep_lang = doc.get_path_str("Alas.Emulator.GameLanguage", "");
+        const bool keep_lang_ok = (keep_lang == "cn" || keep_lang == "en");
+        setv("Alas.Emulator.GameLanguage", mj::Value(keep_lang_ok ? keep_lang : std::string("auto")));
         setv("Alas.Emulator.ScreenshotMethod", mj::Value("scrcpy"));
         setv("Alas.Emulator.ControlMethod", mj::Value("MaaTouch"));
         setv("Alas.Emulator.CloudPriorQueue", mj::Value(false));
@@ -413,15 +417,21 @@ private:
                 std::string p = field_path(task, key);
                 if (!p.empty()) set_db_path(doc, p, v);
             };
+            const mj::Value* overrides = nullptr;
             if (params.is_object()) {
                 for (const auto& kv : params.members()) {
                     if (kv.first == "overrides" && kv.second.is_object()) {
-                        for (const auto& ov : kv.second.members())
-                            if (ov.first.find('.') != std::string::npos) set_db_path(doc, ov.first, ov.second);
+                        overrides = &kv.second;
                     } else {
                         apply_one(kv.first, kv.second);
                     }
                 }
+            }
+            // overrides 必须最后应用：面板默认值（catalog fill_defaults 补齐的
+            // support_use 等）会走普通字段分支，先应用会被默认值覆盖。
+            if (overrides) {
+                for (const auto& ov : overrides->members())
+                    if (ov.first.find('.') != std::string::npos) set_db_path(doc, ov.first, ov.second);
             }
         }
         if (!util::write_file(path, mj::Value::dump_pretty(doc))) {

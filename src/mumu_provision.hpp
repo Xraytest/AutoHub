@@ -301,8 +301,9 @@ inline std::string diff_registry_xml(const fs::path& parent_vdi, const fs::path&
            uuid(child_info.uuid) + "}\" location=\"" + child_vdi.filename().u8string() +
            "\" format=\"VDI\" type=\"Normal\"/>\n        </HardDisk>";
 }
-inline std::string normal_disk_registry_xml(const GUID& disk_uuid) {
-    return "<HardDisk uuid=\"{" + uuid(disk_uuid) + "}\" location=\"data.vdi\" format=\"VDI\" type=\"Normal\"/>";
+inline std::string normal_disk_registry_xml(const GUID& disk_uuid, const char* location) {
+    return "<HardDisk uuid=\"{" + uuid(disk_uuid) + "}\" location=\"" + location +
+           "\" format=\"VDI\" type=\"Normal\"/>";
 }
 inline void runtime_check(const fs::path& r) {
     ancestors(r / L"vms");
@@ -473,8 +474,8 @@ inline bool create(int index, int width, int height, std::string& err,
             templates_check(s.path);
             vdi_uuid(s.path / L"data.vdi", &data);
             vdi_uuid(s.path / L"ota.vdi", &ota);
-            data_registry = normal_disk_registry_xml(data);
-            ota_registry = normal_disk_registry_xml(ota);
+            data_registry = normal_disk_registry_xml(data, "data.vdi");
+            ota_registry = normal_disk_registry_xml(ota, "ota.vdi");
         } else {
             const fs::path base_dir = fs::u8path(base_vm_dir);
             // 游戏本体/热更新只在冻结基础镜像的父盘；克隆实例仅生成差异盘保存账号与个人增量数据。
@@ -510,8 +511,14 @@ inline bool make_diff_disk(const std::string& parent, const std::string& child, 
         return true;
     } catch (const std::exception& e) { err = e.what(); return false; }
 }
-inline std::string normal_registry_xml(const GUID& disk_uuid) {
-    return detail::normal_disk_registry_xml(disk_uuid);
+inline std::string normal_registry_xml(const GUID& disk_uuid, const char* location) {
+    return detail::normal_disk_registry_xml(disk_uuid, location);
+}
+// 尽力从 VMM 全局媒体表移除指定 UUID 的磁盘（VM 删除/回滚后清理陈旧登记，失败不致命）。
+inline bool close_medium(const GUID& disk_uuid, std::string& err) {
+    err.clear();
+    return detail::vmm_run(L"closemedium disk \"" + util::utf8_to_wide(detail::uuid(disk_uuid)) + L"\"",
+                           err, 30000);
 }
 inline std::string diff_registry_xml(const std::string& parent, const std::string& child) {
     return detail::diff_registry_xml(std::filesystem::u8path(parent), std::filesystem::u8path(child));

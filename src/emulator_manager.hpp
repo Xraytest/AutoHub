@@ -658,6 +658,12 @@ public:
                     if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_READONLY))
                         SetFileAttributesW(util::utf8_to_wide(p).c_str(), a & ~FILE_ATTRIBUTE_READONLY);
                 }
+                // 停止后 VMM 全局媒体表仍可能保留旧路径登记；迁移前先释放，避免基础镜像与新路径冲突。
+                std::string cerr;
+                if (!mumu_provision::close_medium(d_uuid, cerr))
+                    util::trace("[emu] close_medium(data) skipped: " + util::trim_ascii(cerr));
+                if (!mumu_provision::close_medium(o_uuid, cerr))
+                    util::trace("[emu] close_medium(ota) skipped: " + util::trim_ascii(cerr));
                 if (!MoveFileExW(util::utf8_to_wide(data_path).c_str(), util::utf8_to_wide(base_data).c_str(),
                                  MOVEFILE_WRITE_THROUGH))
                     throw std::runtime_error("Cannot move data.vdi to base image");
@@ -670,8 +676,8 @@ public:
                 std::string werr;
                 if (!mumu_provision::write_machine_files(
                         base_dir, base_index, row.width, row.height, d_uuid, o_uuid,
-                        mumu_provision::normal_registry_xml(d_uuid),
-                        mumu_provision::normal_registry_xml(o_uuid), base_vm, false, werr,
+                        mumu_provision::normal_registry_xml(d_uuid, "data.vdi"),
+                        mumu_provision::normal_registry_xml(o_uuid, "ota.vdi"), base_vm, false, werr,
                         row.cpu_cores, row.ram_mb))
                     throw std::runtime_error("Cannot write base image config: " + werr);
                 if (!mumu_provision::make_diff_disk(base_data, data_path, werr))
@@ -1135,11 +1141,23 @@ public:
         if (status == "aborted") return fail(err, "VM 已异常退出 (aborted)，请先停止后再删除");
         if (status != "poweroff" && status != "unregistered") return fail(err, "VM 未停止: " + status);
 
+        // 先读取磁盘 UUID：注销 VM 后释放其媒体表登记，防止槽位复用/新路径注册时冲突。
+        uint32_t d_type = 0, o_type = 0;
+        GUID d_uuid{}, d_mod{}, o_uuid{}, o_mod{};
+        std::string ierr;
+        const bool have_data = mumu_provision::inspect_vdi(vm_dir(row.index) + "\\data.vdi", d_type, d_uuid, d_mod, ierr);
+        const bool have_ota = mumu_provision::inspect_vdi(vm_dir(row.index) + "\\ota.vdi", o_type, o_uuid, o_mod, ierr);
+
         auto next = instances_;
         next.erase(std::remove_if(next.begin(), next.end(), [&](const auto& item) { return item.id == id; }), next.end());
         RegistryWrite pending;
         if (!stage_registry(next, pending, err)) return false;
         if (!core.unregister_stopped(err) || !open_vm(row, core, true, err)) return false;
+        std::string cerr;
+        if (have_data && !mumu_provision::close_medium(d_uuid, cerr))
+            util::trace("[emu] " + id + " close_medium(data) skipped: " + util::trim_ascii(cerr));
+        if (have_ota && !mumu_provision::close_medium(o_uuid, cerr))
+            util::trace("[emu] " + id + " close_medium(ota) skipped: " + util::trim_ascii(cerr));
         std::string parked;
         if (!prepare_recycle(row.index, parked, err)) return false;
         // Precompute both names. After the rename neither commit nor rollback allocates.
