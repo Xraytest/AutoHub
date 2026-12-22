@@ -8,14 +8,14 @@ param(
 $ErrorActionPreference = 'Stop'
 $Source = (Resolve-Path -LiteralPath $Source).ProviderPath
 $Build = (Resolve-Path -LiteralPath $Build).ProviderPath
-$dest = Join-Path $Build 'MaaHubData\emulators\mumu-core'
+$dest = Join-Path $Build 'AutoHubData\emulators\mumu-core'
 if (Test-Path -LiteralPath $dest) { throw "Refusing to overwrite $dest" }
-if (!(Test-Path -LiteralPath "$Build\MaaHub.exe" -PathType Leaf)) { throw 'Not a MaaHub build' }
+if (!(Test-Path -LiteralPath "$Build\AutoHub.exe" -PathType Leaf)) { throw 'Not a AutoHub build' }
 if (Get-Process MuMuVMMHeadless,MuMuNxDevice -ErrorAction SilentlyContinue) { throw 'Stop MuMu first' }
 $engine = Join-Path $Source 'nx_device\12.0'
 $old = "MuMuPlayer-12.0-$Index"
 $vm = Join-Path $Source "vms\$old"
-$name = "MaaHub-MuMu-$Index"
+$name = "AutoHub-MuMu-$Index"
 $doc = New-Object System.Xml.XmlDocument
 $doc.XmlResolver = $null
 $doc.Load("$vm\$old.nemu")

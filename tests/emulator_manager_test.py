@@ -1,6 +1,6 @@
 """REQ-142 offline CLI regression. From the project directory, run:
 
-    python -B tests/emulator_manager_test.py --exe <isolated-build>/MaaHub.exe
+    python -B tests/emulator_manager_test.py --exe <isolated-build>/AutoHub.exe
 
 Only the executable is copied into a fresh per-run directory. No MuMu payload,
 ADB, configuration or user state is copied. Do not add a real VM fixture here.
@@ -20,16 +20,16 @@ results = []
 
 def artifact(description):
     parser = argparse.ArgumentParser(description=description)
-    parser.add_argument("--exe", type=Path, required=True, help="MaaHub.exe from an isolated build")
+    parser.add_argument("--exe", type=Path, required=True, help="AutoHub.exe from an isolated build")
     exe = parser.parse_args().exe.resolve()
-    if not exe.is_file() or exe.name.lower() != "maahub.exe":
-        parser.error("--exe must point to an existing MaaHub.exe")
+    if not exe.is_file() or exe.name.lower() != "autohub.exe":
+        parser.error("--exe must point to an existing AutoHub.exe")
     return exe
 
 
 def isolated_directory():
     SCRATCH.mkdir(parents=True, exist_ok=True)
-    return tempfile.TemporaryDirectory(prefix="maahub-", dir=SCRATCH)
+    return tempfile.TemporaryDirectory(prefix="autohub-", dir=SCRATCH)
 
 
 def run(exe, args, timeout=30):
@@ -46,8 +46,8 @@ def check(name, ok, extra=""):
 
 
 def run_suite(sandbox, exe):
-    state = sandbox / "MaaHubData" / "state"
-    emus = sandbox / "MaaHubData" / "emulators"
+    state = sandbox / "AutoHubData" / "state"
+    emus = sandbox / "AutoHubData" / "emulators"
 
     def cli(*args):
         return run(exe, ("--cli", "emulators", *args))
@@ -75,7 +75,7 @@ def run_suite(sandbox, exe):
           data.get("runtime", {}).get("mode") == "mumu-core",
           str(data.get("runtime")))
 
-    check("runtime 位于隔离 MaaHubData", data.get("runtime", {}).get("root") == str(emus))
+    check("runtime 位于隔离 AutoHubData", data.get("runtime", {}).get("root") == str(emus))
     check("无模板时 template_ready 为 false", data.get("runtime", {}).get("template_ready") is False)
     migrated = state / "migration-fixture.txt"
     check("中断的迁移可继续：无冲突旧文件移动且内容完整",
@@ -209,12 +209,12 @@ def run_suite(sandbox, exe):
     rc_auto, _, _ = cli("gpu", "emu-test1", "auto")
     check("GPU 恢复 auto 不影响后续删除测试", rc_auto == 0)
 
-    vm = emus / "mumu-core" / "vms" / "MaaHub-MuMu-3"
+    vm = emus / "mumu-core" / "vms" / "AutoHub-MuMu-3"
     vm.mkdir(parents=True)
     witness = vm / "do-not-delete.txt"
     witness.write_bytes(sentinel)
     # 性能分配：落盘 JSON 并同步 .nemu 的 CPU/RAM；非法值不改写登记或配置。
-    nemu = vm / "MaaHub-MuMu-3.nemu"
+    nemu = vm / "AutoHub-MuMu-3.nemu"
     nemu.write_text('<Hardware><CPU count="4"/><Memory RAMSize="5120"/></Hardware>', encoding="utf-8")
     rc_p, out_p, err_p = cli("perf", "emu-test1", "8", "8192")
     data_p = json.loads(emulators.read_bytes())["emulators"][0]
@@ -283,7 +283,7 @@ def main() -> int:
     source = artifact(__doc__)
     with isolated_directory() as tmp:
         sandbox = Path(tmp)
-        exe = sandbox / "MaaHub.exe"
+        exe = sandbox / "AutoHub.exe"
         shutil.copy2(source, exe)
         run_suite(sandbox, exe)
     failed = [name for name, ok in results if not ok]

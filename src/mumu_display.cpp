@@ -21,15 +21,15 @@ bool valid_instance(const std::string& s) {
            s.find_first_not_of("0123456789", 9) == std::string::npos;
 }
 std::wstring ready_name(DWORD pid) {
-    return L"Local\\MaaHub.DisplayReady." + std::to_wstring(pid);
+    return L"Local\\AutoHub.DisplayReady." + std::to_wstring(pid);
 }
 struct DisplaySize {
     int width = 1080;
     int height = 1920;
     int rotation = 90;
 };
-constexpr wchar_t size_env[] = L"MAAHUB_BOOT_DISPLAY_SIZE";
-constexpr wchar_t gpu_env[] = L"MAAHUB_BOOT_FORCE_DEDICATED_GPU";
+constexpr wchar_t size_env[] = L"AUTOHUB_BOOT_DISPLAY_SIZE";
+constexpr wchar_t gpu_env[] = L"AUTOHUB_BOOT_FORCE_DEDICATED_GPU";
 constexpr size_t max_size_text = 64;
 
 bool parse_size(std::string_view text, DisplaySize& size) {
@@ -184,7 +184,7 @@ bool BootDisplay::begin(const std::string& root, const std::string& instance, in
     }
     if (index < 0 || index > 255) { error = "Invalid MuMu instance index"; return false; }
     const auto path = std::filesystem::path(util::utf8_to_wide(root)) / L"vms" /
-                      (L"MaaHub-MuMu-" + std::to_wstring(index)) / L"display-size.txt";
+                      (L"AutoHub-MuMu-" + std::to_wstring(index)) / L"display-size.txt";
     std::wstring size;
     if (!read_size(path, size, error)) return false;
     auto env = display_environment(size, force_dedicated);

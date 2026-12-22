@@ -3,9 +3,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-EXE = r"D:\WorkSpace\projects\maa\maa-hub-cpp\build\MaaHub.exe"
-BUILD = Path(r"D:\WorkSpace\projects\maa\maa-hub-cpp\build")
-DOCS = Path(r"D:\WorkSpace\projects\maa\maa-hub-cpp\docs")
+EXE = r"D:\WorkSpace\projects\maa\auto-hub-cpp\build\AutoHub.exe"
+BUILD = Path(r"D:\WorkSpace\projects\maa\auto-hub-cpp\build")
+DOCS = Path(r"D:\WorkSpace\projects\maa\auto-hub-cpp\docs")
 DOCS.mkdir(exist_ok=True)
 
 

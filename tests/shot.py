@@ -2,7 +2,7 @@
 
 用法：
   python tests/shot.py --title MAA --out docs/ref-maa.png
-  python tests/shot.py --exe MaaHub.exe --out docs/cur.png --client-only
+  python tests/shot.py --exe AutoHub.exe --out docs/cur.png --client-only
 """
 import argparse
 import subprocess

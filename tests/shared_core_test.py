@@ -4,11 +4,11 @@ import shutil
 import subprocess
 from pathlib import Path
 
-BUILD = Path(r"D:\WorkSpace\projects\maa\maa-hub-cpp\build")
+BUILD = Path(r"D:\WorkSpace\projects\maa\auto-hub-cpp\build")
 # 同 headless_tests：在 build\_headless 沙箱里跑，正式 build\state 不受影响
 SANDBOX = BUILD / "_headless"
 STATE = SANDBOX / "state"
-EXE = SANDBOX / "MaaHub.exe"
+EXE = SANDBOX / "AutoHub.exe"
 
 
 def run(args, timeout=300):
@@ -22,7 +22,7 @@ def main() -> int:
     # 干净起点
     shutil.rmtree(SANDBOX, ignore_errors=True)
     SANDBOX.mkdir(parents=True)
-    shutil.copy2(BUILD / "MaaHub.exe", EXE)
+    shutil.copy2(BUILD / "AutoHub.exe", EXE)
 
     print("=== 导入两个核心（内部管理） ===")
     for kind, path in [("maa", r"D:\Application\MAA"), ("maaend", r"D:\Application\MaaEnd")]:

@@ -483,7 +483,7 @@ bool decode_image_bytes(const uint8_t* data, size_t size, Image& out) {
     wchar_t tmpdir[MAX_PATH] = {};
     GetTempPathW(MAX_PATH, tmpdir);
     wchar_t tmppath[MAX_PATH] = {};
-    swprintf(tmppath, MAX_PATH, L"%ls\\maahub_pp_%lu_%llu.img", tmpdir,
+    swprintf(tmppath, MAX_PATH, L"%ls\\autohub_pp_%lu_%llu.img", tmpdir,
              (unsigned long)GetCurrentProcessId(), (unsigned long long)GetTickCount64());
     {
         std::ofstream f(std::wstring(tmppath), std::ios::binary);
@@ -564,7 +564,7 @@ bool decode_dib_as_bmp(const uint8_t* dib, size_t size, Image& out) {
     wchar_t tmpdir[MAX_PATH] = {};
     GetTempPathW(MAX_PATH, tmpdir);
     wchar_t tmppath[MAX_PATH] = {};
-    swprintf(tmppath, MAX_PATH, L"%ls\\maahub_ppdib_%lu_%llu.bmp", tmpdir,
+    swprintf(tmppath, MAX_PATH, L"%ls\\autohub_ppdib_%lu_%llu.bmp", tmpdir,
              (unsigned long)GetCurrentProcessId(), (unsigned long long)GetTickCount64());
     {
         std::ofstream f(std::wstring(tmppath), std::ios::binary);

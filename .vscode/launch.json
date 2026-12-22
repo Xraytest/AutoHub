@@ -2,40 +2,40 @@
     "version": "0.2.0",
     "configurations": [
         {
-            "name": "MaaHub: Run (GUI)",
+            "name": "AutoHub: Run (GUI)",
             "type": "cppvsdbg",
             "request": "launch",
-            "program": "${workspaceFolder}\\build\\MaaHub.exe",
+            "program": "${workspaceFolder}\\build\\AutoHub.exe",
             "args": [],
             "cwd": "${workspaceFolder}\\build",
             "console": "externalTerminal",
-            "preLaunchTask": "MaaHub: Build (Debug)"
+            "preLaunchTask": "AutoHub: Build (Debug)"
         },
         {
-            "name": "MaaHub: Self-Check",
+            "name": "AutoHub: Self-Check",
             "type": "cppvsdbg",
             "request": "launch",
-            "program": "${workspaceFolder}\\build\\MaaHub.exe",
+            "program": "${workspaceFolder}\\build\\AutoHub.exe",
             "args": ["--check"],
             "cwd": "${workspaceFolder}\\build",
             "console": "integratedTerminal",
-            "preLaunchTask": "MaaHub: Build (Debug)"
+            "preLaunchTask": "AutoHub: Build (Debug)"
         },
         {
-            "name": "MaaHub: Worker (debug)",
+            "name": "AutoHub: Worker (debug)",
             "type": "cppvsdbg",
             "request": "launch",
-            "program": "${workspaceFolder}\\build\\MaaHub.exe",
+            "program": "${workspaceFolder}\\build\\AutoHub.exe",
             "args": ["--worker", "maa", "e30="],
             "cwd": "${workspaceFolder}\\build",
             "console": "integratedTerminal",
-            "preLaunchTask": "MaaHub: Build (Debug)"
+            "preLaunchTask": "AutoHub: Build (Debug)"
         },
         {
-            "name": "MaaHub: Core Version Probe",
+            "name": "AutoHub: Core Version Probe",
             "type": "cppvsdbg",
             "request": "launch",
-            "program": "${workspaceFolder}\\build\\MaaHub.exe",
+            "program": "${workspaceFolder}\\build\\AutoHub.exe",
             "args": ["--core-version", "maa", "D:\\Application\\MAA"],
             "cwd": "${workspaceFolder}\\build",
             "console": "integratedTerminal"

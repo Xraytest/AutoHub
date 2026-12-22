@@ -2,16 +2,23 @@
     "version": "2.0.0",
     "tasks": [
         {
-            "label": "MaaHub: Build (Release)",
+            "label": "AutoHub: Run",
+            "type": "process",
+            "command": "${workspaceFolder}/build/AutoHub.exe",
+            "dependsOn": "AutoHub: Build (Release)",
+            "problemMatcher": []
+        },
+        {
+            "label": "AutoHub: Build (Release)",
             "type": "shell",
             "command": "${workspaceFolder}\\build.bat",
             "args": ["release"],
             "group": { "kind": "build", "isDefault": true },
             "problemMatcher": ["$msCompile"],
-            "detail": "MSVC  release 构建 build\\MaaHub.exe"
+            "detail": "MSVC  release 构建 build\\AutoHub.exe"
         },
         {
-            "label": "MaaHub: Build (Debug)",
+            "label": "AutoHub: Build (Debug)",
             "type": "shell",
             "command": "${workspaceFolder}\\build.bat",
             "args": ["debug"],
@@ -20,16 +27,16 @@
             "detail": "MSVC debug 构建（/Zi /Od，可断点）"
         },
         {
-            "label": "MaaHub: Self-Check (no game)",
+            "label": "AutoHub: Self-Check (no game)",
             "type": "shell",
-            "command": "${workspaceFolder}\\build\\MaaHub.exe",
+            "command": "${workspaceFolder}\\build\\AutoHub.exe",
             "args": ["--check"],
             "group": "test",
             "problemMatcher": [],
             "detail": "干跑自检：加载核心、拉起全部执行器 worker、读取任务目录"
         },
         {
-            "label": "MaaHub: Test (headless)",
+            "label": "AutoHub: Test (headless)",
             "type": "shell",
             "command": "python",
             "args": ["${workspaceFolder}\\tests\\headless_tests.py"],
@@ -38,9 +45,9 @@
             "detail": "无头测试：启动性能/执行器/核心内部管理/多执行器共享核心（不创建窗口）"
         },
         {
-            "label": "MaaHub: Bench (startup)",
+            "label": "AutoHub: Bench (startup)",
             "type": "shell",
-            "command": "${workspaceFolder}\\build\\MaaHub.exe",
+            "command": "${workspaceFolder}\\build\\AutoHub.exe",
             "args": ["--startup-bench"],
             "group": "test",
             "problemMatcher": [],

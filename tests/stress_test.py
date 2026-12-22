@@ -18,10 +18,10 @@ import threading
 import time
 from pathlib import Path
 
-BUILD = Path(r"D:\WorkSpace\projects\maa\maa-hub-cpp\build")
+BUILD = Path(r"D:\WorkSpace\projects\maa\auto-hub-cpp\build")
 # 运行状态跟着 exe 走（exe_dir\state），把 exe 复制进沙箱跑，免得删掉开发机正在用的 state
 SANDBOX = BUILD / "_headless"
-EXE = str(SANDBOX / "MaaHub.exe")
+EXE = str(SANDBOX / "AutoHub.exe")
 STATE = SANDBOX / "state"
 
 
@@ -33,13 +33,13 @@ def run(args, timeout=60):
 
 
 def main() -> int:
-    subprocess.run(["taskkill", "/F", "/IM", "MaaHub.exe"], capture_output=True)
+    subprocess.run(["taskkill", "/F", "/IM", "AutoHub.exe"], capture_output=True)
     time.sleep(1)
 
     # 准备：导入核心 + 默认执行器
     shutil.rmtree(SANDBOX, ignore_errors=True)
     SANDBOX.mkdir(parents=True)
-    shutil.copy2(BUILD / "MaaHub.exe", EXE)
+    shutil.copy2(BUILD / "AutoHub.exe", EXE)
     for kind, path in [("maa", r"D:\Application\MAA"), ("maaend", r"D:\Application\MaaEnd")]:
         run(["--import-core", kind, path], timeout=1800)
     run(["--check"], timeout=600)
@@ -116,7 +116,7 @@ def main() -> int:
     # 恢复
     (STATE / "executors.json").write_text(json.dumps(execs, ensure_ascii=False, indent=2),
                                           encoding="utf-8")
-    subprocess.run(["taskkill", "/F", "/IM", "MaaHub.exe"], capture_output=True)
+    subprocess.run(["taskkill", "/F", "/IM", "AutoHub.exe"], capture_output=True)
     subprocess.run(["taskkill", "/F", "/IM", "go-service.exe"], capture_output=True)
     subprocess.run(["taskkill", "/F", "/IM", "cpp-algo.exe"], capture_output=True)
     time.sleep(1)

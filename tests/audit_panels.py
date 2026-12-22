@@ -13,8 +13,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-EXE = r"D:\WorkSpace\projects\maa\maa-hub-cpp\build\MaaHub.exe"
-DOCS = Path(r"D:\WorkSpace\projects\maa\maa-hub-cpp\docs")
+EXE = r"D:\WorkSpace\projects\maa\auto-hub-cpp\build\AutoHub.exe"
+DOCS = Path(r"D:\WorkSpace\projects\maa\auto-hub-cpp\docs")
 DOCS.mkdir(exist_ok=True)
 
 MAA_TASKS = ["StartUp", "Fight", "Infrast", "Recruit", "Mall", "Award",

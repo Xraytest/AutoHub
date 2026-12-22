@@ -3,7 +3,7 @@ import json
 import sys
 from pathlib import Path
 
-VSCODE = Path(r"D:\WorkSpace\projects\maa\maa-hub-cpp\.vscode")
+VSCODE = Path(__file__).resolve().parents[1] / '.vscode'
 ok = True
 for f in ["tasks.json", "launch.json", "c_cpp_properties.json"]:
     p = VSCODE / f
@@ -18,7 +18,7 @@ for f in ["tasks.json", "launch.json", "c_cpp_properties.json"]:
 # 关键字段检查
 tasks = json.loads((VSCODE / "tasks.json").read_text(encoding="utf-8"))["tasks"]
 labels = [t["label"] for t in tasks]
-need = ["MaaHub: Build (Release)", "MaaHub: Build (Debug)", "MaaHub: Self-Check (no game)", "MaaHub: Run"]
+need = ["AutoHub: Build (Release)", "AutoHub: Build (Debug)", "AutoHub: Self-Check (no game)", "AutoHub: Run"]
 for n in need:
     if n in labels:
         print(f"[OK] task present: {n}")
@@ -26,7 +26,7 @@ for n in need:
         print(f"[FAIL] task missing: {n}")
         ok = False
 # problem matcher
-build = next(t for t in tasks if t["label"] == "MaaHub: Build (Release)")
+build = next(t for t in tasks if t["label"] == "AutoHub: Build (Release)")
 if build.get("problemMatcher") == ["$msCompile"]:
     print("[OK] $msCompile problem matcher")
 else:
@@ -36,7 +36,7 @@ else:
 launch = json.loads((VSCODE / "launch.json").read_text(encoding="utf-8"))["configurations"]
 for c in launch:
     exe = c.get("program", "")
-    if "MaaHub.exe" in exe:
+    if "AutoHub.exe" in exe:
         print(f"[OK] launch: {c['name']}")
     else:
         print(f"[FAIL] launch program: {exe}")

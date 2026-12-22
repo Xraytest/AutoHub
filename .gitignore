@@ -6,7 +6,7 @@ build/
 *.ilk
 *.exp
 
-# 内部管理的核心（MaaHub 自行拉取/导入，体积大且可按需重建）
+# 内部管理的核心（AutoHub 自行拉取/导入，体积大且可按需重建）
 cores/
 
 # 运行时状态与本机配置（含路径/账号信息，不提交）
@@ -26,7 +26,7 @@ desktop.ini
 ._*
 *.tmp.*
 *.log
-maahub-crash.log
+autohub-crash.log
 
 # 沙盒探针（本地临时，勿提交）
 _sandbox/

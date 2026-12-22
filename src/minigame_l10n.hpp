@@ -4,7 +4,7 @@
 #include <map>
 #include <string>
 
-namespace maahub_mg_l10n {
+namespace autohub_mg_l10n {
 inline const std::map<std::string, std::string>& table() {
     static const std::map<std::string, std::string> m = {
         { "Common.Stop", "停止" },
@@ -169,4 +169,4 @@ inline const std::map<std::string, std::string>& table() {
     };
     return m;
 }
-}  // namespace maahub_mg_l10n
+}  // namespace autohub_mg_l10n

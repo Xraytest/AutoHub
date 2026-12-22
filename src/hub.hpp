@@ -1902,7 +1902,7 @@ public:
         save_schedules_locked();
     }
 
-    // 新增或更新一条 MaaHub 统一定时计划（GUI 新建/编辑用）
+    // 新增或更新一条 AutoHub 统一定时计划（GUI 新建/编辑用）
     bool upsert_schedule(mj::Value entry_in) {
         if (!entry_in.is_object()) return false;
         std::string exec_id = entry_in.get_str("exec_id", "");
@@ -3440,7 +3440,7 @@ private:
     }
 
     // ================================================================ 调度
-    // 统一 MaaHub 调度模型：{id,exec_id,kind,label,enabled,smart_agent,weekdays,times,hour,min,
+    // 统一 AutoHub 调度模型：{id,exec_id,kind,label,enabled,smart_agent,weekdays,times,hour,min,
     //                        force_start,close_game_after,config,source,last_run_date,last_run_time,last_run_slots}
     static bool normalize_schedule_entry(mj::Value& e, const std::vector<ExecutorEntry>& execs) {
         if (!e.is_object()) return false;
@@ -3755,7 +3755,7 @@ private:
     class ExecutorFileLock {
     public:
         ExecutorFileLock() : handle_(CreateMutexW(nullptr, FALSE,
-            (L"Global\\MaaHub_Executors_" + util::instance_key()).c_str())) {
+            (L"Global\\AutoHub_Executors_" + util::instance_key()).c_str())) {
             if (handle_) {
                 const DWORD result = WaitForSingleObject(handle_, 5000);
                 held_ = result == WAIT_OBJECT_0 || result == WAIT_ABANDONED;
@@ -3886,7 +3886,7 @@ private:
         mj::Value entries;
         if (!executor_disk_loaded_ || !read_executor_file(bytes, exists, entries) ||
             exists != executor_disk_exists_ || bytes != executor_disk_bytes_) {
-            err = "执行器配置无法核验或已由其他进程修改，请重新打开 MaaHub";
+            err = "执行器配置无法核验或已由其他进程修改，请重新打开 AutoHub";
             return false;
         }
         // Refresh under the same cross-process lock as remove_emulator().

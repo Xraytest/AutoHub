@@ -147,7 +147,7 @@ public:
         return util::dir_exists(root + "\\vms");
     }
     std::string uuid;
-    static std::string vm_name(int index) { return "MaaHub-MuMu-" + std::to_string(index); }
+    static std::string vm_name(int index) { return "AutoHub-MuMu-" + std::to_string(index); }
     bool select(int index, bool stopping = false) {
         uuid.clear(); addr.clear(); instance.clear(); vm_index = -1;
         if (index < 0 || index > 255) return false;
@@ -325,7 +325,7 @@ public:
         HANDLE handle;
         bool acquired;
         explicit VmLock(const std::string& id, DWORD wait_ms = 0) : handle(CreateMutexW(nullptr, FALSE,
-            util::utf8_to_wide("Global\\MaaHub.Core." + id).c_str())), acquired(false) {
+            util::utf8_to_wide("Global\\AutoHub.Core." + id).c_str())), acquired(false) {
             DWORD wait = handle ? WaitForSingleObject(handle, wait_ms) : WAIT_FAILED;
             acquired = wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED;
         }

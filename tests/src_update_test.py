@@ -1,6 +1,6 @@
 """StarRailCopilot 核心更新离线回归（7z 解压、校验、登记、版本复用）。
 
-用法: python -B tests/src_update_test.py --exe <path/to/MaaHub.exe>
+用法: python -B tests/src_update_test.py --exe <path/to/AutoHub.exe>
 需要本机有 7z.exe（用于生成最小 .7z 夹具）；只在临时沙箱运行，不接触真实核心与网络。
 """
 import argparse
@@ -21,10 +21,10 @@ results = []
 
 def artifact(description):
     parser = argparse.ArgumentParser(description=description)
-    parser.add_argument("--exe", type=Path, required=True, help="MaaHub.exe from an isolated build")
+    parser.add_argument("--exe", type=Path, required=True, help="AutoHub.exe from an isolated build")
     exe = parser.parse_args().exe.resolve()
-    if not exe.is_file() or exe.name.lower() != "maahub.exe":
-        parser.error("--exe must point to an existing MaaHub.exe")
+    if not exe.is_file() or exe.name.lower() != "autohub.exe":
+        parser.error("--exe must point to an existing AutoHub.exe")
     return exe
 
 
@@ -65,9 +65,9 @@ def main() -> int:
         print("SKIP: 7z.exe not found; cannot build .7z fixture")
         return 0
     SCRATCH.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="maahub-", dir=SCRATCH) as tmp:
+    with tempfile.TemporaryDirectory(prefix="autohub-", dir=SCRATCH) as tmp:
         sandbox = Path(tmp)
-        exe = sandbox / "MaaHub.exe"
+        exe = sandbox / "AutoHub.exe"
         shutil.copy2(source, exe)
 
         fixture = sandbox / "fixture"
@@ -95,7 +95,7 @@ def main() -> int:
             rc, out, err = run(exe, ["--cli", "core-pull", "src", url, "v2099.01.01", "0" * 64])
             check("SHA-256 不匹配时拒绝安装", rc == 1 and "PULL_FAILED" in out and "哈希校验失败" in out,
                   (out + err).strip()[:200])
-            state = sandbox / "MaaHubData" / "state"
+            state = sandbox / "AutoHubData" / "state"
             cores = []
             if (state / "cores.json").is_file():
                 cores = json.loads((state / "cores.json").read_text(encoding="utf-8")).get("cores", [])
@@ -113,10 +113,10 @@ def main() -> int:
             check("cores.json 登记 SRC 版本/发行 tag/默认核心", ok, str(src_cores[:1]))
             if src_cores:
                 dest = Path(src_cores[0]["path"])
-                check("解压目录含核心文件与 .maahub-src-version",
+                check("解压目录含核心文件与 .autohub-src-version",
                       (dest / "src.py").is_file() and (dest / "module" / "alas.py").is_file()
                       and (dest / "toolkit" / "python.exe").is_file()
-                      and (dest / ".maahub-src-version").read_text(encoding="utf-8").strip() == "0.5.9",
+                      and (dest / ".autohub-src-version").read_text(encoding="utf-8").strip() == "0.5.9",
                       str(dest))
 
             rc, out, err = run(exe, ["--cli", "core-pull", "src", url, "v2099.01.01", digest], timeout=120)

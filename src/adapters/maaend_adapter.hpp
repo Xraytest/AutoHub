@@ -925,7 +925,7 @@ public:
                 util::trace("maaend " + st_.error);
                 return false;
             }
-            // MaaHub 管理的视觉兼容覆盖层：在 resource_adb 之后加载，仅覆盖节点 JSON 字段
+            // AutoHub 管理的视觉兼容覆盖层：在 resource_adb 之后加载，仅覆盖节点 JSON 字段
             // （模板/点击目标/滑动参数），不改核心结构；核心升级后仍自动生效。
             std::string compat_dir;
             if (ensure_compat_bundle(compat_dir)) {
@@ -943,7 +943,7 @@ public:
             return false;
         }
         // 事件 sink：Tasker sink 只收 Tasker.Task.*，Node/NextList 事件走 Context sink；
-        // 不注册 Context sink 时 MaaHub 日志只有每任务 2 行，远少于原生 Core 事件通知量。
+        // 不注册 Context sink 时 AutoHub 日志只有每任务 2 行，远少于原生 Core 事件通知量。
         sink_ = make_sink();
         fn_.MaaTaskerAddSink(tasker_, sink_, nullptr);
         if (fn_.MaaTaskerAddContextSink) fn_.MaaTaskerAddContextSink(tasker_, sink_, nullptr);
@@ -1672,10 +1672,10 @@ public:
     "next": [
       "AutoStockpileSelectedGoodsClick",
       "AutoStockpileSkip",
-      "MaaHubAutoStockpileFallbackSkip"
+      "AutoHubAutoStockpileFallbackSkip"
     ]
   },
-  "MaaHubAutoStockpileFallbackSkip": {
+  "AutoHubAutoStockpileFallbackSkip": {
     "desc": "目标商品模板不可用（售罄/滚动偏移）时按跳过处理，回到地区循环",
     "recognition": {
       "type": "DirectHit",

@@ -1,6 +1,6 @@
 // 自托管模拟器：只支持 MuMu Core（纯内核，无厂商 UI）。AVD 分支已移除。
 // 目录布局：
-//   <emulators>\mumu-core\{system.vdi,device\,vms\MaaHub-MuMu-<n>\}
+//   <emulators>\mumu-core\{system.vdi,device\,vms\AutoHub-MuMu-<n>\}
 //   <emulators>\sdk\platform-tools\adb.exe
 //   <state>\emulators.json
 #pragma once
@@ -54,7 +54,7 @@ struct EmulatorRuntimeStatus {
 
 struct EmulatorInstance {
     std::string id;                 // 稳定标识（执行器按它绑定）
-    int index = 0;                  // MuMu 内核实例序号 → MaaHub-MuMu-<index>
+    int index = 0;                  // MuMu 内核实例序号 → AutoHub-MuMu-<index>
     std::string name;
     std::string vm_uuid;            // Empty for legacy rows; never an authority for deletion.
     std::string game;               // 游戏预设 key，空 = 未指定

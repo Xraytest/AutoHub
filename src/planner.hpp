@@ -252,7 +252,7 @@ private:
             bypass = settings_->winhttp_bypass();
             access = WINHTTP_ACCESS_TYPE_NAMED_PROXY;
         }
-        HINTERNET session = WinHttpOpen(L"MaaHub/1.0", access,
+        HINTERNET session = WinHttpOpen(L"AutoHub/1.0", access,
                                         proxy.empty() ? WINHTTP_NO_PROXY_NAME : proxy.c_str(),
                                         bypass.empty() ? WINHTTP_NO_PROXY_BYPASS : bypass.c_str(),
                                         0);
@@ -368,7 +368,7 @@ private:
     }
 
     static std::string system_prompt() {
-        return "你是 MaaHub 的自动化规划引擎。MaaHub 统一管理多个游戏自动化实例（执行器），支持多账号并行。\n"
+        return "你是 AutoHub 的自动化规划引擎。AutoHub 统一管理多个游戏自动化实例（执行器），支持多账号并行。\n"
                "每个执行器是一个独立的 MAA（明日方舟）或 MaaEnd（明日方舟：终末地）实例，绑定一个账号。\n"
                "- kind=\"maa\"：任务为 StartUp/CloseDown/Fight/Recruit/Infrast/Mall/Award/Roguelike/Copilot/Depot/OperBox/Reclamation/Custom\n"
                "- kind=\"maaend\"：任务为 AccountSwitch/DailyRewards/CreditShopping/AutoCollect/ProtocolSpace 等\n\n"

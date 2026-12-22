@@ -1,6 +1,6 @@
 r"""终末地（MaaEnd）侧的无头映射测试 —— 不需要游戏客户端。
 
-覆盖的是 MaaHub 自己的代码路径（MaaEndAdapter::scan_tasks / task_option_specs 建的
+覆盖的是 AutoHub 自己的代码路径（MaaEndAdapter::scan_tasks / task_option_specs 建的
 catalog 与 routes），对应历史缺陷：
   #33 展示名没换成 entry 节点，post 到不存在的节点上秒失败
   #34 option 没按 pipeline_type 出类型，整份 override parse 失败
@@ -20,8 +20,8 @@ from collections import Counter
 BS = chr(92)
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD = os.path.join(ROOT, "build")
-EXE = os.path.join(BUILD, "MaaHub.exe")
-CORE = os.path.join(BUILD, "MaaHubData", "cores", "maaend-v5.16.0-beta.2")
+EXE = os.path.join(BUILD, "AutoHub.exe")
+CORE = os.path.join(BUILD, "AutoHubData", "cores", "maaend-v5.16.0-beta.2")
 
 results = []
 known = []
@@ -178,7 +178,7 @@ def main():
     dropped = [f"{n}.{o}" for n, rl in refs.items() for o in rl if o not in have.get(n, set())]
     check("任务引用的 option 全部进 catalog", not dropped, "; ".join(dropped[:6]))
 
-    # 核心 checkbox 是「多选」，MaaHub 现在塌成单选 bool：这一类不计入硬断言，
+    # 核心 checkbox 是「多选」，AutoHub 现在塌成单选 bool：这一类不计入硬断言，
     # 单独在下面作为待决策缺陷上报，否则同一问题会被数两次
     multi_keys = {p["name"] for _, p in specs
                   if opts.get(p["name"], {}).get("type") == "checkbox"}

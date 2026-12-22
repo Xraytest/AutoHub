@@ -1,5 +1,5 @@
 """MaaEnd 官方任务预设（REQ-205）/ ADB close 映射 / 选项 controller 过滤离线回归。
-用法: python tests/maaend_preset_test.py --exe <path/to/MaaHub.exe>
+用法: python tests/maaend_preset_test.py --exe <path/to/AutoHub.exe>
 
 只在临时目录运行可执行文件副本；仅通过 cores.json 指向项目内只读 MaaEndCore，
 不改动 project build 下的 state/日志/配置。
@@ -58,12 +58,12 @@ def load_jsonc(path):
 
 def find_core():
     cands = []
-    for base in (ROOT / "build" / "MaaHubData" / "cores",):
+    for base in (ROOT / "build" / "AutoHubData" / "cores",):
         for p in base.glob("maaend-*"):
             if (p / "interface.json").is_file() and (p / "maafw" / "MaaFramework.dll").is_file():
                 cands.append(p)
     if not cands:
-        raise SystemExit("找不到 MaaEnd core（build/MaaHubData/cores/maaend-*）")
+        raise SystemExit("找不到 MaaEnd core（build/AutoHubData/cores/maaend-*）")
     return sorted(cands)[-1]
 
 
@@ -109,11 +109,11 @@ def main():
             fails.append(name)
 
     print("=== MaaEnd 官方预设 / 日志显示离线测试 ===")
-    with tempfile.TemporaryDirectory(prefix="maahub-end-preset-") as td:
+    with tempfile.TemporaryDirectory(prefix="autohub-end-preset-") as td:
         sandbox = Path(td)
-        exe = sandbox / "MaaHub.exe"
+        exe = sandbox / "AutoHub.exe"
         shutil.copyfile(source, exe)
-        state = sandbox / "MaaHubData" / "state"
+        state = sandbox / "AutoHubData" / "state"
         state.mkdir(parents=True)
         eid = "exec-preset-test"
         core_id = "core-end-preset"

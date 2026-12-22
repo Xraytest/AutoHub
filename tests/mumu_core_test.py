@@ -1,4 +1,4 @@
-"""Run: python -B tests/mumu_core_test.py --exe <isolated-build>/MaaHub.exe."""
+"""Run: python -B tests/mumu_core_test.py --exe <isolated-build>/AutoHub.exe."""
 import json
 import shutil
 import subprocess
@@ -25,7 +25,7 @@ def main():
                         'draw_mumu_overlay', 'run_setup_action', 'control --vmindex'):
             assert keyword not in text, (keyword, path)
     with isolated_directory() as tmp:
-        exe = Path(tmp) / 'MaaHub.exe'
+        exe = Path(tmp) / 'AutoHub.exe'
         shutil.copy2(source, exe)
         prefix = ('--cli', 'mumu')
         # Invalid private helper arguments must never enter GUI mode.
@@ -43,8 +43,8 @@ def main():
         run(exe, '--mumu-display', 'ginstance12', '0', '0', vm_id, rc=2)
         status = json.loads(run(exe, *prefix, 'status', '--json', rc=1))
         assert status['mode'] == 'core-only' and not status['installed']
-        assert Path(status['root']) == exe.parent / 'MaaHubData' / 'emulators' / 'mumu-core'
-        assert Path(status['adb']) == exe.parent / 'MaaHubData' / 'emulators' / 'sdk' / 'platform-tools' / 'adb.exe'
+        assert Path(status['root']) == exe.parent / 'AutoHubData' / 'emulators' / 'mumu-core'
+        assert Path(status['adb']) == exe.parent / 'AutoHubData' / 'emulators' / 'sdk' / 'platform-tools' / 'adb.exe'
         assert json.loads(run(exe, *prefix, 'list', rc=1))['instances'] == []
         for sub in ('install', 'plan', 'catalog', 'create', 'delete', 'rename', 'shell'):
             run(exe, *prefix, sub, 'shell', rc=2)

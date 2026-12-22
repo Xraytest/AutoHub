@@ -1,8 +1,8 @@
-// MaaHub C++ 入口（原生窗口版）
-//   MaaHub.exe                     GUI 模式：原生 Win32 窗口（无任何网页特性）
-//   MaaHub.exe --check             干跑自检（控制台输出，不启动 UI）
-//   MaaHub.exe --worker K C        worker 子进程模式（内部使用）
-//   MaaHub.exe --core-version K D  探测某核心目录的版本（子进程，内部使用）
+// AutoHub C++ 入口（原生窗口版）
+//   AutoHub.exe                     GUI 模式：原生 Win32 窗口（无任何网页特性）
+//   AutoHub.exe --check             干跑自检（控制台输出，不启动 UI）
+//   AutoHub.exe --worker K C        worker 子进程模式（内部使用）
+//   AutoHub.exe --core-version K D  探测某核心目录的版本（子进程，内部使用）
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -94,7 +94,7 @@ static void crash_log(const char* why) noexcept {
     wchar_t* end = wcsrchr(path, L'\\');
     if (!end) return;
     const size_t remaining = _countof(path) - (end - path);
-    if (wcscpy_s(end, remaining, L"\\MaaHubData") != 0) return;
+    if (wcscpy_s(end, remaining, L"\\AutoHubData") != 0) return;
     struct CrashDirectory {
         HANDLE h = INVALID_HANDLE_VALUE;
         ~CrashDirectory() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
@@ -109,9 +109,9 @@ static void crash_log(const char* why) noexcept {
         }
     } root, state;
     if (!root.open(path)) return;
-    if (wcscpy_s(end, remaining, L"\\MaaHubData\\state") != 0) return;
+    if (wcscpy_s(end, remaining, L"\\AutoHubData\\state") != 0) return;
     if (!state.open(path)) return;
-    if (wcscpy_s(end, remaining, L"\\MaaHubData\\state\\maahub-crash.log") != 0) return;
+    if (wcscpy_s(end, remaining, L"\\AutoHubData\\state\\autohub-crash.log") != 0) return;
     HANDLE file = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                               nullptr, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (file == INVALID_HANDLE_VALUE) return;
@@ -177,7 +177,7 @@ static int core_version_mode(const std::string& kind, const std::string& path) {
 }
 
 // ---------------- 无头设备驱动（不创建任何窗口） ----------------
-// MaaHub.exe --cli <cmd> [args]
+// AutoHub.exe --cli <cmd> [args]
 //   ping / devices / tasks <exec> / connect <exec> / disconnect <exec>
 //   run <exec> <task> [params|@file] [--timeout N] / stop <exec>
 //   events [n] [exec] / get-connect <exec> / set-connect <exec> <json|@file>
@@ -219,7 +219,7 @@ static std::string cli_read_blob(const std::string& s) {
 static int run_cli(const std::vector<std::string>& args, const mj::Value& config) {
     std::string cmd = args.empty() ? "" : args[0];
     if (cmd.empty() || cmd == "help" || cmd == "--help" || cmd == "-h") {
-        printf("usage: MaaHub --cli ping|devices|tasks|presets|import|sched-list|sched-tasks|sched-eval|sched-run|sched-tick|serve|connect|run|seq|stop|events|get-connect|set-connect|override|accounts|add-account|use-account|link|core-check|core-update|core-pull|emulators|mumu\n");
+        printf("usage: AutoHub --cli ping|devices|tasks|presets|import|sched-list|sched-tasks|sched-eval|sched-run|sched-tick|serve|connect|run|seq|stop|events|get-connect|set-connect|override|accounts|add-account|use-account|link|core-check|core-update|core-pull|emulators|mumu\n");
         // help 显式请求返回 0；空命令保持 rc=2 兼容旧脚本
         return cmd.empty() ? 2 : 0;
     }
@@ -227,7 +227,7 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
     if (cmd == "emulators") {
         const auto sub = cli_arg(args, 1, "status");
         if (sub == "help" || sub == "--help" || sub == "-h") {
-            printf("usage: MaaHub --cli emulators status|list|deploy|create|start|stop|restart|open|delete|install-apk|bind|gpu|gpus|perf|freeze|unfreeze|migrate\n"
+            printf("usage: AutoHub --cli emulators status|list|deploy|create|start|stop|restart|open|delete|install-apk|bind|gpu|gpus|perf|freeze|unfreeze|migrate\n"
                    "  deploy\n  create <endfield|arknights|starrail> <name>\n  delete <id> --confirm\n  bind <executor> <emulator|none|->\n"
                    "  gpu <emulator> <auto|integrated|dedicated|<GPU名称>>\n  gpus [--json]\n"
                    "  perf <emulator> <cpu_cores> <ram_mb>\n"
@@ -236,47 +236,47 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
             return 0;
         }
         if (sub == "deploy" && args.size() != 2) {
-            fprintf(stderr, "usage: MaaHub --cli emulators deploy\n");
+            fprintf(stderr, "usage: AutoHub --cli emulators deploy\n");
             return 2;
         }
         if (sub == "create" && (args.size() != 4 || (args[2] != "endfield" && args[2] != "arknights" && args[2] != "starrail") ||
             util::trim_ascii(args[3]).empty() || args[3].rfind("--", 0) == 0)) {
-            fprintf(stderr, "usage: MaaHub --cli emulators create <endfield|arknights|starrail> <name>\n");
+            fprintf(stderr, "usage: AutoHub --cli emulators create <endfield|arknights|starrail> <name>\n");
             return 2;
         }
         if (sub == "delete" && (args.size() != 4 || args[2].empty() ||
             args[2].rfind("--", 0) == 0 || args[3] != "--confirm")) {
-            fprintf(stderr, "usage: MaaHub --cli emulators delete <id> --confirm\n");
+            fprintf(stderr, "usage: AutoHub --cli emulators delete <id> --confirm\n");
             return 2;
         }
         if (sub == "bind" && (args.size() != 4 || util::trim_ascii(args[2]).empty() ||
             util::trim_ascii(args[3]).empty() || args[2].rfind("--", 0) == 0 || args[3].rfind("--", 0) == 0)) {
-            fprintf(stderr, "usage: MaaHub --cli emulators bind <executor> <emulator|none|->\n");
+            fprintf(stderr, "usage: AutoHub --cli emulators bind <executor> <emulator|none|->\n");
             return 2;
         }
         if (sub == "gpu" && (args.size() != 4 || util::trim_ascii(args[2]).empty() ||
             util::trim_ascii(args[3]).empty() || args[2].rfind("--", 0) == 0 || args[3].rfind("--", 0) == 0)) {
-            fprintf(stderr, "usage: MaaHub --cli emulators gpu <emulator> <auto|integrated|dedicated|<GPU名称>>\n");
+            fprintf(stderr, "usage: AutoHub --cli emulators gpu <emulator> <auto|integrated|dedicated|<GPU名称>>\n");
             return 2;
         }
         if (sub == "gpus" && args.size() > 2 && !(args.size() == 3 && args[2] == "--json")) {
-            fprintf(stderr, "usage: MaaHub --cli emulators gpus [--json]\n");
+            fprintf(stderr, "usage: AutoHub --cli emulators gpus [--json]\n");
             return 2;
         }
         if (sub == "perf" && (args.size() != 5 || util::trim_ascii(args[2]).empty() ||
             util::trim_ascii(args[3]).empty() || util::trim_ascii(args[4]).empty() ||
             args[2].rfind("--", 0) == 0 || args[3].rfind("--", 0) == 0 || args[4].rfind("--", 0) == 0)) {
-            fprintf(stderr, "usage: MaaHub --cli emulators perf <emulator> <cpu_cores> <ram_mb>\n");
+            fprintf(stderr, "usage: AutoHub --cli emulators perf <emulator> <cpu_cores> <ram_mb>\n");
             return 2;
         }
         if ((sub == "freeze" || sub == "unfreeze") && (args.size() != 3 ||
             util::trim_ascii(args[2]).empty() || args[2].rfind("--", 0) == 0)) {
-            fprintf(stderr, "usage: MaaHub --cli emulators %s <emulator>\n", sub.c_str());
+            fprintf(stderr, "usage: AutoHub --cli emulators %s <emulator>\n", sub.c_str());
             return 2;
         }
         if (sub == "migrate" && (args.size() != 3 || util::trim_ascii(args[2]).empty() ||
             (args[2] != "--all" && args[2].rfind("--", 0) == 0))) {
-            fprintf(stderr, "usage: MaaHub --cli emulators migrate <emulator|--all>\n");
+            fprintf(stderr, "usage: AutoHub --cli emulators migrate <emulator|--all>\n");
             return 2;
         }
     }
@@ -340,7 +340,7 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
     if (cmd == "core-pull") {
         // 直接按 URL 拉取核心（离线回归/镜像测试入口）：core-pull <kind> <url> <release_tag> [sha256]
         if (args.size() < 4) {
-            printf("usage: MaaHub --cli core-pull <kind> <url> <release_tag> [sha256] [version]\n");
+            printf("usage: AutoHub --cli core-pull <kind> <url> <release_tag> [sha256] [version]\n");
             return 2;
         }
         const std::string kind = args[1];
@@ -518,7 +518,7 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
                 ram = std::stoi(args[4], &used_ram);
                 if (used_cpu != args[3].size() || used_ram != args[4].size()) throw std::invalid_argument("trailing");
             } catch (...) {
-                fprintf(stderr, "usage: MaaHub --cli emulators perf <emulator> <cpu_cores> <ram_mb>\n");
+                fprintf(stderr, "usage: AutoHub --cli emulators perf <emulator> <cpu_cores> <ram_mb>\n");
                 return 2;
             }
             std::string err;
@@ -819,7 +819,7 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
         std::string kind_hint = cli_arg(args, 1, "auto");
         std::string file = cli_arg(args, 2);
         if (file.empty()) {
-            printf("usage: MaaHub --cli import <kind:auto|maa|maaend> <file-or-install-dir>\n");
+            printf("usage: AutoHub --cli import <kind:auto|maa|maaend> <file-or-install-dir>\n");
             return 2;
         }
         mj::Value rep = import_config::import_from_path(file, hub, kind_hint);
@@ -1298,7 +1298,7 @@ std::string open_preview_id; // --emu-preview <id>：启动后直接打开该实
             return core_version_mode(argv[i + 1], argv[i + 2]);
         } else if (a == "--import-core" && i + 2 < argc) {
             attach_parent_console_if_needed();
-            // 一次性迁移：把系统已有安装复制进 MaaHub 内部 cores 目录
+            // 一次性迁移：把系统已有安装复制进 AutoHub 内部 cores 目录
             std::string kind = argv[++i];
             std::string path = argv[++i];
             std::string state = util::data_sub("state");
@@ -1386,7 +1386,7 @@ std::string open_preview_id; // --emu-preview <id>：启动后直接打开该实
         // 进程内直接构造窗口对象但不创建 HWND：调用其页面绘制到内存 DC。
         // 需要 app_window 暴露一个纯渲染入口，这里通过 offscreen 窗口 + 内存 DC 完成。
         HINSTANCE hInst = GetModuleHandleW(nullptr);
-        MaaHubWindow win(hInst, config, /*offscreen=*/true);
+        AutoHubWindow win(hInst, config, /*offscreen=*/true);
         if (dump_w > 0 && dump_h > 0) win.debug_set_client_size(dump_w, dump_h);
         if (!win.create()) {
             Gdiplus::GdiplusShutdown(gdiplus_token);   // r24：早退路径也配对关闭
@@ -1450,7 +1450,7 @@ std::string open_preview_id; // --emu-preview <id>：启动后直接打开该实
         ULONG_PTR gdiplus_token = 0;
         Gdiplus::GdiplusStartup(&gdiplus_token, &gpsi, nullptr);
         HINSTANCE hInst = GetModuleHandleW(nullptr);
-        MaaHubWindow win(hInst, config, /*offscreen=*/true, /*no_backend=*/true);
+        AutoHubWindow win(hInst, config, /*offscreen=*/true, /*no_backend=*/true);
         if (dump_w > 0 && dump_h > 0) win.debug_set_client_size(dump_w, dump_h);
         if (!win.create()) {
             Gdiplus::GdiplusShutdown(gdiplus_token);
@@ -1485,7 +1485,7 @@ std::string open_preview_id; // --emu-preview <id>：启动后直接打开该实
 
     if (check_only) {
         Hub hub(config);
-        printf("== MaaHub 自检 ==\n");
+        printf("== AutoHub 自检 ==\n");
         hub.ensure_default_executors();
         hub.start_all();
         hub.refresh_catalogs();
@@ -1517,7 +1517,7 @@ std::string open_preview_id; // --emu-preview <id>：启动后直接打开该实
             if (!cond) ++fails;
         };
 
-        printf("== MaaHub 自检（无窗口） ==\n");
+        printf("== AutoHub 自检（无窗口） ==\n");
 
         // 1. 设置读写
         SettingsStore ss(util::data_sub("state"));
@@ -1658,15 +1658,15 @@ std::string open_preview_id; // --emu-preview <id>：启动后直接打开该实
     HANDLE single_mtx = nullptr;
     if (!offscreen) {
         std::wstring key = util::instance_key();
-        std::wstring mtx_name = L"Local\\MaaHub_Instance_" + key;
-        std::wstring msg_name = L"MaaHub_Activate_" + key;
+        std::wstring mtx_name = L"Local\\AutoHub_Instance_" + key;
+        std::wstring msg_name = L"AutoHub_Activate_" + key;
         single_mtx = CreateMutexW(nullptr, FALSE, mtx_name.c_str());
         if (single_mtx && GetLastError() == ERROR_ALREADY_EXISTS) {
             UINT wm_act = RegisterWindowMessageW(msg_name.c_str());
             if (wm_act) {
                 EnumWindows([](HWND hw, LPARAM lp) -> BOOL {
                     wchar_t cls[64] = {};
-                    if (GetClassNameW(hw, cls, 64) > 0 && wcscmp(cls, L"MaaHubMainWindow") == 0) {
+                    if (GetClassNameW(hw, cls, 64) > 0 && wcscmp(cls, L"AutoHubMainWindow") == 0) {
                         PostMessageW(hw, (UINT)lp, 0, 0);
                     }
                     return TRUE;
@@ -1683,11 +1683,11 @@ std::string open_preview_id; // --emu-preview <id>：启动后直接打开该实
     Gdiplus::GdiplusStartup(&gdiplus_token, &gpsi, nullptr);
     gdiplus_ready = true;
     HINSTANCE hInst = GetModuleHandleW(nullptr);
-    MaaHubWindow win(hInst, config, offscreen);
+    AutoHubWindow win(hInst, config, offscreen);
     if (!win.create()) {
         if (single_mtx) CloseHandle(single_mtx);
         Gdiplus::GdiplusShutdown(gdiplus_token);
-        MessageBoxW(nullptr, L"窗口创建失败", L"MaaHub", MB_ICONERROR);
+        MessageBoxW(nullptr, L"窗口创建失败", L"AutoHub", MB_ICONERROR);
         return 1;
     }
     if (!open_preview_id.empty()) win.debug_open_emu_preview(open_preview_id);   // 真窗口联调画面

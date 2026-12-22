@@ -1,4 +1,4 @@
-// MaaHub 原生窗口应用实现
+// AutoHub 原生窗口应用实现
 #pragma comment(lib, "comdlg32.lib")   // GetOpenFileNameA（作业文件选择）
 #pragma comment(lib, "ole32.lib")      // CoCreateInstance/CoTaskMemFree（导入路径选择）
 #include "app_window.hpp"
@@ -49,7 +49,7 @@ static int copilot_type_from_json(const mj::Value& json) {
     return 0;
 }
 
-bool MaaHubWindow::read_copilot_metadata(const std::string& path, CopilotFileEntry& entry) {
+bool AutoHubWindow::read_copilot_metadata(const std::string& path, CopilotFileEntry& entry) {
     entry = {};
     entry.path = path;
     std::string raw;
@@ -214,12 +214,12 @@ static void sync_auto_start_registry(bool enable) {
         DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
         if (n > 0 && n < MAX_PATH) {
             std::wstring val = std::wstring(L"\"") + exe + L"\"";
-            RegSetValueExW(hk, L"MaaHub", 0, REG_SZ,
+            RegSetValueExW(hk, L"AutoHub", 0, REG_SZ,
                            (const BYTE*)val.c_str(),
                            (DWORD)((val.size() + 1) * sizeof(wchar_t)));
         }
     } else {
-        RegDeleteValueW(hk, L"MaaHub");
+        RegDeleteValueW(hk, L"AutoHub");
     }
     RegCloseKey(hk);
 }
@@ -241,7 +241,7 @@ static uint32_t crc32_calc(const uint8_t* d, size_t n) {
     return c ^ 0xFFFFFFFFu;
 }
 
-MaaHubWindow::MaaHubWindow(HINSTANCE hInst, mj::Value config, bool offscreen, bool no_backend)
+AutoHubWindow::AutoHubWindow(HINSTANCE hInst, mj::Value config, bool offscreen, bool no_backend)
     : hInst_(hInst), config_(std::move(config)), offscreen_(offscreen), no_backend_(no_backend) {
     hub_ = std::make_unique<Hub>(config_);
     load_task_list();
@@ -249,7 +249,7 @@ MaaHubWindow::MaaHubWindow(HINSTANCE hInst, mj::Value config, bool offscreen, bo
     load_post_action();
     load_task_alias();
     load_task_order();
-    // MAA 启动直接进入任务队列页（无欢迎页）。MaaHub 有执行器时同样
+    // MAA 启动直接进入任务队列页（无欢迎页）。AutoHub 有执行器时同样
     // 自动选中第一个，让首屏即呈现与 MAA 一致的实例界面；
     // 若存在上次浏览记录，则恢复上次页面与选中执行器。
     {
@@ -274,7 +274,7 @@ MaaHubWindow::MaaHubWindow(HINSTANCE hInst, mj::Value config, bool offscreen, bo
     }
 }
 
-MaaHubWindow::~MaaHubWindow() {
+AutoHubWindow::~AutoHubWindow() {
     stop_emu_preview();
     save_nav_state();
     if (alive_) *alive_ = false;
@@ -293,12 +293,12 @@ MaaHubWindow::~MaaHubWindow() {
     }
 }
 
-bool MaaHubWindow::create() {
+bool AutoHubWindow::create() {
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
-    wc.lpfnWndProc = &MaaHubWindow::wnd_proc;
+    wc.lpfnWndProc = &AutoHubWindow::wnd_proc;
     wc.hInstance = hInst_;
-    wc.lpszClassName = L"MaaHubMainWindow";
+    wc.lpszClassName = L"AutoHubMainWindow";
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.hbrBackground = nullptr;
     RegisterClassExW(&wc);
@@ -318,7 +318,7 @@ bool MaaHubWindow::create() {
         AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
     }
     hwnd_ = CreateWindowExW(
-        0, L"MaaHubMainWindow", L"MaaHub — MAA / MaaEnd 统一管理器",
+        0, L"AutoHubMainWindow", L"AutoHub — MAA / MaaEnd 统一管理器",
         style,
         (sx - w) / 2, (sy - h) / 2, rc.right - rc.left, rc.bottom - rc.top,
         nullptr, nullptr, hInst_, nullptr);
@@ -367,7 +367,7 @@ bool MaaHubWindow::create() {
         // r25：窗口图标 + 托盘注册先于 ShowWindow，支持「启动后直接最小化」静默进托盘。
         // offscreen_（--dump-render / 离屏基线）不碰，免得无人值守渲染在托盘多挂图标。
         wm_taskbar_created_ = RegisterWindowMessageW(L"TaskbarCreated");
-        wm_activate_ = RegisterWindowMessageW((L"MaaHub_Activate_" + util::instance_key()).c_str());
+        wm_activate_ = RegisterWindowMessageW((L"AutoHub_Activate_" + util::instance_key()).c_str());
         const int cx_big = GetSystemMetrics(SM_CXICON), cy_big = GetSystemMetrics(SM_CYICON);
         const int cx_sm = GetSystemMetrics(SM_CXSMICON), cy_sm = GetSystemMetrics(SM_CYSMICON);
         tray_big_ = (HICON)LoadImageW(hInst_, MAKEINTRESOURCEW(1), IMAGE_ICON, cx_big, cy_big, LR_DEFAULTCOLOR);
@@ -398,7 +398,7 @@ bool MaaHubWindow::create() {
 
 // 离屏渲染：把指定页面画进内存 DC 并保存为 PNG（窗口保持隐藏）。
 // 内置最小 PNG 编码器（zlib stored block + CRC32），零第三方依赖。
-bool MaaHubWindow::render_to_file(const std::string& page, const std::string& png_path) {
+bool AutoHubWindow::render_to_file(const std::string& page, const std::string& png_path) {
     page_ = page;
     if (page == "executor" && selected_exec_.empty()) {
         auto ids = hub_->executors();
@@ -494,7 +494,7 @@ bool MaaHubWindow::render_to_file(const std::string& page, const std::string& pn
     return true;
 }
 
-int MaaHubWindow::run() {
+int AutoHubWindow::run() {
     MSG msg;
     while (GetMessage(&msg, nullptr, 0, 0)) {
         TranslateMessage(&msg);
@@ -506,7 +506,7 @@ int MaaHubWindow::run() {
 // ---------------- r25：系统托盘 ----------------
 // 图标是 GDI 现画的（深蓝底白“M”），不引入 .rc/.ico：本工程零二进制资源，
 // build.bat 也只有 cl 一条命令，加资源就得拖 rc.exe 进构建链。
-HICON MaaHubWindow::make_icon(int sx, int sy) {
+HICON AutoHubWindow::make_icon(int sx, int sy) {
     if (sx < 8 || sy < 8) { sx = sy = 32; }
     HDC screen = GetDC(nullptr);
     HDC dc = CreateCompatibleDC(screen);
@@ -557,7 +557,7 @@ HICON MaaHubWindow::make_icon(int sx, int sy) {
     return ic;
 }
 
-void MaaHubWindow::tray_add() {
+void AutoHubWindow::tray_add() {
     if (tray_added_ || !tray_icon_) return;
     NOTIFYICONDATAW nd{};
     nd.cbSize = sizeof(nd);
@@ -566,7 +566,7 @@ void MaaHubWindow::tray_add() {
     nd.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nd.uCallbackMessage = WM_APP_TRAY;
     nd.hIcon = tray_icon_;
-    wcscpy_s(nd.szTip, L"MaaHub — MAA / MaaEnd 统一管理器");
+    wcscpy_s(nd.szTip, L"AutoHub — MAA / MaaEnd 统一管理器");
     if (!Shell_NotifyIconW(NIM_ADD, &nd)) {
         util::trace("tray NIM_ADD failed gle=" + std::to_string(GetLastError()));
         return;
@@ -578,7 +578,7 @@ void MaaHubWindow::tray_add() {
     util::trace("tray added");
 }
 
-void MaaHubWindow::tray_remove() {
+void AutoHubWindow::tray_remove() {
     if (!tray_added_) return;
     tray_added_ = false;
     NOTIFYICONDATAW nd{};
@@ -588,12 +588,12 @@ void MaaHubWindow::tray_remove() {
     Shell_NotifyIconW(NIM_DELETE, &nd);
 }
 
-void MaaHubWindow::tray_show() {
+void AutoHubWindow::tray_show() {
     ShowWindow(hwnd_, IsIconic(hwnd_) ? SW_RESTORE : SW_SHOW);
     SetForegroundWindow(hwnd_);
 }
 
-void MaaHubWindow::tray_balloon(const wchar_t* title, const wchar_t* text) {
+void AutoHubWindow::tray_balloon(const wchar_t* title, const wchar_t* text) {
     if (!tray_added_) return;
     NOTIFYICONDATAW nd{};
     nd.cbSize = sizeof(nd);
@@ -606,22 +606,22 @@ void MaaHubWindow::tray_balloon(const wchar_t* title, const wchar_t* text) {
     Shell_NotifyIconW(NIM_MODIFY, &nd);
 }
 
-void MaaHubWindow::tray_menu(POINT pos) {
+void AutoHubWindow::tray_menu(POINT pos) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
     AppendMenuW(menu, MF_STRING, IDM_TRAY_SHOW, L"显示主界面");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, IDM_TRAY_EXIT, L"退出 MaaHub");
+    AppendMenuW(menu, MF_STRING, IDM_TRAY_EXIT, L"退出 AutoHub");
     TrackPopupMenuEx(menu, TPM_BOTTOMALIGN | TPM_RIGHTBUTTON, pos.x, pos.y, hwnd_, nullptr);
     DestroyMenu(menu);
 }
 
-LRESULT CALLBACK MaaHubWindow::wnd_proc(HWND hwnd, UINT m, WPARAM wp, LPARAM lp) {
-    auto* self = (MaaHubWindow*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+LRESULT CALLBACK AutoHubWindow::wnd_proc(HWND hwnd, UINT m, WPARAM wp, LPARAM lp) {
+    auto* self = (AutoHubWindow*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     return self ? self->handle_msg(hwnd, m, wp, lp) : DefWindowProcW(hwnd, m, wp, lp);
 }
 
-LRESULT MaaHubWindow::handle_msg(HWND hwnd, UINT m, WPARAM wp, LPARAM lp) {
+LRESULT AutoHubWindow::handle_msg(HWND hwnd, UINT m, WPARAM wp, LPARAM lp) {
     if (wm_taskbar_created_ && m == wm_taskbar_created_ && !offscreen_) {
         tray_added_ = false;
         tray_add();
@@ -963,7 +963,7 @@ LRESULT MaaHubWindow::handle_msg(HWND hwnd, UINT m, WPARAM wp, LPARAM lp) {
                 ShowWindow(hwnd_, SW_HIDE);
                 if (!tray_hint_shown_) {
                     tray_hint_shown_ = true;
-                    tray_balloon(L"MaaHub 仍在后台运行",
+                    tray_balloon(L"AutoHub 仍在后台运行",
                                  L"双击托盘图标恢复窗口；右键托盘图标可退出程序。");
                 }
                 return 0;
@@ -1009,12 +1009,12 @@ LRESULT MaaHubWindow::handle_msg(HWND hwnd, UINT m, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, m, wp, lp);
 }
 
-void MaaHubWindow::defer_ui(std::function<void()> fn) {
+void AutoHubWindow::defer_ui(std::function<void()> fn) {
     deferred_ui_ = std::move(fn);
     if (hwnd_) PostMessageW(hwnd_, WM_APP_DEFERRED, 0, 0);
 }
 
-void MaaHubWindow::paint_client(HDC target, RECT rc) {
+void AutoHubWindow::paint_client(HDC target, RECT rc) {
     if (rc.right <= 0 || rc.bottom <= 0) return;
     // 交互式拖动缩放：复用上一帧完整渲染结果拉伸预览，不重建 DIB、不重排页面/日志；
     // 松开鼠标（WM_EXITSIZEMOVE）后一次完整重绘。WM_SIZE 每次都重排日志历史会极卡。
@@ -1054,7 +1054,7 @@ void MaaHubWindow::paint_client(HDC target, RECT rc) {
     ++full_paints_;
 }
 
-void MaaHubWindow::on_paint(HDC dc, RECT client) {
+void AutoHubWindow::on_paint(HDC dc, RECT client) {
     // 帧耗时监控：单帧 > 500ms 记录告警（用于定位 UI 卡死）
     double frame_t0 = util::now_sec();
     gui_.set_dc(dc, client);
@@ -1152,11 +1152,11 @@ void MaaHubWindow::on_paint(HDC dc, RECT client) {
 
 // 右下角 GIF 挂件（官方 RootView 的 hc:GifImage）
 // 规格：100x100、Margin 10、右下角、可拖拽、右键切换、默认可见。
-// MaaHub 未内置 GIF 资源，这里绘制一个等大的可拖拽占位区域：
+// AutoHub 未内置 GIF 资源，这里绘制一个等大的可拖拽占位区域：
 // 有 GIF 文件时用 GDI+ 播放，无则画一个 Primary 色圆角块 + 提示文字。
-void MaaHubWindow::draw_gif_widget(RECT client) {
+void AutoHubWindow::draw_gif_widget(RECT client) {
     const int SZ = 100;                 // 官方 Width=100
-    const int BOTTOM_RESERVE = 60;      // 避开底栏控制区（MaaHub 底栏比官方多连接管理）
+    const int BOTTOM_RESERVE = 60;      // 避开底栏控制区（AutoHub 底栏比官方多连接管理）
     int x = (gif_x_ >= 0) ? gif_x_ : (client.right - SZ - 10);
     int y = (gif_y_ >= 0) ? gif_y_ : (client.bottom - SZ - 10 - BOTTOM_RESERVE);
     RECT wr{ x, y, x + SZ, y + SZ };
@@ -1191,10 +1191,10 @@ void MaaHubWindow::draw_gif_widget(RECT client) {
     }
     if (gif_hidden_) return;
 
-    // 外观：浅色圆角块 + MaaHub 字样（官方此处是角色 GIF）
+    // 外观：浅色圆角块 + AutoHub 字样（官方此处是角色 GIF）
     // 用浅色而非 Primary 实底，避免遮挡右栏内容（官方 GIF 也是半透明挂件）
     gui_.round_rect(wr, gui_.theme.card_bg, gui_.theme.primary, 8);
-    gui_.text(wr.left + 20, wr.top + 30, L"MaaHub", gui_.theme.primary, gui_.font_bold);
+    gui_.text(wr.left + 20, wr.top + 30, L"AutoHub", gui_.theme.primary, gui_.font_bold);
     gui_.text(wr.left + 16, wr.top + 54, L"\u62d6\u62fd\u79fb\u52a8",
               gui_.theme.dim, gui_.font_small);
     if (gif_dragging_) {
@@ -1204,11 +1204,11 @@ void MaaHubWindow::draw_gif_widget(RECT client) {
 
 // ================================================================ 顶部 Tab 导航
 // 官方 RootView 用 TabControlInLine：标签在顶部，四个页签
-// （一键长草 / 自动战斗 / 小工具 / 设置）。MaaHub 用同样形态的顶部标签，
+// （一键长草 / 自动战斗 / 小工具 / 设置）。AutoHub 用同样形态的顶部标签，
 // 右侧再挂全局管理入口（账号 / 核心 / 规划 / 日志）。
 // 窗口标题对齐官方 UpdateWindowTitle（模拟器 + IP:端口），由原生标题栏显示。
-void MaaHubWindow::sync_window_title() {
-    std::wstring title = L"MaaHub";
+void AutoHubWindow::sync_window_title() {
+    std::wstring title = L"AutoHub";
     if (page_ == "executor" || page_ == "copilot" || page_ == "toolbox") {
         mj::Value cur;
         if (find_executor(selected_exec_, cur)) {
@@ -1221,7 +1221,7 @@ void MaaHubWindow::sync_window_title() {
     if (hwnd_) SetWindowTextW(hwnd_, title.c_str());
 }
 
-void MaaHubWindow::draw_top_tabs(RECT r) {
+void AutoHubWindow::draw_top_tabs(RECT r) {
     // 官方 TabControlInLine：headerPanel 背景透明（继承 RegionBrushOpacity25）
     gui_.fill(r, gui_.theme.card_bg);
     gui_.fill({ r.left, r.bottom - 1, r.right, r.bottom }, gui_.theme.border);
@@ -1310,7 +1310,7 @@ void MaaHubWindow::draw_top_tabs(RECT r) {
 // ================================================================ 左侧栏
 // 执行器 = 一个独立的 MAA/MaaEnd 实例。账号/核心/规划/日志/设置这些不属于执行器
 // 的内容全部收在这里，右侧整块留给官方 TaskQueueView 的三列布局。
-void MaaHubWindow::draw_left_rail(RECT r) {
+void AutoHubWindow::draw_left_rail(RECT r) {
     gui_.fill(r, gui_.theme.row_alt);
     gui_.fill({ r.right - 1, r.top, r.right, r.bottom }, gui_.theme.border);
 
@@ -1370,7 +1370,7 @@ void MaaHubWindow::draw_left_rail(RECT r) {
 }
 
 // 执行器列表：常驻左侧栏，点选即切换当前实例。
-void MaaHubWindow::draw_executor_list(RECT r) {
+void AutoHubWindow::draw_executor_list(RECT r) {
     std::vector<ExecutorEntry> execs = hub_->executors();
     const int RH = EXEC_ROW_H;               // 行高（与官方任务项 24.5 同量级）
     const int y_base = r.top - (int)scroll_["executors"];
@@ -1415,7 +1415,7 @@ void MaaHubWindow::draw_executor_list(RECT r) {
 }
 
 // 新建执行器：一个执行器 = 一份独立的核心 + 账号 + 任务配置
-void MaaHubWindow::draw_new_exec_overlay() {
+void AutoHubWindow::draw_new_exec_overlay() {
     if (!show_new_exec_) return;
     RECT cl = logical_client_rect();
     gui_.scrim(cl);
@@ -1443,7 +1443,7 @@ void MaaHubWindow::draw_new_exec_overlay() {
     if (gui_.button("newexec-ok", ok_b, L"创建", 1)) action_create_executor();
 }
 
-void MaaHubWindow::save_nav_state() {
+void AutoHubWindow::save_nav_state() {
     if (page_ == last_saved_page_ && selected_exec_ == last_saved_exec_) return;
     last_saved_page_ = page_;
     last_saved_exec_ = selected_exec_;
@@ -1455,7 +1455,7 @@ void MaaHubWindow::save_nav_state() {
     });
 }
 
-void MaaHubWindow::open_edit_executor(const std::string& id) {
+void AutoHubWindow::open_edit_executor(const std::string& id) {
     ExecutorEntry e;
     if (!hub_->get_executor(id, e)) return;
     edit_exec_id_ = e.id;
@@ -1514,7 +1514,7 @@ void MaaHubWindow::open_edit_executor(const std::string& id) {
     show_edit_exec_ = true;
 }
 
-void MaaHubWindow::draw_exec_ctx_menu() {
+void AutoHubWindow::draw_exec_ctx_menu() {
     if (!exec_ctx_open_) return;
     RECT cl = logical_client_rect();
     const int mw = 112, mh = 58;
@@ -1538,7 +1538,7 @@ void MaaHubWindow::draw_exec_ctx_menu() {
     }
 }
 
-void MaaHubWindow::draw_edit_exec_overlay() {
+void AutoHubWindow::draw_edit_exec_overlay() {
     if (!show_edit_exec_) return;
     // 保存结果由后台线程写回：成功才关弹窗，失败留在原地显示原因
     {
@@ -1669,7 +1669,7 @@ void MaaHubWindow::draw_edit_exec_overlay() {
 // MaaEnd 任务名 -> 官方界面文案：直接取 interface 里 $task.X.label 解析出的 label。
 // 硬编码表覆盖不全（SellProduct 的文案挂在 task.OutpostTrading.label 上），
 // 所以以核心自带的 locales 为准，表只作兜底。
-const std::map<std::string, std::wstring>& MaaHubWindow::end_labels() {
+const std::map<std::string, std::wstring>& AutoHubWindow::end_labels() {
     std::map<std::string, std::wstring> fresh;
     std::string sig;
     {
@@ -1697,13 +1697,13 @@ const std::map<std::string, std::wstring>& MaaHubWindow::end_labels() {
     return end_label_;
 }
 
-std::string MaaHubWindow::task_type_name(const std::string& key) {
+std::string AutoHubWindow::task_type_name(const std::string& key) {
     size_t pos = key.find('#');
     return pos == std::string::npos ? key : key.substr(0, pos);
 }
 
 // MAA 官方任务显示名（取自 MaaWpfGui/Res/Localizations/zh-cn.xaml 的 TaskQueue.Task.*）
-std::wstring MaaHubWindow::display_name(const std::string& kind, std::string task) {
+std::wstring AutoHubWindow::display_name(const std::string& kind, std::string task) {
     task = task_type_name(task);
     if (kind == "src") {
         static const std::map<std::string, std::wstring> kSrcNames = {
@@ -1819,7 +1819,7 @@ std::wstring MaaHubWindow::display_name(const std::string& kind, std::string tas
 }
 
 // 「添加新任务」浮层：勾选要显示在左列的任务（官方左列仅显示用户添加的任务）
-void MaaHubWindow::draw_add_task_overlay(RECT area, const std::string& id,
+void AutoHubWindow::draw_add_task_overlay(RECT area, const std::string& id,
                                          const std::string& kind, bool busy) {
     // 模态遮罩：把底下的内容压暗（AlphaBlend 常亮混合），不是实心纯黑。
     // frame 是 content 内缩 10/8/10/12 的矩形，外扩 20 后正好盖住顶栏以下的整块 body，
@@ -1948,7 +1948,7 @@ void MaaHubWindow::draw_add_task_overlay(RECT area, const std::string& id,
 // 持久化任务列表（state/task-lists.json）
 // 完成后动作设置（官方 TaskQueue.PostAction.*）
 // 全部任务执行完后的收尾动作：返回主屏/退出游戏/退出模拟器/退出 MAA/锁屏/睡眠/休眠/关机
-void MaaHubWindow::draw_post_action(RECT area, const std::string& id) {
+void AutoHubWindow::draw_post_action(RECT area, const std::string& id) {
     // 与「添加新任务」一致：盖住顶栏以下的整块 body，避免内容区四周出现 20px 亮边
     RECT mask{ area.left - 20, area.top - 20, area.right + 20, area.bottom + 20 };
     gui_.scrim(mask);
@@ -1997,7 +1997,7 @@ void MaaHubWindow::draw_post_action(RECT area, const std::string& id) {
           nullptr, false },
         { "exit_emulator",        L"\u9000\u51fa \u6a21\u62df\u5668", nullptr, true },
         { "exit_self",
-          (is_end || is_src) ? L"\u9000\u51fa MaaHub" : L"\u9000\u51fa MAA",
+          (is_end || is_src) ? L"\u9000\u51fa AutoHub" : L"\u9000\u51fa MAA",
           nullptr, false },
         { "lock_screen",          L"\u9501\u5c4f",
           hide_maa_only
@@ -2060,7 +2060,7 @@ void MaaHubWindow::draw_post_action(RECT area, const std::string& id) {
 
 // MaaEnd「官方预设队列」浮层：读取 MaaEndCore tasks/preset 的 4 套预设，
 // 展示名称/说明/任务数并用「一键替换」覆盖当前队列（含顺序、勾选与 option 覆盖值）。
-void MaaHubWindow::draw_preset_overlay(RECT area, const std::string& id, bool busy) {
+void AutoHubWindow::draw_preset_overlay(RECT area, const std::string& id, bool busy) {
     RECT mask{ area.left - 20, area.top - 20, area.right + 20, area.bottom + 20 };
     gui_.scrim(mask);
     RECT card{ area.left + 24, area.top + 16, area.right - 24, area.bottom - 16 };
@@ -2159,7 +2159,7 @@ void MaaHubWindow::draw_preset_overlay(RECT area, const std::string& id, bool bu
 }
 
 // 完成后动作的人类可读描述（对应官方 PostActionSetting.ActionDescription）
-std::wstring MaaHubWindow::post_action_desc(const std::string& id) {
+std::wstring AutoHubWindow::post_action_desc(const std::string& id) {
     const std::string pa_kind = kind_of(id);
     const bool is_end = (pa_kind == "maaend");
     const bool is_src = (pa_kind == "src");
@@ -2184,7 +2184,7 @@ std::wstring MaaHubWindow::post_action_desc(const std::string& id) {
     if (on("exit_arknights")) add(is_src ? L"\u9000\u51fa\u661f\u7a79\u94c1\u9053"
                                         : (is_end ? L"\u9000\u51fa\u7ec8\u672b\u5730" : L"\u9000\u51fa\u6e38\u620f"));
     if (!hide_maa_only && on("exit_emulator")) add(L"\u9000\u51fa\u6a21\u62df\u5668");
-    if (on("exit_self")) add((is_end || is_src) ? L"\u9000\u51fa MaaHub" : L"\u9000\u51fa MAA");
+    if (on("exit_self")) add((is_end || is_src) ? L"\u9000\u51fa AutoHub" : L"\u9000\u51fa MAA");
     if (on("lock_screen")) add(L"\u9501\u5c4f");
     if (on("sleep")) add(L"\u7761\u7720");
     if (on("hibernate")) add(L"\u4f11\u7720");
@@ -2197,7 +2197,7 @@ std::wstring MaaHubWindow::post_action_desc(const std::string& id) {
 }
 
 // 持久化完成后动作（state/post-actions.json）
-void MaaHubWindow::save_post_action(const std::string& id) {
+void AutoHubWindow::save_post_action(const std::string& id) {
     (void)id;  // post-actions.json 为全局存储；带 id 的签名是 API 一致性预留
     mj::Value v = mj::Value::object();
     {
@@ -2208,7 +2208,7 @@ void MaaHubWindow::save_post_action(const std::string& id) {
                      mj::Value::dump_pretty(v));
 }
 
-void MaaHubWindow::load_post_action() {
+void AutoHubWindow::load_post_action() {
     std::string content;
     if (!util::read_file(util::data_sub("state") + "\\post-actions.json", content)) return;
     mj::Value v;
@@ -2219,13 +2219,13 @@ void MaaHubWindow::load_post_action() {
     }
 }
 
-mj::Value MaaHubWindow::post_action_copy(const std::string& id) {
+mj::Value AutoHubWindow::post_action_copy(const std::string& id) {
     std::lock_guard<std::mutex> lk(pa_mtx_);
     auto it = post_action_.find(id);
     return it == post_action_.end() ? mj::Value::object() : it->second;
 }
 
-void MaaHubWindow::save_task_list() {
+void AutoHubWindow::save_task_list() {
     mj::Value v = mj::Value::object();
     for (auto& kv : task_list_) {
         mj::Value arr = mj::Value::array();
@@ -2251,7 +2251,7 @@ void MaaHubWindow::save_task_list() {
     write_json_atomic(util::data_sub("state") + "\\task-lists.json", v);
 }
 
-void MaaHubWindow::load_task_list() {
+void AutoHubWindow::load_task_list() {
     std::string content;
     if (!util::read_file(util::data_sub("state") + "\\task-lists.json", content)) return;
     mj::Value v;
@@ -2274,7 +2274,7 @@ void MaaHubWindow::load_task_list() {
 }
 
 // 左列勾选状态：官方 MAA 会记住队列勾选，重启后恢复上次的运行组合
-void MaaHubWindow::save_task_checks() {
+void AutoHubWindow::save_task_checks() {
     mj::Value v = mj::Value::object();
     for (auto& kv : task_checks_) {
         mj::Value arr = mj::Value::array();
@@ -2285,7 +2285,7 @@ void MaaHubWindow::save_task_checks() {
 }
 
 // 依据当前可见任务重建勾选记录并落盘
-void MaaHubWindow::sync_task_checks(const std::string& id,
+void AutoHubWindow::sync_task_checks(const std::string& id,
                                     const std::vector<std::pair<std::string, mj::Value>>& tasks) {
     auto& cs = task_checks_[id];
     cs.clear();
@@ -2299,7 +2299,7 @@ void MaaHubWindow::sync_task_checks(const std::string& id,
     save_task_checks();
 }
 
-void MaaHubWindow::load_task_checks() {
+void AutoHubWindow::load_task_checks() {
     std::string content;
     if (!util::read_file(util::data_sub("state") + "\\task-checks.json", content)) return;
     mj::Value v;
@@ -2314,7 +2314,7 @@ void MaaHubWindow::load_task_checks() {
 }
 
 // 任务项右键菜单（官方 ContextMenu：单次运行 / 从此处运行 / 重命名 / 复制 / 移出列表）
-void MaaHubWindow::draw_task_ctx_menu() {
+void AutoHubWindow::draw_task_ctx_menu() {
     if (!ctx_menu_open_) return;
     mj::Value ex;
     find_executor(ctx_menu_exec_, ex);
@@ -2404,7 +2404,7 @@ void MaaHubWindow::draw_task_ctx_menu() {
 }
 
 // 重命名内联编辑框（在左列对应项上覆盖一个输入框）
-void MaaHubWindow::draw_rename_box(RECT area, const std::string& id) {
+void AutoHubWindow::draw_rename_box(RECT area, const std::string& id) {
     if (renaming_task_.empty()) return;
     (void)area;
     RECT cl = logical_client_rect();
@@ -2434,14 +2434,14 @@ void MaaHubWindow::draw_rename_box(RECT area, const std::string& id) {
     }
 }
 
-void MaaHubWindow::save_task_alias() {
+void AutoHubWindow::save_task_alias() {
     mj::Value v = mj::Value::object();
     for (auto& kv : task_alias_) v.set(kv.first, mj::Value(kv.second));
     util::write_file(util::data_sub("state") + "\\task-alias.json",
                      mj::Value::dump_pretty(v));
 }
 
-void MaaHubWindow::load_task_alias() {
+void AutoHubWindow::load_task_alias() {
     std::string content;
     if (!util::read_file(util::data_sub("state") + "\\task-alias.json", content)) return;
     mj::Value v;
@@ -2451,7 +2451,7 @@ void MaaHubWindow::load_task_alias() {
     }
 }
 
-void MaaHubWindow::save_task_order() {
+void AutoHubWindow::save_task_order() {
     mj::Value v = mj::Value::object();
     for (auto& kv : task_order_) {
         mj::Value arr = mj::Value::array();
@@ -2462,7 +2462,7 @@ void MaaHubWindow::save_task_order() {
                      mj::Value::dump_pretty(v));
 }
 
-void MaaHubWindow::load_task_order() {
+void AutoHubWindow::load_task_order() {
     std::string content;
     if (!util::read_file(util::data_sub("state") + "\\task-order.json", content)) return;
     mj::Value v;
@@ -2477,13 +2477,13 @@ void MaaHubWindow::load_task_order() {
     }
 }
 
-std::string MaaHubWindow::kind_of(const std::string& id) const {
+std::string AutoHubWindow::kind_of(const std::string& id) const {
     ExecutorEntry e;
     if (hub_->get_executor(id, e)) return e.kind;
     return "maa";
 }
 
-std::string MaaHubWindow::next_task_key(const std::string& id, const std::string& type) const {
+std::string AutoHubWindow::next_task_key(const std::string& id, const std::string& type) const {
     int used = 1;
     auto lit = task_list_.find(id);
     if (lit != task_list_.end()) {
@@ -2500,7 +2500,7 @@ std::string MaaHubWindow::next_task_key(const std::string& id, const std::string
     }
 }
 
-void MaaHubWindow::add_task_instance(const std::string& id, const std::string& type) {
+void AutoHubWindow::add_task_instance(const std::string& id, const std::string& type) {
     if (id.empty() || type.empty()) return;
     auto& list = task_list_[id];
     bool has_type = false;
@@ -2526,7 +2526,7 @@ void MaaHubWindow::add_task_instance(const std::string& id, const std::string& t
     set_notice("已添加任务实例：" + type);
 }
 
-void MaaHubWindow::request_remove_task(const std::string& id, const std::string& key) {
+void AutoHubWindow::request_remove_task(const std::string& id, const std::string& key) {
     if (id.empty() || key.empty()) return;
     confirm_remove_exec_ = id;
     confirm_remove_task_ = key;
@@ -2543,7 +2543,7 @@ void MaaHubWindow::request_remove_task(const std::string& id, const std::string&
     });
 }
 
-void MaaHubWindow::duplicate_task(const std::string& id, const std::string& key) {
+void AutoHubWindow::duplicate_task(const std::string& id, const std::string& key) {
     auto uit = task_ui_.find(id);
     if (uit == task_ui_.end()) return;
     auto src = uit->second.find(key);
@@ -2588,7 +2588,7 @@ void MaaHubWindow::duplicate_task(const std::string& id, const std::string& key)
     set_notice("\u5df2\u521b\u5efa\u4efb\u52a1\u526f\u672c");
 }
 
-void MaaHubWindow::remove_task(const std::string& id, const std::string& key) {
+void AutoHubWindow::remove_task(const std::string& id, const std::string& key) {
     if (task_list_.find(id) == task_list_.end()) {
         for (auto& t : add_builtin_maa_tasks(kind_of(id), catalog_of(kind_of(id))))
             task_list_[id].insert(t.get_str("name", ""));
@@ -2610,7 +2610,7 @@ void MaaHubWindow::remove_task(const std::string& id, const std::string& key) {
 
 // 应用 MaaEndCore 官方任务预设：替换当前执行器队列（任务集合/顺序/勾选/选项参数/别名）。
 // 预设 tasks 中 enabled=false 的条目保留在列表中但不勾选，符合官方预设文件语义。
-bool MaaHubWindow::apply_maaend_preset(const std::string& id, const mj::Value& preset,
+bool AutoHubWindow::apply_maaend_preset(const std::string& id, const mj::Value& preset,
                                        bool notify) {
     if (id.empty() || !preset.is_object()) return false;
     const std::string pname = preset.get_str("name", "");
@@ -2714,7 +2714,7 @@ bool MaaHubWindow::apply_maaend_preset(const std::string& id, const mj::Value& p
     return true;
 }
 
-std::vector<std::pair<std::string, mj::Value>> MaaHubWindow::ordered_task_entries(
+std::vector<std::pair<std::string, mj::Value>> AutoHubWindow::ordered_task_entries(
     const std::string& id, const std::vector<mj::Value>& catalog) {
     std::vector<std::pair<std::string, mj::Value>> grouped;
     auto lit = task_list_.find(id);
@@ -2756,7 +2756,7 @@ std::vector<std::pair<std::string, mj::Value>> MaaHubWindow::ordered_task_entrie
     return sorted;
 }
 
-std::vector<std::string> MaaHubWindow::debug_task_keys(const std::string& id) {
+std::vector<std::string> AutoHubWindow::debug_task_keys(const std::string& id) {
     std::vector<std::string> keys;
     for (auto& entry : ordered_task_entries(id,
              add_builtin_maa_tasks(kind_of(id), catalog_of(kind_of(id)))))
@@ -2764,7 +2764,7 @@ std::vector<std::string> MaaHubWindow::debug_task_keys(const std::string& id) {
     return keys;
 }
 
-void MaaHubWindow::debug_duplicate_task(const std::string& id, const std::string& key) {
+void AutoHubWindow::debug_duplicate_task(const std::string& id, const std::string& key) {
     duplicate_task(id, key);
 }
 
@@ -2779,7 +2779,7 @@ static std::wstring connected_text(const std::string& conn) {
 // 右列日志区（官方 TaskQueueView Column=2）
 // 官方结构：顶部下载卡片（有下载任务时显示）+ 信息流日志列表。
 // MAA 与 MaaEnd 均按事件格式化中文日志并保留逐条事件数量；SRC 保持原始文本。
-void MaaHubWindow::draw_log_column(RECT area, const std::string& id, const std::string& kind) {
+void AutoHubWindow::draw_log_column(RECT area, const std::string& id, const std::string& kind) {
     const bool is_maa = (kind == "maa");
     int x = area.left;
     // 右侧给滚动条留 10px 槽（原 -1 会让滑块压在日志卡右框上）
@@ -3352,7 +3352,7 @@ void MaaHubWindow::draw_log_column(RECT area, const std::string& id, const std::
 // ================================================================ 实例页（MAA 1:1 布局）
 // 复刻 MAA 官方 TaskQueueView：左列 190px 任务列表 + 右侧任务设置 + 底部控制栏。
 // 配色/圆角(4)/控件高(28)/外边距(20) 对齐 HandyControl Light 主题。
-void MaaHubWindow::page_executor(RECT content) {
+void AutoHubWindow::page_executor(RECT content) {
     mj::Value ex;
     if (!find_executor(selected_exec_, ex)) {
         gui_.text(content.left + 24, content.top + 40,
@@ -4149,7 +4149,7 @@ void MaaHubWindow::page_executor(RECT content) {
 
 
 // ================================================================ 执行器管理
-void MaaHubWindow::page_executors(RECT content) {
+void AutoHubWindow::page_executors(RECT content) {
     mj::Value snap = snapshot_fields({ "emulators", "executors" });
 
     RECT form{ content.left, content.top, content.right, content.top + 52 };
@@ -4274,7 +4274,7 @@ void MaaHubWindow::page_executors(RECT content) {
     gui_.end_scroll();
 }
 
-void MaaHubWindow::refresh_system_theme() {
+void AutoHubWindow::refresh_system_theme() {
     std::string tm = hub_->settings().get().theme;
     bool dark = false;
     if (tm == "dark") dark = true;
@@ -4293,7 +4293,7 @@ void MaaHubWindow::refresh_system_theme() {
     gui_.set_theme_mode(dark);
 }
 
-bool MaaHubWindow::is_exec_busy(const std::string& id, const mj::Value& ex) const {
+bool AutoHubWindow::is_exec_busy(const std::string& id, const mj::Value& ex) const {
     if (id.empty()) return false;
     std::string erun = ex.get_str("run", "");
     return hub_->is_seq_running(id)
@@ -4304,7 +4304,7 @@ bool MaaHubWindow::is_exec_busy(const std::string& id, const mj::Value& ex) cons
 }
 
 // ================================================================ 核心管理
-void MaaHubWindow::inspect_copilot_file(const std::string& path) {
+void AutoHubWindow::inspect_copilot_file(const std::string& path) {
     {
         std::lock_guard<std::mutex> lk(copilot_mtx_);
         if (path.empty()) {
@@ -4345,7 +4345,7 @@ void MaaHubWindow::inspect_copilot_file(const std::string& path) {
     }, "");
 }
 
-void MaaHubWindow::refresh_copilot_list(const std::string& maa_install_dir, bool force) {
+void AutoHubWindow::refresh_copilot_list(const std::string& maa_install_dir, bool force) {
     {
         std::lock_guard<std::mutex> lk(copilot_mtx_);
         if (copilot_scanning_) return;
@@ -4425,7 +4425,7 @@ void MaaHubWindow::refresh_copilot_list(const std::string& maa_install_dir, bool
     }, "");
 }
 
-bool MaaHubWindow::resolve_copilot_params(const std::string& id, mj::Value& params,
+bool AutoHubWindow::resolve_copilot_params(const std::string& id, mj::Value& params,
                                           std::string& error) const {
     error.clear();
     ExecutorEntry executor;
@@ -4714,7 +4714,7 @@ static std::vector<std::string> browse_files_multi_json(HWND owner, const wchar_
     return out;
 }
 
-void MaaHubWindow::push_ui_log(const std::string& exec_id, const std::string& text, const char* category) {
+void AutoHubWindow::push_ui_log(const std::string& exec_id, const std::string& text, const char* category) {
     if (exec_id.empty() || text.empty()) return;
     static std::atomic<uint64_t> ui_seq{ 1 };
     mj::Value e = mj::Value::object();
@@ -4732,12 +4732,12 @@ void MaaHubWindow::push_ui_log(const std::string& exec_id, const std::string& te
     if (v.size() > 2000) v.erase(v.begin(), v.begin() + 500);
 }
 
-void MaaHubWindow::open_external_url(const std::string& url) {
+void AutoHubWindow::open_external_url(const std::string& url) {
     if (url.empty() || offscreen_) return;
     ShellExecuteW(hwnd_, L"open", util::utf8_to_wide(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
-void MaaHubWindow::action_fetch_copilot_code(const std::string& code_or_url) {
+void AutoHubWindow::action_fetch_copilot_code(const std::string& code_or_url) {
     std::string s = code_or_url;
     while (!s.empty() && (s.front() == ' ' || s.front() == '\r' || s.front() == '\n' || s.front() == '\t')) s.erase(s.begin());
     while (!s.empty() && (s.back() == ' ' || s.back() == '\r' || s.back() == '\n' || s.back() == '\t')) s.pop_back();
@@ -4874,7 +4874,7 @@ void MaaHubWindow::action_fetch_copilot_code(const std::string& code_or_url) {
     set_notice("\u5df2\u83b7\u53d6\u5e76\u4fdd\u5b58\u4f5c\u4e1a" + (stg.empty() ? "" : (" (" + stg + ")")));
 }
 
-void MaaHubWindow::copilot_rate_web(int web_id, int rating) {
+void AutoHubWindow::copilot_rate_web(int web_id, int rating) {
     if (web_id <= 0) return;
     copilot_rated_ = true;
     std::string body = "{\"id\":" + std::to_string(web_id)
@@ -4888,7 +4888,7 @@ void MaaHubWindow::copilot_rate_web(int web_id, int rating) {
     }, "\u8bc4\u4ef7\u4f5c\u4e1a");
 }
 
-void MaaHubWindow::copilot_sync_operbox(const std::string& exec_id) {
+void AutoHubWindow::copilot_sync_operbox(const std::string& exec_id) {
     AppSettings st = hub_->app_settings();
     std::string token = st.yituliu_token;
     while (!token.empty() && (token.front() == ' ' || token.front() == '\t')) token.erase(token.begin());
@@ -5014,7 +5014,7 @@ void MaaHubWindow::copilot_sync_operbox(const std::string& exec_id) {
 }
 
 // ================================================================ 自动战斗 (Copilot)
-void MaaHubWindow::page_copilot(RECT content) {
+void AutoHubWindow::page_copilot(RECT content) {
     if (!copilot_prefs_loaded_) {
         copilot_prefs_loaded_ = true;
         AppSettings st = hub_->app_settings();
@@ -5994,8 +5994,8 @@ static std::wstring mg_l10n_expand(const std::string& in, int depth = 0) {
             size_t end = in.find('}', i + 5);
             if (end != std::string::npos && depth < 6) {
                 std::string key = in.substr(i + 5, end - (i + 5));
-                auto it = maahub_mg_l10n::table().find(key);
-                if (it != maahub_mg_l10n::table().end()) {
+                auto it = autohub_mg_l10n::table().find(key);
+                if (it != autohub_mg_l10n::table().end()) {
                     out += mg_l10n_expand(it->second, depth + 1);
                     i = end + 1;
                     continue;
@@ -6011,8 +6011,8 @@ static std::wstring mg_l10n_expand(const std::string& in, int depth = 0) {
 }
 
 static std::wstring mg_l10n_get(const std::string& key, const std::wstring& fallback) {
-    auto it = maahub_mg_l10n::table().find(key);
-    if (it == maahub_mg_l10n::table().end()) return fallback;
+    auto it = autohub_mg_l10n::table().find(key);
+    if (it == autohub_mg_l10n::table().end()) return fallback;
     return mg_l10n_expand(it->second);
 }
 
@@ -6225,7 +6225,7 @@ static std::wstring mg_stronghold_tip(const std::string& core_path, int season, 
     return t;
 }
 
-void MaaHubWindow::page_toolbox(RECT content) {
+void AutoHubWindow::page_toolbox(RECT content) {
     mj::Value snap = snapshot_fields({ "events" });
     mj::Value ex;
     std::string id;
@@ -7279,8 +7279,8 @@ void MaaHubWindow::page_toolbox(RECT content) {
     }
 }
 
-// ================================================================ 定时计划（MaaHub 统一调度）
-void MaaHubWindow::open_edit_schedule(const mj::Value* entry, const std::string& default_exec) {
+// ================================================================ 定时计划（AutoHub 统一调度）
+void AutoHubWindow::open_edit_schedule(const mj::Value* entry, const std::string& default_exec) {
     edit_sched_exec_ids_.clear();
     auto execs = hub_->executors();
     for (const auto& e : execs) edit_sched_exec_ids_.push_back(e.id);
@@ -7344,14 +7344,14 @@ void MaaHubWindow::open_edit_schedule(const mj::Value* entry, const std::string&
         edit_sched_force_ = false;
         edit_sched_close_ = false;
         edit_sched_config_ = "Default";
-        // 新建条目的 source 留空：保存时生成唯一的 MaaHub:<hex>（原先填常量 "MaaHub"，
+        // 新建条目的 source 留空：保存时生成唯一的 AutoHub:<hex>（原先填常量 "AutoHub"，
         // 使唯一后缀分支永远走不到，多条新计划会共用同一 source）。
         edit_sched_source_.clear();
     }
     show_edit_sched_ = true;
 }
 
-void MaaHubWindow::draw_edit_schedule_overlay() {
+void AutoHubWindow::draw_edit_schedule_overlay() {
     if (!show_edit_sched_) return;
     RECT cl = logical_client_rect();
     gui_.scrim(cl);
@@ -7527,7 +7527,7 @@ void MaaHubWindow::draw_edit_schedule_overlay() {
             entry.set("force_start", edit_sched_agent_ ? false : edit_sched_force_);
             entry.set("close_game_after", edit_sched_close_);
             entry.set("config", edit_sched_config_.empty() ? "Default" : edit_sched_config_);
-            entry.set("source", edit_sched_source_.empty() ? ("MaaHub:" + util::random_hex(3)) : edit_sched_source_);
+            entry.set("source", edit_sched_source_.empty() ? ("AutoHub:" + util::random_hex(3)) : edit_sched_source_);
             show_edit_sched_ = false;
             post_action([this, entry] {
                 hub_->upsert_schedule(entry);
@@ -7738,7 +7738,7 @@ static bool sched_parse_times_text(const std::string& text, mj::Value& times_arr
     return !times_arr.items().empty();
 }
 
-void MaaHubWindow::page_schedules(RECT content) {
+void AutoHubWindow::page_schedules(RECT content) {
     mj::Value snap = snapshot_fields({ "executors", "schedules" });
     if (sched_detail_open_) {
         page_schedule_detail(content, snap);
@@ -8012,7 +8012,7 @@ void MaaHubWindow::page_schedules(RECT content) {
     gui_.end_scroll();
 }
 
-void MaaHubWindow::page_schedule_detail(RECT content, const mj::Value& snap) {
+void AutoHubWindow::page_schedule_detail(RECT content, const mj::Value& snap) {
     const std::string exec_id = sched_detail_exec_;
     std::vector<mj::Value> rows;
     std::string kind, label;
@@ -8366,7 +8366,7 @@ void MaaHubWindow::page_schedule_detail(RECT content, const mj::Value& snap) {
     gui_.end_scroll();
 }
 
-void MaaHubWindow::draw_batch_edit_schedule_overlay() {
+void AutoHubWindow::draw_batch_edit_schedule_overlay() {
     if (!show_batch_sched_) return;
     RECT cl = logical_client_rect();
     gui_.scrim(cl);
@@ -8532,7 +8532,7 @@ void MaaHubWindow::draw_batch_edit_schedule_overlay() {
     }
 }
 
-void MaaHubWindow::page_cores(RECT content) {
+void AutoHubWindow::page_cores(RECT content) {
     mj::Value snap = snapshot_fields({ "cores", "executors" });
     RECT bar{ content.left, content.top, content.right, content.top + 84 };
     gui_.panel(bar);
@@ -8916,7 +8916,7 @@ void MaaHubWindow::page_cores(RECT content) {
 }
 
 // ================================================================ 模拟器工厂页
-void MaaHubWindow::page_emulators(RECT content) {
+void AutoHubWindow::page_emulators(RECT content) {
     mj::Value snap = snapshot_fields({ "emulator_runtime", "emulators", "executors", "gpu_devices" });
 
     RECT bar{ content.left, content.top, content.right, content.top + 88 };
@@ -9341,7 +9341,7 @@ void MaaHubWindow::page_emulators(RECT content) {
 }
 
 
-void MaaHubWindow::open_new_emu() {
+void AutoHubWindow::open_new_emu() {
     new_emu_game_ = 0;
     new_emu_cpu_ = 4;
     new_emu_ram_mb_ = 5120;
@@ -9351,7 +9351,7 @@ void MaaHubWindow::open_new_emu() {
     if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
-bool MaaHubWindow::queue_emu_management(bool create, std::string game, std::string name,
+bool AutoHubWindow::queue_emu_management(bool create, std::string game, std::string name,
                                         int cpu_cores, int ram_mb) {
     {
         std::lock_guard<std::mutex> lk(msg_mtx_);
@@ -9400,7 +9400,7 @@ bool MaaHubWindow::queue_emu_management(bool create, std::string game, std::stri
     return queued;
 }
 
-void MaaHubWindow::draw_emu_management_overlay(RECT client) {
+void AutoHubWindow::draw_emu_management_overlay(RECT client) {
     if (!show_new_emu_ && emu_confirm_del_.empty()) return;
     gui_.scrim(client);
     constexpr int W = 424, H = 272;
@@ -9579,7 +9579,7 @@ static bool emu_capture_bgra(const std::string& adb, const std::string& serial,
 
 // ---------------------------------------------------------------- scrcpy 预览通道
 // 优先读取数据目录内的工具；兼容旧随包布局和 winget 安装。
-std::string MaaHubWindow::find_scrcpy_exe() {
+std::string AutoHubWindow::find_scrcpy_exe() {
     const std::string in_data = util::data_sub("tools") + "\\scrcpy\\scrcpy.exe";
     if (util::file_exists(in_data)) return in_data;
     const std::string bundled = util::exe_dir() + "\\tools\\scrcpy\\scrcpy.exe";
@@ -9609,7 +9609,7 @@ std::string MaaHubWindow::find_scrcpy_exe() {
     return found;
 }
 
-bool MaaHubWindow::start_emu_scrcpy(const std::string& id, const std::string& serial) {
+bool AutoHubWindow::start_emu_scrcpy(const std::string& id, const std::string& serial) {
     const std::string scrcpy = find_scrcpy_exe();
     util::trace("scrcpy exe=" + (scrcpy.empty() ? std::string("<none>") : scrcpy) + " serial=" + serial);
     if (scrcpy.empty() || serial.empty()) return false;
@@ -9630,7 +9630,7 @@ bool MaaHubWindow::start_emu_scrcpy(const std::string& id, const std::string& se
     }
     stop_emu_scrcpy();
 
-    emu_scrcpy_title_ = "MaaHub 画面 · " + id;
+    emu_scrcpy_title_ = "AutoHub 画面 · " + id;
     // 独立窗口：SDL 会在视频就绪时自己改窗口尺寸，塞进子窗口反而被它改回最小尺寸
     // 位置要稳：主窗口最小化到托盘时 GetWindowRect 是 -32000 之类的离屏坐标，
     // 直接照搬会把 scrcpy 窗口开到屏幕外，看起来就是「点了没画面」。
@@ -9704,7 +9704,7 @@ bool MaaHubWindow::start_emu_scrcpy(const std::string& id, const std::string& se
         return false;
     }
     CloseHandle(pi.hThread);
-    // 挂进统一 Job：MaaHub 退出（含崩溃）时 scrcpy 一起结束，不留孤儿窗口
+    // 挂进统一 Job：AutoHub 退出（含崩溃）时 scrcpy 一起结束，不留孤儿窗口
     if (HANDLE job = util::child_job()) AssignProcessToJobObject(job, pi.hProcess);
     emu_scrcpy_proc_ = pi.hProcess;
     util::trace("scrcpy spawned pid=" + std::to_string((unsigned long)pi.dwProcessId));
@@ -9722,7 +9722,7 @@ bool MaaHubWindow::start_emu_scrcpy(const std::string& id, const std::string& se
     return true;
 }
 
-void MaaHubWindow::stop_emu_scrcpy() {
+void AutoHubWindow::stop_emu_scrcpy() {
     emu_scrcpy_run_ = false;
     if (emu_scrcpy_watch_.joinable()) emu_scrcpy_watch_.join();
     if (emu_scrcpy_proc_) {
@@ -9733,7 +9733,7 @@ void MaaHubWindow::stop_emu_scrcpy() {
     emu_scrcpy_title_.clear();
 }
 
-void MaaHubWindow::start_emu_preview(const std::string& id) {
+void AutoHubWindow::start_emu_preview(const std::string& id) {
     stop_emu_preview();
     EmulatorInstance inst;
     if (!hub_->emulators().get(id, inst)) return;
@@ -9780,7 +9780,7 @@ void MaaHubWindow::start_emu_preview(const std::string& id) {
     });
 }
 
-void MaaHubWindow::stop_emu_preview() {
+void AutoHubWindow::stop_emu_preview() {
     stop_emu_scrcpy();
     emu_preview_run_ = false;
     if (emu_preview_thread_.joinable()) emu_preview_thread_.join();
@@ -9797,7 +9797,7 @@ void MaaHubWindow::stop_emu_preview() {
     emu_dst_ = RECT{};
 }
 
-void MaaHubWindow::draw_emu_preview_overlay() {
+void AutoHubWindow::draw_emu_preview_overlay() {
     if (emu_preview_id_.empty()) return;
     // scrcpy 通道：画面在独立窗口，这里不再覆盖界面、也不吃输入
     if (emu_scrcpy_proc_) {
@@ -9876,7 +9876,7 @@ void MaaHubWindow::draw_emu_preview_overlay() {
 
 // ---------------------------------------------------------------- 画面触控
 // 预览区里按下 -> 记起点；松开时位移小当作点击、位移大当作滑动手势。
-bool MaaHubWindow::emu_touch_begin(int x, int y) {
+bool AutoHubWindow::emu_touch_begin(int x, int y) {
     if (emu_preview_id_.empty()) return false;
     if (emu_dst_.right <= emu_dst_.left || emu_dev_w_ <= 0 || emu_dev_h_ <= 0) return false;
     if (x < emu_dst_.left || x >= emu_dst_.right || y < emu_dst_.top || y >= emu_dst_.bottom) {
@@ -9889,7 +9889,7 @@ bool MaaHubWindow::emu_touch_begin(int x, int y) {
     return true;
 }
 
-void MaaHubWindow::emu_touch_send(bool tap, int x0, int y0, int x1, int y1, int ms) {
+void AutoHubWindow::emu_touch_send(bool tap, int x0, int y0, int x1, int y1, int ms) {
     const std::string serial = emu_touch_serial_;
     const std::string adb = hub_->emulators().adb_path();
     if (serial.empty() || adb.empty()) return;
@@ -9918,7 +9918,7 @@ void MaaHubWindow::emu_touch_send(bool tap, int x0, int y0, int x1, int y1, int 
     }).detach();
 }
 
-void MaaHubWindow::emu_touch_end(int x, int y) {
+void AutoHubWindow::emu_touch_end(int x, int y) {
     if (!emu_touch_active_) return;
     emu_touch_active_ = false;
     const int dx = x - emu_touch_start_.x;
@@ -9933,7 +9933,7 @@ void MaaHubWindow::emu_touch_end(int x, int y) {
 }
 
 // ================================================================ 规划页
-void MaaHubWindow::page_prts(RECT content) {
+void AutoHubWindow::page_prts(RECT content) {
     std::vector<Account> accounts = hub_->accounts().list();
     std::vector<ExecutorEntry> execs = hub_->executors();
     std::string sig;
@@ -9960,7 +9960,7 @@ void MaaHubWindow::page_prts(RECT content) {
     else draw_prts_planner(body);
 }
 
-void MaaHubWindow::draw_prts_planner(RECT content) {
+void AutoHubWindow::draw_prts_planner(RECT content) {
     mj::Value snap = snapshot_fields({ "plans" });
     RECT ir{ content.left, content.top, content.right - 348, content.top + 30 };
     gui_.text_input("goal-input", ir, goal_, L"输入目标，例如：清理所有执行器的今日日常");
@@ -10076,7 +10076,7 @@ void MaaHubWindow::draw_prts_planner(RECT content) {
     gui_.end_scroll();
 }
 
-void MaaHubWindow::draw_prts_attrs(RECT content) {
+void AutoHubWindow::draw_prts_attrs(RECT content) {
     static const std::vector<std::string> kServers = {
         "Official", "Bilibili", "txwy", "YoStarEN", "YoStarJP", "YoStarKR"
     };
@@ -10385,7 +10385,7 @@ void MaaHubWindow::draw_prts_attrs(RECT content) {
     }
 }
 
-void MaaHubWindow::draw_prts_stage_research(RECT content) {
+void AutoHubWindow::draw_prts_stage_research(RECT content) {
     RECT p{ content.left, content.top, content.right, content.bottom };
     gui_.panel(p, L"🧪 LLM 关卡策略研究（预留）");
     const int x = p.left + 20;
@@ -10437,7 +10437,7 @@ void MaaHubWindow::draw_prts_stage_research(RECT content) {
 }
 
 // ================================================================ 事件页
-void MaaHubWindow::page_events(RECT content) {
+void AutoHubWindow::page_events(RECT content) {
     mj::Value snap = snapshot_fields({ "events" });
     RECT panel{ content.left, content.top, content.right, content.bottom };
     gui_.panel(panel, L"📡 实时事件（全部执行器）");
@@ -10478,7 +10478,7 @@ void MaaHubWindow::page_events(RECT content) {
 
 // ================================================================ 数据辅助
 // 返回拷贝而非指针：快照会被后台线程整体替换，裸指针会悬空
-bool MaaHubWindow::find_executor(const std::string& id, mj::Value& out) const {
+bool AutoHubWindow::find_executor(const std::string& id, mj::Value& out) const {
     std::lock_guard<std::mutex> lk(snap_mtx_);
     if (auto* e = snap_.find("executors"); e && e->is_array()) {
         for (auto& x : e->items()) {
@@ -10489,7 +10489,7 @@ bool MaaHubWindow::find_executor(const std::string& id, mj::Value& out) const {
 }
 
 // 只拷贝页面实际用到的快照分区，避免把整份快照（含事件与重型 oper_box 数据）每帧深拷贝。
-mj::Value MaaHubWindow::snapshot_fields(std::initializer_list<const char*> keys) const {
+mj::Value AutoHubWindow::snapshot_fields(std::initializer_list<const char*> keys) const {
     mj::Value out = mj::Value::object();
     std::lock_guard<std::mutex> lk(snap_mtx_);
     for (const char* k : keys) {
@@ -10498,7 +10498,7 @@ mj::Value MaaHubWindow::snapshot_fields(std::initializer_list<const char*> keys)
     return out;
 }
 
-mj::Value MaaHubWindow::snapshot_exec_data(const std::string& id) const {
+mj::Value AutoHubWindow::snapshot_exec_data(const std::string& id) const {
     std::lock_guard<std::mutex> lk(snap_mtx_);
     if (auto* d = snap_.find("data"); d && d->is_object()) {
         if (auto* ed = d->find(id); ed && ed->is_object()) return *ed;
@@ -10507,7 +10507,7 @@ mj::Value MaaHubWindow::snapshot_exec_data(const std::string& id) const {
 }
 
 
-std::vector<mj::Value> MaaHubWindow::catalog_of(const std::string& kind) const {
+std::vector<mj::Value> AutoHubWindow::catalog_of(const std::string& kind) const {
     // 只读快照缓存，绝不在 UI 线程调用 worker（避免阻塞渲染）
     std::lock_guard<std::mutex> lk(snap_mtx_);
     if (auto* e = snap_.find("executors"); e && e->is_array()) {
@@ -10521,7 +10521,7 @@ std::vector<mj::Value> MaaHubWindow::catalog_of(const std::string& kind) const {
     return add_builtin_maa_tasks(kind, {});
 }
 
-std::vector<mj::Value> MaaHubWindow::task_groups_of(const std::string& id) const {
+std::vector<mj::Value> AutoHubWindow::task_groups_of(const std::string& id) const {
     std::lock_guard<std::mutex> lk(snap_mtx_);
     if (auto* e = snap_.find("executors"); e && e->is_array()) {
         for (auto& x : e->items()) {
@@ -10532,7 +10532,7 @@ std::vector<mj::Value> MaaHubWindow::task_groups_of(const std::string& id) const
     return {};
 }
 
-std::vector<mj::Value> MaaHubWindow::task_presets_of(const std::string& id) const {
+std::vector<mj::Value> AutoHubWindow::task_presets_of(const std::string& id) const {
     std::lock_guard<std::mutex> lk(snap_mtx_);
     if (auto* e = snap_.find("executors"); e && e->is_array()) {
         for (auto& x : e->items()) {
@@ -10544,7 +10544,7 @@ std::vector<mj::Value> MaaHubWindow::task_presets_of(const std::string& id) cons
 }
 
 // catalog → task_list_ 过滤 → 按 task_order_ 重排（与左列显示一致）
-std::vector<mj::Value> MaaHubWindow::ordered_catalog_items(const std::string& id) {
+std::vector<mj::Value> AutoHubWindow::ordered_catalog_items(const std::string& id) {
     mj::Value cat = hub_->executor_catalog(id);
     std::vector<mj::Value> items;
     if (cat.is_array()) items = cat.items();
@@ -10556,14 +10556,14 @@ std::vector<mj::Value> MaaHubWindow::ordered_catalog_items(const std::string& id
 
 // ================================================================ 后台线程
 // 即时快照：只读持久化文件，不碰 worker 管道（毫秒级），用于启动首帧
-void MaaHubWindow::refresh_snapshot_fast() {
+void AutoHubWindow::refresh_snapshot_fast() {
     mj::Value v = hub_->snapshot_fast();
     std::lock_guard<std::mutex> lk(snap_mtx_);
     snap_ = std::move(v);
     ++snap_version_;
 }
 
-void MaaHubWindow::debug_select_exec(const std::string& exec_id) {
+void AutoHubWindow::debug_select_exec(const std::string& exec_id) {
     for (auto& e : hub_->executors()) {
         if (e.id != exec_id) continue;
         selected_exec_ = exec_id;
@@ -10574,7 +10574,7 @@ void MaaHubWindow::debug_select_exec(const std::string& exec_id) {
 }
 
 // 测试用：选中指定任务并展开其参数面板（指定执行器优先，否则按任务类型挑选）
-void MaaHubWindow::debug_select_task(const std::string& task, const std::string& exec_id) {
+void AutoHubWindow::debug_select_task(const std::string& task, const std::string& exec_id) {
     // MaaEnd 专属任务 -> 选 maaend 执行器；否则选 maa 执行器
     bool want_end = true;
     const std::string base = task_type_name(task);
@@ -10612,7 +10612,7 @@ void MaaHubWindow::debug_select_task(const std::string& task, const std::string&
             selected_exec_.c_str(), task.c_str(), (int)ui.open);
 }
 
-void MaaHubWindow::debug_seed_logs(int count) {
+void AutoHubWindow::debug_seed_logs(int count) {
     if (selected_exec_.empty()) {
         auto ids = hub_->executors();
         if (!ids.empty()) selected_exec_ = ids[0].id;
@@ -10642,7 +10642,7 @@ void MaaHubWindow::debug_seed_logs(int count) {
     log_rows_cache_.erase(selected_exec_);
 }
 
-std::string MaaHubWindow::debug_resize_bench(int steps) {
+std::string AutoHubWindow::debug_resize_bench(int steps) {
     if (steps < 1) steps = 1;
     refresh_snapshot_fast();
     RECT client{};
@@ -10739,7 +10739,7 @@ std::string MaaHubWindow::debug_resize_bench(int steps) {
 }
 
 // 测试用：强制打开任务右键菜单
-void MaaHubWindow::debug_open_ctx_menu(const std::string& task) {
+void AutoHubWindow::debug_open_ctx_menu(const std::string& task) {
     if (selected_exec_.empty()) {
         auto ids = hub_->executors();
         if (!ids.empty()) selected_exec_ = ids[0].id;
@@ -10752,7 +10752,7 @@ void MaaHubWindow::debug_open_ctx_menu(const std::string& task) {
     fprintf(stderr, "[render] ctx menu opened task=%s\n", task.c_str());
 }
 
-void MaaHubWindow::debug_open_end_preset() {
+void AutoHubWindow::debug_open_end_preset() {
     if (selected_exec_.empty() || kind_of(selected_exec_) != "maaend") {
         for (auto& e : hub_->executors()) {
             if (e.kind == "maaend") { selected_exec_ = e.id; break; }
@@ -10762,7 +10762,7 @@ void MaaHubWindow::debug_open_end_preset() {
     fprintf(stderr, "[render] end preset overlay opened exec=%s\n", selected_exec_.c_str());
 }
 
-void MaaHubWindow::debug_apply_end_preset(const std::string& name) {
+void AutoHubWindow::debug_apply_end_preset(const std::string& name) {
     std::string pick;
     for (auto& e : hub_->executors()) {
         if (e.kind == "maaend") { pick = e.id; break; }
@@ -10785,7 +10785,7 @@ void MaaHubWindow::debug_apply_end_preset(const std::string& name) {
 }
 
 // 测试用：强制打开「添加新任务」浮层
-void MaaHubWindow::debug_open_add_task() {
+void AutoHubWindow::debug_open_add_task() {
     show_add_task_ = true;
     if (selected_exec_.empty()) {
         auto ids = hub_->executors();
@@ -10795,20 +10795,20 @@ void MaaHubWindow::debug_open_add_task() {
 }
 
 // 测试用：强制打开「新建执行器」浮层
-void MaaHubWindow::debug_open_new_exec() {
+void AutoHubWindow::debug_open_new_exec() {
     show_new_exec_ = true;
     new_kind_ = 0;
     fprintf(stderr, "[render] new-exec overlay opened\n");
 }
 
-void MaaHubWindow::debug_open_new_emu() {
+void AutoHubWindow::debug_open_new_emu() {
     page_ = "emulators";
     open_new_emu();
     fprintf(stderr, "[render] new-emulator overlay opened\n");
 }
 
 // 测试用：打开定时编辑浮层（可强制智能代理选中，验证手动定时器被禁用）
-void MaaHubWindow::debug_open_edit_schedule(bool smart_agent) {
+void AutoHubWindow::debug_open_edit_schedule(bool smart_agent) {
     open_edit_schedule(nullptr, selected_exec_);
     edit_sched_agent_ = smart_agent;
     if (smart_agent) edit_sched_force_ = false;
@@ -10816,7 +10816,7 @@ void MaaHubWindow::debug_open_edit_schedule(bool smart_agent) {
 }
 
 // 测试用：直接进入定时详情（默认取第一条有定时的执行器组）
-void MaaHubWindow::debug_open_sched_detail(const std::string& exec_id) {
+void AutoHubWindow::debug_open_sched_detail(const std::string& exec_id) {
     refresh_snapshot();
     mj::Value snap = snapshot_fields({ "executors", "schedules" });
     std::string pick = exec_id;
@@ -10840,7 +10840,7 @@ void MaaHubWindow::debug_open_sched_detail(const std::string& exec_id) {
 }
 
 // 测试用：进入首个定时组详情，选中全部定时并打开批量编辑浮层
-void MaaHubWindow::debug_open_sched_batch_edit() {
+void AutoHubWindow::debug_open_sched_batch_edit() {
     debug_open_sched_detail("");
     refresh_snapshot();
     mj::Value snap = snapshot_fields({ "schedules" });
@@ -10875,7 +10875,7 @@ void MaaHubWindow::debug_open_sched_batch_edit() {
     fprintf(stderr, "[render] schedule batch overlay opened selected=%zu\n", sched_selected_.size());
 }
 
-void MaaHubWindow::merge_log_history(const mj::Value& events) {
+void AutoHubWindow::merge_log_history(const mj::Value& events) {
     if (!events.is_array()) return;
     std::lock_guard<std::mutex> lk(log_mtx_);
     for (auto& event : events.items()) {
@@ -10911,7 +10911,7 @@ void MaaHubWindow::merge_log_history(const mj::Value& events) {
     }
 }
 
-void MaaHubWindow::clear_log_history(const std::string& id, int64_t cleared_ts) {
+void AutoHubWindow::clear_log_history(const std::string& id, int64_t cleared_ts) {
     std::lock_guard<std::mutex> lk(log_mtx_);
     auto it = log_history_.find(id);
     if (it == log_history_.end()) return;
@@ -10922,7 +10922,7 @@ void MaaHubWindow::clear_log_history(const std::string& id, int64_t cleared_ts) 
     }), history.end());
 }
 
-void MaaHubWindow::clear_once_states(const std::string& id) {
+void AutoHubWindow::clear_once_states(const std::string& id) {
     auto it = task_ui_.find(id);
     if (it == task_ui_.end()) return;
     for (auto& kv : it->second) {
@@ -10934,7 +10934,7 @@ void MaaHubWindow::clear_once_states(const std::string& id) {
     }
 }
 
-void MaaHubWindow::poll_wait_and_stop() {
+void AutoHubWindow::poll_wait_and_stop() {
     if (wait_stop_exec_.empty()) return;
     const std::string id = wait_stop_exec_;
     const std::string running = hub_->running_task_of(id);
@@ -10966,7 +10966,7 @@ void MaaHubWindow::poll_wait_and_stop() {
     set_notice(timed_out ? "等待战斗超时，已请求停止" : "当前战斗已结束，已请求停止");
 }
 
-void MaaHubWindow::refresh_snapshot() {
+void AutoHubWindow::refresh_snapshot() {
     double now = util::now_sec();
     if (now - last_emu_refresh_ >= 3.0) {
         hub_->emulators().refresh_status();
@@ -10991,7 +10991,7 @@ void MaaHubWindow::refresh_snapshot() {
     ++snap_version_;
 }
 
-std::string MaaHubWindow::stage_server(const std::string& id) const {
+std::string AutoHubWindow::stage_server(const std::string& id) const {
     mj::Value startup = hub_->task_params(id, "StartUp");
     if (auto* client = startup.find("client_type")) {
         if (client->is_number()) {
@@ -11009,7 +11009,7 @@ std::string MaaHubWindow::stage_server(const std::string& id) const {
     return "Official";
 }
 
-void MaaHubWindow::refresh_stage_activity() {
+void AutoHubWindow::refresh_stage_activity() {
     const std::string cache = util::data_sub("state") + "\\StageActivityV2.json";
     AppSettings settings = hub_->app_settings();
     std::string body = CoreManager::fetch_url(
@@ -11036,7 +11036,7 @@ void MaaHubWindow::refresh_stage_activity() {
     PostMessageW(hwnd_, WM_APP_SNAP, 0, 0);
 }
 
-void MaaHubWindow::ensure_stage_catalog(const std::string& id) {
+void AutoHubWindow::ensure_stage_catalog(const std::string& id) {
     // 先把后台已构建好的目录切换给 UI 线程（O(1)，无阻塞 I/O）
     {
         std::lock_guard<std::mutex> lk(stage_mtx_);
@@ -11114,7 +11114,7 @@ void MaaHubWindow::ensure_stage_catalog(const std::string& id) {
     }, "");
 }
 
-void MaaHubWindow::backend_loop() {
+void AutoHubWindow::backend_loop() {
     // 渐进式启动：先立刻产出「即时快照」（只读持久化，毫秒级），
     // 让左侧执行器立即可见；worker 启动/核心加载在后台并行进行，就绪后增量刷新。
     double t0 = util::now_sec();
@@ -11317,7 +11317,7 @@ void MaaHubWindow::backend_loop() {
 }
 
 // 轮询各执行器的运行任务状态：任务结束后把「运行中」转为「完成/出错」
-void MaaHubWindow::poll_task_states() {
+void AutoHubWindow::poll_task_states() {
     auto ids = hub_->executors();
     for (auto& e : ids) {
         if (hub_->is_seq_running(e.id)) continue;
@@ -11335,7 +11335,7 @@ void MaaHubWindow::poll_task_states() {
     }
 }
 
-bool MaaHubWindow::post_action(std::function<void()> fn, const std::string& busy_text) {
+bool AutoHubWindow::post_action(std::function<void()> fn, const std::string& busy_text) {
     std::lock_guard<std::mutex> lk(action_mtx_);
     // 队列上限：满了就明确拒绝，不能静默丢掉已经受理的动作
     if (actions_.size() >= 8) return false;
@@ -11345,7 +11345,7 @@ bool MaaHubWindow::post_action(std::function<void()> fn, const std::string& busy
 
 // 模拟器操作：先登记「已受理」，再入队；队列满时立刻撤销并说明原因。
 // 用户点下去就能看到反馈，不必等启动/ADB 这类慢动作跑完。
-bool MaaHubWindow::post_emu_action(const std::string& emu_id, const std::string& pending_text,
+bool AutoHubWindow::post_emu_action(const std::string& emu_id, const std::string& pending_text,
                                    std::function<void()> fn, const std::string& busy_text) {
     {
         std::lock_guard<std::mutex> lk(msg_mtx_);
@@ -11361,7 +11361,7 @@ bool MaaHubWindow::post_emu_action(const std::string& emu_id, const std::string&
     return queued;
 }
 
-void MaaHubWindow::set_notice(const std::string& s) {
+void AutoHubWindow::set_notice(const std::string& s) {
     {
         // r24：core_msg_ 被 backend/post_action 线程写、UI 线程读，必须同锁
         std::lock_guard<std::mutex> lk(msg_mtx_);
@@ -11372,7 +11372,7 @@ void MaaHubWindow::set_notice(const std::string& s) {
 }
 
 // ================================================================ 动作
-void MaaHubWindow::action_create_executor() {
+void AutoHubWindow::action_create_executor() {
     std::string kind = new_kind_ == 0 ? "maa" : (new_kind_ == 1 ? "maaend" : "src");
     std::string label = new_label_;
     if (label.empty()) {
@@ -11396,7 +11396,7 @@ void MaaHubWindow::action_create_executor() {
     set_notice("\u5df2\u521b\u5efa\u6267\u884c\u5668 " + label);
 }
 
-void MaaHubWindow::action_save_edit_executor() {
+void AutoHubWindow::action_save_edit_executor() {
     std::string id = edit_exec_id_;
     std::string kind = edit_exec_kind_;
     if (id.empty() || edit_saving_) return;
@@ -11461,7 +11461,7 @@ void MaaHubWindow::action_save_edit_executor() {
     if (hwnd_) PostMessageW(hwnd_, WM_APP_SNAP, 0, 0);
 }
 
-void MaaHubWindow::action_delete_executor(const std::string& id) {
+void AutoHubWindow::action_delete_executor(const std::string& id) {
     if (id.empty()) return;
     if (selected_exec_ == id) {
         selected_exec_.clear();
@@ -11477,7 +11477,7 @@ void MaaHubWindow::action_delete_executor(const std::string& id) {
 }
 
 
-void MaaHubWindow::apply_startup_connect(const std::string& id) {
+void AutoHubWindow::apply_startup_connect(const std::string& id) {
     ExecutorEntry e;
     if (!hub_->get_executor(id, e)) return;
     mj::Value su = hub_->task_params(id, "StartUp");
@@ -11546,7 +11546,7 @@ void MaaHubWindow::apply_startup_connect(const std::string& id) {
     if (!patch.members().empty()) hub_->update_executor_connect(id, patch);
 }
 
-void MaaHubWindow::execute_power_action(const std::string& kind) {
+void AutoHubWindow::execute_power_action(const std::string& kind) {
     auto set_suspend = [](BOOLEAN hibernate) {
         HMODULE mod = LoadLibraryW(L"powrprof.dll");
         if (!mod) return;
@@ -11574,7 +11574,7 @@ void MaaHubWindow::execute_power_action(const std::string& kind) {
     }
 }
 
-void MaaHubWindow::draw_power_countdown_overlay() {
+void AutoHubWindow::draw_power_countdown_overlay() {
     std::string act;
     double deadline = 0.0;
     {
@@ -11627,7 +11627,7 @@ void MaaHubWindow::draw_power_countdown_overlay() {
     }
 }
 
-bool MaaHubWindow::run_post_actions(const std::string& id, const mj::Value& pa) {
+bool AutoHubWindow::run_post_actions(const std::string& id, const mj::Value& pa) {
     if (!pa.is_object()) return false;
     auto on = [&](const char* k) {
         auto* v = pa.find(k);
@@ -11752,19 +11752,19 @@ bool MaaHubWindow::run_post_actions(const std::string& id, const mj::Value& pa) 
     return executed;
 }
 
-void MaaHubWindow::action_connect(const std::string& id) {
+void AutoHubWindow::action_connect(const std::string& id) {
     apply_startup_connect(id);
     bool ok = hub_->connect_executor(id);
     set_notice(ok ? "已连接" : "连接失败：" + hub_->executor_status(id).get_str("last_error", ""));
 }
 
-void MaaHubWindow::action_disconnect(const std::string& id) {
+void AutoHubWindow::action_disconnect(const std::string& id) {
     hub_->disconnect_executor(id);
     set_notice("已断开");
 }
 
 
-void MaaHubWindow::action_run(const std::string& id, const std::string& task,
+void AutoHubWindow::action_run(const std::string& id, const std::string& task,
                               const mj::Value& params) {
     int64_t tid = hub_->run_on_executor(id, task, params);
     if (tid <= 0) hub_->set_task_result(id, task, "error");
@@ -11772,7 +11772,7 @@ void MaaHubWindow::action_run(const std::string& id, const std::string& task,
                        : task + " 启动失败：" + hub_->executor_status(id).get_str("last_error", ""));
 }
 
-std::vector<std::pair<std::string, mj::Value>> MaaHubWindow::collect_checked_steps(
+std::vector<std::pair<std::string, mj::Value>> AutoHubWindow::collect_checked_steps(
     const std::string& id, const std::string& from_task) {
     std::vector<std::pair<std::string, mj::Value>> steps;
     std::vector<mj::Value> items = ordered_catalog_items(id);
@@ -11824,7 +11824,7 @@ std::vector<std::pair<std::string, mj::Value>> MaaHubWindow::collect_checked_ste
     return steps;
 }
 
-void MaaHubWindow::launch_ui_sequence(const std::string& id,
+void AutoHubWindow::launch_ui_sequence(const std::string& id,
                                       std::vector<std::pair<std::string, mj::Value>> steps,
                                       const char* label_notice) {
     if (steps.empty()) {
@@ -11872,7 +11872,7 @@ void MaaHubWindow::launch_ui_sequence(const std::string& id,
     }
 }
 
-bool MaaHubWindow::run_item_if_checked(const std::string& id, const std::string& name) {
+bool AutoHubWindow::run_item_if_checked(const std::string& id, const std::string& name) {
     auto it = task_ui_.find(id);
     if (it == task_ui_.end()) return false;
     auto tit = it->second.find(name);
@@ -11893,41 +11893,41 @@ bool MaaHubWindow::run_item_if_checked(const std::string& id, const std::string&
 }
 
 // 从此处运行：从指定任务开始，依次执行它及其后所有已勾选任务（官方 RunFromHere）
-void MaaHubWindow::action_run_from(const std::string& id, const std::string& from_task) {
+void AutoHubWindow::action_run_from(const std::string& id, const std::string& from_task) {
     auto steps = collect_checked_steps(id, from_task);
     launch_ui_sequence(id, std::move(steps), "\u4ece\u6b64\u5904\u8fd0\u884c");
 }
 
-void MaaHubWindow::action_run_checked(const std::string& id) {
+void AutoHubWindow::action_run_checked(const std::string& id) {
     auto steps = collect_checked_steps(id);
     launch_ui_sequence(id, std::move(steps), "Link Start!");
 }
 
-void MaaHubWindow::action_propose(const std::string& goal, const std::string& planner) {
+void AutoHubWindow::action_propose(const std::string& goal, const std::string& planner) {
     mj::Value p = hub_->propose_plan(goal, planner);
     std::lock_guard<std::mutex> lk(snap_mtx_);
     last_plan_json_ = mj::Value::dump(p);
     ++snap_version_;
 }
 
-void MaaHubWindow::action_execute(const std::string& plan_id) {
+void AutoHubWindow::action_execute(const std::string& plan_id) {
     bool ok = hub_->execute_plan(plan_id);
     set_notice(ok ? "计划已开始执行" : "计划不存在或无法执行");
 }
 
-void MaaHubWindow::action_reject(const std::string& plan_id) {
+void AutoHubWindow::action_reject(const std::string& plan_id) {
     hub_->update_plan_status(plan_id, "rejected");
     set_notice("计划已拒绝");
 }
 
-void MaaHubWindow::action_stop_exec() {
+void AutoHubWindow::action_stop_exec() {
     hub_->stop_execution();
     set_notice("已请求停止执行");
 }
 
 // 注意：以下更新类 action 全部在 backend 线程执行（UI 侧用 post_action 入队），
 // 检查最长 5×20s、下载 ~300MB 都不会阻塞界面。
-void MaaHubWindow::action_check_update(const std::string& core_id) {
+void AutoHubWindow::action_check_update(const std::string& core_id) {
     AppSettings st = hub_->app_settings();
     std::vector<std::string> kinds;
     if (core_id == "maa" || core_id == "maaend" || core_id == "src") {
@@ -11979,7 +11979,7 @@ void MaaHubWindow::action_check_update(const std::string& core_id) {
 }
 
 // 一键更新：检查 → 下载 → 校验 sha256 → 安装 → 同步复制给全部同类执行器
-void MaaHubWindow::action_auto_update(const std::string& kind) {
+void AutoHubWindow::action_auto_update(const std::string& kind) {
     const std::string label = kind == "maa" ? "MAA" : (kind == "maaend" ? "MaaEnd" : "SRC");
     CoreInfo c = hub_->cores().default_core(kind);
     AppSettings st = hub_->app_settings();
@@ -12039,7 +12039,7 @@ void MaaHubWindow::action_auto_update(const std::string& kind) {
 }
 
 // ================================================================ 设置页
-void MaaHubWindow::page_settings(RECT content) {
+void AutoHubWindow::page_settings(RECT content) {
     // 首次进入从快照回填（官方 SettingsView 多组设置）。
     // 快照还没到（后端线程未产出第一份 snapshot）时保持 settings_loaded_=false，
     // 下一帧重试——避免用空快照回填把默认值冲掉。
@@ -12155,7 +12155,7 @@ void MaaHubWindow::page_settings(RECT content) {
 
     // ---------------- 连接设置 ----------------
     group("connect", L"\u8fde\u63a5\u8bbe\u7f6e");
-    note(L"\u5b98\u65b9\u5171 24 \u9879\u3002MaaHub \u5df2\u5b9e\u73b0\u5176\u6838\u5fc3\u90e8\u5206\uff1a\n"
+    note(L"\u5b98\u65b9\u5171 24 \u9879\u3002AutoHub \u5df2\u5b9e\u73b0\u5176\u6838\u5fc3\u90e8\u5206\uff1a\n"
          L"\u81ea\u52a8\u68c0\u6d4b\u8fde\u63a5\u3001\u6bcf\u6b21\u91cd\u65b0\u68c0\u6d4b\u3001"
          L"\u8fde\u63a5\u914d\u7f6e\u3001\u8fde\u63a5\u5730\u5740\u3001\u622a\u56fe\u65b9\u5f0f\u3001\u9f20\u6807\u8f93\u5165\u3001\n"
          L"\u952e\u76d8\u8f93\u5165\u3001\u89e6\u63a7\u6a21\u5f0f\u3002\n"
@@ -12217,15 +12217,15 @@ void MaaHubWindow::page_settings(RECT content) {
         y += 30;
     }
     note(L"\u5b98\u65b9\u8fd8\u652f\u6301\u754c\u9762\u4e3b\u9898\u3001\u8fc7\u6e21\u52a8\u753b\u3001\u5e72\u5458\u540d\u79f0\u8bed\u8a00\u3001"
-         L"\u65e5\u5fd7\u5361\u7247\u6837\u5f0f\u7b49\uff08MaaHub \u672a\u5b9e\u73b0\uff09");
+         L"\u65e5\u5fd7\u5361\u7247\u6837\u5f0f\u7b49\uff08AutoHub \u672a\u5b9e\u73b0\uff09");
 
-            // ---------------- 启动设置（官方 9 项，MaaHub 实现可行子集）----------------
+            // ---------------- 启动设置（官方 9 项，AutoHub 实现可行子集）----------------
     group("startup", L"\u542f\u52a8\u8bbe\u7f6e");
     {
         // 值已在一次性回填里赋好；这里每帧重赋会覆盖用户勾选
         struct U { const char* key; const wchar_t* label; bool* val; };
         const U us[] = {
-            { "set-auto-start", L"\u5f00\u673a\u81ea\u52a8\u542f\u52a8 MaaHub", &set_auto_start_ },
+            { "set-auto-start", L"\u5f00\u673a\u81ea\u52a8\u542f\u52a8 AutoHub", &set_auto_start_ },
             { "set-start-min",  L"\u542f\u52a8\u540e\u76f4\u63a5\u6700\u5c0f\u5316", &set_start_min_ },
             { "set-start-run",  L"\u542f\u52a8\u540e\u76f4\u63a5\u8fd0\u884c", &set_start_run_ },
         };
@@ -12236,7 +12236,7 @@ void MaaHubWindow::page_settings(RECT content) {
             *u.val = (st == CheckState::On);
             y += 28;
         }
-        note(L"\u5b98\u65b9\u8fd8\u6709\u201c\u81ea\u52a8\u5f00\u542f\u6a21\u62df\u5668 / PC \u5ba2\u6237\u7aef\u201d\u4e0e\u201c\u9644\u52a0\u547d\u4ee4\u201d\uff0cMaaHub \u672a\u5b9e\u73b0\u3002");
+        note(L"\u5b98\u65b9\u8fd8\u6709\u201c\u81ea\u52a8\u5f00\u542f\u6a21\u62df\u5668 / PC \u5ba2\u6237\u7aef\u201d\u4e0e\u201c\u9644\u52a0\u547d\u4ee4\u201d\uff0cAutoHub \u672a\u5b9e\u73b0\u3002");
     }
 
     // ---------------- 更新设置（对齐 MAA 官方 Update 组）----------------
@@ -12391,7 +12391,7 @@ void MaaHubWindow::page_settings(RECT content) {
 
 
 
-void MaaHubWindow::action_save_settings() {
+void AutoHubWindow::action_save_settings() {
     int port = 7890;
     try { port = std::stoi(set_proxy_port_); } catch (...) { port = 7890; }
     std::string mode = set_proxy_mode_ == 1 ? "http" : set_proxy_mode_ == 2 ? "socks5" : "none";
@@ -12469,7 +12469,7 @@ void MaaHubWindow::action_save_settings() {
     }, "保存设置");
 }
 
-std::string MaaHubWindow::browse_file_dialog(const wchar_t* title, const wchar_t* filter) {
+std::string AutoHubWindow::browse_file_dialog(const wchar_t* title, const wchar_t* filter) {
     wchar_t buf[MAX_PATH * 2] = { 0 };
     OPENFILENAMEW ofn = { 0 };
     ofn.lStructSize = sizeof(ofn);
@@ -12483,7 +12483,7 @@ std::string MaaHubWindow::browse_file_dialog(const wchar_t* title, const wchar_t
     return "";
 }
 
-std::string MaaHubWindow::browse_folder_or_config_dialog() {
+std::string AutoHubWindow::browse_folder_or_config_dialog() {
     std::string path;
     IFileDialog* dlg = nullptr;
     HRESULT hr = CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
@@ -12519,7 +12519,7 @@ std::string MaaHubWindow::browse_folder_or_config_dialog() {
     return path;
 }
 
-std::string MaaHubWindow::read_clipboard_utf8(HWND owner) {
+std::string AutoHubWindow::read_clipboard_utf8(HWND owner) {
     std::string out;
     if (!OpenClipboard(owner)) return out;
     HANDLE h = GetClipboardData(CF_UNICODETEXT);
@@ -12534,7 +12534,7 @@ std::string MaaHubWindow::read_clipboard_utf8(HWND owner) {
     return out;
 }
 
-void MaaHubWindow::action_import_config() {
+void AutoHubWindow::action_import_config() {
     std::string path = browse_folder_or_config_dialog();
     if (path.empty()) return;
     import_path_ = path;        // 记住本次位置

@@ -1,6 +1,6 @@
 """StarRailCopilot 核心导入、执行器创建、目录与 UI 渲染离线回归。
 
-用法: python -B tests/src_support_test.py --exe <path/to/MaaHub.exe>
+用法: python -B tests/src_support_test.py --exe <path/to/AutoHub.exe>
 只在临时目录运行；不依赖真实 StarRailCopilot 包（用最小目录夹具验证识别与加载）。
 """
 import argparse
@@ -18,10 +18,10 @@ results = []
 
 def artifact(description):
     parser = argparse.ArgumentParser(description=description)
-    parser.add_argument("--exe", type=Path, required=True, help="MaaHub.exe from an isolated build")
+    parser.add_argument("--exe", type=Path, required=True, help="AutoHub.exe from an isolated build")
     exe = parser.parse_args().exe.resolve()
-    if not exe.is_file() or exe.name.lower() != "maahub.exe":
-        parser.error("--exe must point to an existing MaaHub.exe")
+    if not exe.is_file() or exe.name.lower() != "autohub.exe":
+        parser.error("--exe must point to an existing AutoHub.exe")
     return exe
 
 
@@ -121,7 +121,7 @@ def run_suite(sandbox, exe):
     rc, out, err = run(exe, ["--import-core", "src", str(fake)])
     check("--import-core src 导入最小 SRC 目录", rc == 0 and "IMPORTED" in out and "version=0.5.8" in out,
           (out + err).strip()[:200])
-    state = sandbox / "MaaHubData" / "state"
+    state = sandbox / "AutoHubData" / "state"
     cores = json.loads((state / "cores.json").read_text(encoding="utf-8"))["cores"]
     src_cores = [c for c in cores if c.get("kind") == "src"]
     check("核心登记保留 src 类型与版本", len(src_cores) == 1 and src_cores[0].get("version") == "0.5.8"
@@ -241,9 +241,9 @@ def run_suite(sandbox, exe):
 def main() -> int:
     source = artifact(__doc__)
     SCRATCH.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="maahub-", dir=SCRATCH) as tmp:
+    with tempfile.TemporaryDirectory(prefix="autohub-", dir=SCRATCH) as tmp:
         sandbox = Path(tmp)
-        exe = sandbox / "MaaHub.exe"
+        exe = sandbox / "AutoHub.exe"
         shutil.copy2(source, exe)
         run_suite(sandbox, exe)
     failed = [name for name, ok in results if not ok]

@@ -1,5 +1,5 @@
 // r9 门4差分测试：action_run_from/action_run_checked 的「已勾选则运行」循环体
-// 旧版（两处内联逐字节块） vs 新版（MaaHubWindow::run_item_if_checked）
+// 旧版（两处内联逐字节块） vs 新版（AutoHubWindow::run_item_if_checked）
 // 比对维度：返回值(started增量)、once复位行为、传给 run_on_executor 的 (id,name,params)。
 // 预期 mismatches = 0。
 #include <cstdio>

@@ -1,5 +1,5 @@
 // StarRailCopilot（崩坏：星穹铁道，Alas 框架）适配器。
-// MaaHub 负责配置/进程/日志/模拟器连接；具体任务识别与操作由核心目录中的
+// AutoHub 负责配置/进程/日志/模拟器连接；具体任务识别与操作由核心目录中的
 // StarRailCopilot Python 运行时执行，通过内置桥接脚本以 JSON 行事件回传结果。
 #pragma once
 #include <atomic>
@@ -265,7 +265,7 @@ private:
         return "";
     }
     static std::string make_config_name(const std::string& exec_id) {
-        std::string out = "maahub_";
+        std::string out = "autohub_";
         for (unsigned char c : exec_id) {
             if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
                 out += (char)std::tolower(c);
@@ -451,7 +451,7 @@ private:
         bool done_seen = false, done_ok = false;
         std::string done_err;
         char chunk[4096];
-        const std::string prefix = "@@MAAHUB@@";
+        const std::string prefix = "@@AUTOHUB@@";
         auto handle_line = [&](const std::string& raw_line) {
             if (raw_line.empty()) return;
             if (raw_line.rfind(prefix, 0) == 0) {
@@ -858,7 +858,7 @@ import argparse, json, os, sys, traceback
 def emit(kind, **kw):
     data = {"event": kind}
     data.update(kw)
-    sys.stdout.write("@@MAAHUB@@" + json.dumps(data, ensure_ascii=False) + "\n")
+    sys.stdout.write("@@AUTOHUB@@" + json.dumps(data, ensure_ascii=False) + "\n")
     sys.stdout.flush()
 
 def main():

@@ -1,4 +1,4 @@
-// MaaHub worker 子进程入口
+// AutoHub worker 子进程入口
 // 协议（stdin/stdout 每行一个 JSON）：
 //   命令:  {"cmd": "discover"|"load"|"connect"|"disconnect"|"run"|"stop"|"status"|"tasks"|"unload"|"exit", "id": N, ...}
 //   响应:  {"id": N, "ok": bool, "result": ...}

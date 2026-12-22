@@ -1,6 +1,6 @@
-"""用法: python tests/settings_persist_test.py --exe <path/to/MaaHub.exe>.
+"""用法: python tests/settings_persist_test.py --exe <path/to/AutoHub.exe>.
 
-仅在临时目录运行可执行文件副本，夹具写到该副本的 MaaHubData/state。
+仅在临时目录运行可执行文件副本，夹具写到该副本的 AutoHubData/state。
 """
 import argparse
 import json
@@ -155,17 +155,17 @@ def run_channel_default_case(exe, state):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--exe", type=Path, required=True, help="MaaHub.exe to copy and test")
+    parser.add_argument("--exe", type=Path, required=True, help="AutoHub.exe to copy and test")
     source = parser.parse_args().exe.resolve()
     if not source.is_file():
         parser.error(f"not a file: {source}")
 
     print("=== 启动/更新设置持久化测试 ===")
-    with tempfile.TemporaryDirectory(prefix="maahub-settings-") as temp:
+    with tempfile.TemporaryDirectory(prefix="autohub-settings-") as temp:
         sandbox = Path(temp)
-        exe = sandbox / "MaaHub.exe"
+        exe = sandbox / "AutoHub.exe"
         shutil.copyfile(source, exe)
-        state = sandbox / "MaaHubData" / "state" / "settings.json"
+        state = sandbox / "AutoHubData" / "state" / "settings.json"
         results = [run_case(i, su, exe, state) for i, su in enumerate(CASES, 1)]
         results.append(run_channel_default_case(exe, state))
         results.append(run_case(

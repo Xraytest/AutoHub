@@ -1,4 +1,4 @@
-// MaaHub 原生窗口应用（Win32 + 自绘 GUI）
+// AutoHub 原生窗口应用（Win32 + 自绘 GUI）
 // 布局：左侧 = 执行器列表（可新建/删除，每个执行器 = 一个独立的 MAA/MaaEnd 实例）
 //       主区 = 选中执行器的 MAA 风格实例页 / 全局页（账号管理、核心管理、智能规划、事件日志）
 #pragma once
@@ -35,10 +35,10 @@ struct TaskUiState {
     std::map<std::string, mj::Value> params;
 };
 
-class MaaHubWindow {
+class AutoHubWindow {
 public:
-    MaaHubWindow(HINSTANCE hInst, mj::Value config, bool offscreen = false, bool no_backend = false);
-    ~MaaHubWindow();
+    AutoHubWindow(HINSTANCE hInst, mj::Value config, bool offscreen = false, bool no_backend = false);
+    ~AutoHubWindow();
 
     bool create();
     // 离屏渲染指定页面到 PNG（窗口不可见，仅用于验证）
@@ -304,7 +304,7 @@ private:
     std::string tb_video_path_;
     int tb_depot_sub_ = 0;            // 0=仓库物品 1=干员Box
 
-    // 统一 MaaHub 定时计划页与编辑弹窗
+    // 统一 AutoHub 定时计划页与编辑弹窗
     int sched_filter_ = 0;            // 0=全部 1=已启用 2=MAA 3=MaaEnd
     std::set<std::string> sched_collapsed_;   // 兼容旧状态（新界面改为进入详情）
     bool sched_detail_open_ = false;          // 当前进入某执行器的全部定时详情

@@ -15,11 +15,11 @@ import sys
 import time
 from pathlib import Path
 
-BUILD = Path(r"D:\WorkSpace\projects\maa\maa-hub-cpp\build")
+BUILD = Path(r"D:\WorkSpace\projects\maa\auto-hub-cpp\build")
 # 运行状态目录跟着 exe 走（exe_dir\state、exe_dir\cores），所以把 exe 复制进沙箱跑，
 # 否则这套测试会把开发机上正在用的 state/cores 连根删掉。
 SANDBOX = BUILD / "_headless"
-EXE = str(SANDBOX / "MaaHub.exe")
+EXE = str(SANDBOX / "AutoHub.exe")
 STATE = SANDBOX / "state"
 CORES = SANDBOX / "cores"
 
@@ -42,7 +42,7 @@ def check(name, ok, extra=""):
 def kill_stale():
     # 只杀本沙箱里起的进程：按映像名 taskkill 会连带杀掉开发者正在用的正式实例，
     # 而 worker 与核心附属 exe 都落在 SANDBOX 下，路径过滤足够覆盖。
-    ps = ("Get-Process MaaHub,go-service,cpp-algo -ErrorAction SilentlyContinue"
+    ps = ("Get-Process AutoHub,go-service,cpp-algo -ErrorAction SilentlyContinue"
           "| Where-Object { $_.Path -like '%s*' } | ForEach-Object { Stop-Process -Id $_.Id -Force }"
           % str(SANDBOX))
     subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True)
@@ -53,7 +53,7 @@ def reset_state():
     kill_stale()
     shutil.rmtree(SANDBOX, ignore_errors=True)
     SANDBOX.mkdir(parents=True)
-    shutil.copy2(BUILD / "MaaHub.exe", EXE)
+    shutil.copy2(BUILD / "AutoHub.exe", EXE)
     src_cfg = BUILD / "config.json"
     if src_cfg.exists():
         shutil.copy2(src_cfg, SANDBOX / "config.json")

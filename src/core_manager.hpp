@@ -92,7 +92,7 @@ struct UpdateInfo {
 class CoreManager {
 public:
     // state_dir: 登记表目录（<exe_dir>\state）
-    // cores_root: 核心实际存放根目录（<exe_dir>\cores），由 MaaHub 内部管理
+    // cores_root: 核心实际存放根目录（<exe_dir>\cores），由 AutoHub 内部管理
     CoreManager(std::string state_dir, std::string cores_root)
         : dir_(std::move(state_dir)), cores_root_(std::move(cores_root)) {
         util::ensure_dir(cores_root_);
@@ -384,7 +384,7 @@ public:
     }
 
     // ---------------------------------------------------------------- 导入（一次性迁移）
-    // 把系统里已有的安装**复制**进 MaaHub 内部 cores 目录后登记。
+    // 把系统里已有的安装**复制**进 AutoHub 内部 cores 目录后登记。
     // 仅由 --import-core 显式触发；默认流程不接触系统安装。
     std::string import_core(const std::string& kind, const std::string& src_path) {
         if (!valid_core_dir(kind, src_path)) return "";
@@ -519,10 +519,10 @@ public:
     }
 
     static std::string read_version_from_files(const std::string& kind, const std::string& path) {
-        // StarRailCopilot: 可选 .maahub-src-version，否则从目录/上级路径提取语义化版本号
+        // StarRailCopilot: 可选 .autohub-src-version，否则从目录/上级路径提取语义化版本号
         if (kind == "src") {
             std::string hint;
-            if (util::read_file(path + "\\.maahub-src-version", hint)) {
+            if (util::read_file(path + "\\.autohub-src-version", hint)) {
                 hint = util::trim_ascii(hint);
                 if (!hint.empty()) return hint;
             }
@@ -972,7 +972,7 @@ public:
             return "";
         }
 
-        // 移入 MaaHub 内部 cores 目录：<cores_root>\<kind>-<version>
+        // 移入 AutoHub 内部 cores 目录：<cores_root>\<kind>-<version>
         CoreManager self(dir_of_state(), default_cores_root());
         std::string version = probe_version(kind, core_dir);
         // SRC 官方包内目录名固定为 StarRailCopilot，不含版本号；版本由调用方从 release 名称提供。
@@ -1045,7 +1045,7 @@ public:
         c.version = version;
         c.core_ver = kind == "src" ? version : probe_dll_version(kind, dest);
         if (kind == "src" && !version.empty())
-            util::write_file(dest + "\\.maahub-src-version", version);
+            util::write_file(dest + "\\.autohub-src-version", version);
         {
             std::lock_guard<std::mutex> lk(self.mtx_);
             self.cores_.push_back(c);
@@ -1065,8 +1065,8 @@ public:
     // ---------------------------------------------------------------- 工具
     // 文件 SHA-256（小写 hex）；失败返回空串
     static std::string sha256_file(const std::string& path) {
-        // 诊断开关：设置 MAAHUB_DEBUG_SHA=1 时把每一步的失败原因打到 stderr
-        const bool dbg = getenv("MAAHUB_DEBUG_SHA") != nullptr;
+        // 诊断开关：设置 AUTOHUB_DEBUG_SHA=1 时把每一步的失败原因打到 stderr
+        const bool dbg = getenv("AUTOHUB_DEBUG_SHA") != nullptr;
         // 刚下载完的大包常被杀软/索引器短暂占用，open 失败要重试而不是直接判失败
         HANDLE f = INVALID_HANDLE_VALUE;
         DWORD last_err = 0;
@@ -1291,7 +1291,7 @@ private:
             bypass = settings->winhttp_bypass();
             access = WINHTTP_ACCESS_TYPE_NAMED_PROXY;
         }
-        HINTERNET session = WinHttpOpen(L"MaaHub/1.0", access,
+        HINTERNET session = WinHttpOpen(L"AutoHub/1.0", access,
                                         proxy.empty() ? WINHTTP_NO_PROXY_NAME : proxy.c_str(),
                                         bypass.empty() ? WINHTTP_NO_PROXY_BYPASS : bypass.c_str(),
                                         0);

@@ -338,7 +338,7 @@ struct ProcHandle {
 // 启动子进程，stdin/stdout/stderr 均重定向到管道（capture_stderr=true 时）。
 // stderr=false 时退回旧行为：指向 NUL。不能直接继承父进程的 stderr：孩子会牵着
 // 父进程的输出句柄不放（SSH / 管道调用方等不到 EOF），而 worker 的诊断本来就
-// 写进 asst.log / maahub-crash.log。
+// 写进 asst.log / autohub-crash.log。
 inline bool spawn_process(const std::wstring& cmdline, const std::wstring& workdir,
                           const std::wstring& env_block, ProcHandle& out,
                           bool capture_stderr = false) {
@@ -609,7 +609,7 @@ inline void migrate_legacy_dir(const std::wstring& src, const std::wstring& dst)
 
 // An empty or relative fallback is unsafe: callers append filenames directly.
 [[noreturn]] inline void fail_data_dir(const std::wstring& path) {
-    const auto message = L"MaaHub: expected a local, non-reparse data directory: " + path + L"\n";
+    const auto message = L"AutoHub: expected a local, non-reparse data directory: " + path + L"\n";
     fputs(wide_to_utf8(message).c_str(), stderr);
     fflush(stderr);
     OutputDebugStringW(message.c_str());
@@ -632,7 +632,7 @@ inline std::string data_dir() {
     static const std::string dir = [] {
         const std::string base = exe_dir();
         if (base.empty()) fail_data_dir(L"<executable directory unavailable>");
-        const std::string root = base + "\\MaaHubData";
+        const std::string root = base + "\\AutoHubData";
         const auto wbase = utf8_to_wide(base);
         const auto wroot = utf8_to_wide(root);
         CreateDirectoryW(wroot.c_str(), nullptr);
@@ -655,10 +655,10 @@ inline std::string data_dir() {
             migrate_legacy_dir(old_tools + L"\\scrcpy", tools + L"\\scrcpy");
             RemoveDirectoryW(old_tools.c_str());
         }
-        const auto crash = wbase + L"\\maahub-crash.log";
+        const auto crash = wbase + L"\\autohub-crash.log";
         const DWORD a = GetFileAttributesW(crash.c_str());
         if (a != INVALID_FILE_ATTRIBUTES && !(a & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
-            MoveFileExW(crash.c_str(), (wroot + L"\\state\\maahub-crash.log").c_str(), 0);
+            MoveFileExW(crash.c_str(), (wroot + L"\\state\\autohub-crash.log").c_str(), 0);
         return root;
     }();
     check_data_dir(utf8_to_wide(dir));

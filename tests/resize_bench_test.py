@@ -1,6 +1,6 @@
 """窗口缩放离屏性能回归：拖动缩放只预览上一帧，松开后只完整重绘一次。
 
-用法: python -B tests/resize_bench_test.py --exe <path/to/MaaHub.exe>
+用法: python -B tests/resize_bench_test.py --exe <path/to/AutoHub.exe>
 在临时沙箱运行，隐藏窗口，不显示/不抢焦点（REQ-258）。
 """
 import argparse
@@ -38,11 +38,11 @@ def main():
     if not exe.is_file():
         ap.error(f"not a file: {exe}")
 
-    with tempfile.TemporaryDirectory(prefix="maahub-resize-") as temp:
+    with tempfile.TemporaryDirectory(prefix="autohub-resize-") as temp:
         sandbox = Path(temp)
-        exe = sandbox / "MaaHub.exe"
+        exe = sandbox / "AutoHub.exe"
         shutil.copyfile(ap.parse_args().exe.resolve(), exe)
-        state = sandbox / "MaaHubData" / "state"
+        state = sandbox / "AutoHubData" / "state"
         state.mkdir(parents=True)
         (state / "executors.json").write_text(json.dumps({
             "executors": [{

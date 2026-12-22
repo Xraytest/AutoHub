@@ -73,8 +73,8 @@ inline void copy_new(const fs::path& src, const fs::path& dst) {
 inline fs::path root() {
     // Do not canonicalize through reparse points via MumuCore::core_root().
     const auto exe = fs::path(util::exe_path());
-    if (!exe.is_absolute() || exe.parent_path().empty()) fail("Cannot resolve MaaHub executable directory");
-    return exe.parent_path() / L"MaaHubData" / L"emulators" / L"mumu-core";
+    if (!exe.is_absolute() || exe.parent_path().empty()) fail("Cannot resolve AutoHub executable directory");
+    return exe.parent_path() / L"AutoHubData" / L"emulators" / L"mumu-core";
 }
 inline GUID guid() {
     GUID g{};
@@ -343,12 +343,12 @@ inline void write_text(const fs::path& p, const std::string& text) {
     out.close();
     if (!out) fail("Could not write VM configuration", p);
 }
-// 生成指定磁盘布局的 VM 配置（创建与迁移共用）：index 决定 MaaHub-MuMu-<index> 名称和 ADB 端口。
+// 生成指定磁盘布局的 VM 配置（创建与迁移共用）：index 决定 AutoHub-MuMu-<index> 名称和 ADB 端口。
 inline std::string render_vm_xml(int index, int width, int height, const GUID& vm, const GUID& mac_id,
                                  const GUID& data, const GUID& ota, const std::string& data_registry,
                                  const std::string& ota_registry, int cpu_cores = 4, int ram_mb = 5120) {
     const auto r = root();
-    const std::string name = "MaaHub-MuMu-" + std::to_string(index);
+    const std::string name = "AutoHub-MuMu-" + std::to_string(index);
     const auto port = std::to_string(16484 + index);
     const auto instance = "ginstance" + std::to_string((uint64_t(vm.Data1) << 32) |
         (uint64_t(vm.Data2) << 16) | uint64_t(vm.Data3));
@@ -392,7 +392,7 @@ inline void write_vm_files(const fs::path& dir, int index, int width, int height
     out_vm_uuid = vm;
     const std::string config = render_vm_xml(index, width, height, vm, mac_id, data, ota,
                                              data_registry, ota_registry, cpu_cores, ram_mb);
-    const std::string name = "MaaHub-MuMu-" + std::to_string(index);
+    const std::string name = "AutoHub-MuMu-" + std::to_string(index);
     const fs::path nemu = dir / fs::u8path(name + ".nemu");
     const fs::path disp = dir / L"display-size.txt";
     if (overwrite) {
@@ -461,7 +461,7 @@ inline bool create(int index, int width, int height, std::string& err,
     }
     try {
         const auto r = root();
-        const std::string name = "MaaHub-MuMu-" + std::to_string(index);
+        const std::string name = "AutoHub-MuMu-" + std::to_string(index);
         const auto dst = r / L"vms" / fs::u8path(name);
         ancestors(dst.parent_path());
         if (attrs(dst) != INVALID_FILE_ATTRIBUTES) fail("VM directory already exists", dst);

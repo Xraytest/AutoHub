@@ -1,4 +1,4 @@
-// MaaHub 极简 JSON 库（header-only，零依赖）
+// AutoHub 极简 JSON 库（header-only，零依赖）
 // 支持：对象/数组/字符串(含转义与UTF-8)/整数/浮点/布尔/null
 #pragma once
 #include <cstdint>

@@ -9,7 +9,7 @@
 //    GUI 级键（GUI.* / VersionUpdate.* / ExternalNotification.* / TimeOut.* /
 //    MainFunction.* / MiniGame.* / Infrast.DefaultInfrast 等）不属于任务参数，全部跳过；
 //    Timer.* 同样不进任务参数，但会被提取进报告的 "schedules"（见下）。
-//    映射目标为 MaaHub 的面板键（task-params.json 存储口径，运行时由
+//    映射目标为 AutoHub 的面板键（task-params.json 存储口径，运行时由
 //    normalize_task_params 标准化成核心参数），与 ENG01 实测 ground truth 一致。
 // 2) MaaEnd（mxu-MaaEnd.json）：
 //    { "version": "1.0", "instances": [ { "name", "tasks": [ { "taskName", "enabled",
@@ -140,7 +140,7 @@ struct Ctx {
 // ---------------------------------------------------------------- MAA 通用键表
 
 // <Task>.<Param> 的 Param 转 snake_case 后查此表（与 maa_adapter build_catalog 对齐；
-// use_medicine/use_stone/perform_battles/allow_stone_save 为 MaaHub 面板扩展键，
+// use_medicine/use_stone/perform_battles/allow_stone_save 为 AutoHub 面板扩展键，
 // ENG01 实测同样存于 task-params.json）。类型：b=bool n=number s=string o=object。
 // 数组类参数（facility/drones/confirm/select/blacklist/mode 映射）走特殊转换，不在表内。
 inline const std::map<std::string, char>& task_key_types(const std::string& task) {

@@ -1,4 +1,4 @@
-"""用法: python tests/schedule_ui_test.py --exe <path/to/MaaHub.exe>.
+"""用法: python tests/schedule_ui_test.py --exe <path/to/AutoHub.exe>.
 
 定时页离屏渲染回归：默认预览只显示已启用时间点（一行三个），点击可进入全部定时，
 并可打开批量编辑浮层。仅在临时目录的可执行文件副本上运行。
@@ -69,11 +69,11 @@ def main():
             fails.append(name)
 
     print("=== 定时列表预览 / 详情 / 批量编辑离屏测试 ===")
-    with tempfile.TemporaryDirectory(prefix="maahub-sched-ui-") as temp:
+    with tempfile.TemporaryDirectory(prefix="autohub-sched-ui-") as temp:
         sandbox = Path(temp)
-        exe = sandbox / "MaaHub.exe"
+        exe = sandbox / "AutoHub.exe"
         shutil.copyfile(source, exe)
-        state = sandbox / "MaaHubData" / "state"
+        state = sandbox / "AutoHubData" / "state"
         state.mkdir(parents=True)
         executors = {"executors": [{
             "id": "exec-test", "kind": "maa", "label": "测试执行器",

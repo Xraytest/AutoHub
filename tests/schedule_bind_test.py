@@ -1,4 +1,4 @@
-"""用法: python tests/schedule_bind_test.py --exe <path/to/MaaHub.exe>.
+"""用法: python tests/schedule_bind_test.py --exe <path/to/AutoHub.exe>.
 
 验证定时与执行器的绑定机制：失效 exec_id 按 label / source 安装标签 / 同类唯一 重绑，
 调度任务序列在 task-lists 缺失时回退 task-checks。仅在临时目录的可执行文件副本上运行。
@@ -38,11 +38,11 @@ def main():
             fails.append(name)
 
     print("=== 定时-执行器绑定测试 ===")
-    with tempfile.TemporaryDirectory(prefix="maahub-schedbind-") as temp:
+    with tempfile.TemporaryDirectory(prefix="autohub-schedbind-") as temp:
         sandbox = Path(temp)
-        exe = sandbox / "MaaHub.exe"
+        exe = sandbox / "AutoHub.exe"
         shutil.copyfile(source, exe)
-        state = sandbox / "MaaHubData" / "state"
+        state = sandbox / "AutoHubData" / "state"
         state.mkdir(parents=True)
         executors = {"executors": [
             {"id": "exec-m1", "kind": "maa", "label": "MAA 默认实例", "account_id": "",
