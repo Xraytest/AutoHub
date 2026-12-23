@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "mumu_display.hpp"
+#include "mumu_manager.hpp"
 #include "core_manager.hpp"
 #include "../build/mumu_display.h"
 #include <atomic>
@@ -184,7 +185,7 @@ bool BootDisplay::begin(const std::string& root, const std::string& instance, in
     }
     if (index < 0 || index > 255) { error = "Invalid MuMu instance index"; return false; }
     const auto path = std::filesystem::path(util::utf8_to_wide(root)) / L"vms" /
-                      (L"AutoHub-MuMu-" + std::to_wstring(index)) / L"display-size.txt";
+                      util::utf8_to_wide(hub::MumuCore::vm_name(index)) / L"display-size.txt";
     std::wstring size;
     if (!read_size(path, size, error)) return false;
     auto env = display_environment(size, force_dedicated);

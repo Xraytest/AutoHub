@@ -147,7 +147,12 @@ public:
         return util::dir_exists(root + "\\vms");
     }
     std::string uuid;
-    static std::string vm_name(int index) { return "AutoHub-MuMu-" + std::to_string(index); }
+    static std::string vm_name(int index) {
+        const auto vms = core_root() + "\\vms\\";
+        const auto current = "AutoHub-MuMu-" + std::to_string(index);
+        const auto old = "MaaHub-MuMu-" + std::to_string(index);
+        return !util::dir_exists(vms + current) && util::dir_exists(vms + old) ? old : current;
+    }
     bool select(int index, bool stopping = false) {
         uuid.clear(); addr.clear(); instance.clear(); vm_index = -1;
         if (index < 0 || index > 255) return false;
