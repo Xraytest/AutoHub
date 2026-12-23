@@ -2782,6 +2782,206 @@ static std::wstring connected_text(const std::string& conn) {
     return L"\u672a\u8fde\u63a5";
 }
 
+static std::string log_trim_ws(const std::string& in) {
+    size_t a = 0, b = in.size();
+    while (a < b && (in[a] == ' ' || in[a] == '\t' || in[a] == '\r' || in[a] == '\n')) ++a;
+    while (b > a && (in[b - 1] == ' ' || in[b - 1] == '\t' || in[b - 1] == '\r' || in[b - 1] == '\n')) --b;
+    return in.substr(a, b - a);
+}
+
+static bool log_starts_with(const std::string& s, const char* prefix) {
+    return s.rfind(prefix, 0) == 0;
+}
+
+static bool src_log_split(const std::string& line, std::string& level, std::string& msg) {
+    const std::string sep = " | ";
+    size_t p1 = line.find(sep);
+    if (p1 == std::string::npos) return false;
+    size_t p2 = line.find(sep, p1 + sep.size());
+    if (p2 == std::string::npos) return false;
+    level = log_trim_ws(line.substr(p1 + sep.size(), p2 - p1 - sep.size()));
+    for (char& c : level) {
+        if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+    }
+    msg = log_trim_ws(line.substr(p2 + sep.size()));
+    return !level.empty() && !msg.empty();
+}
+
+static bool src_log_separator(const std::string& line) {
+    bool any = false;
+    for (unsigned char c : line) {
+        if (c == ' ' || c == '\t') continue;
+        any = true;
+        if (c < 128) {
+            if (c != '=' && c != '-' && c != '_' && c != '#' && c != '*') return false;
+        }
+    }
+    return any;
+}
+
+static bool src_log_noise(const std::string& level, const std::string& msg) {
+    if (level == "ERROR" || level == "CRITICAL" || level == "FATAL") {
+        return log_starts_with(msg, "Unable to use NemuIpc");
+    }
+    if (level == "WARNING") {
+        return log_starts_with(msg, "No emulator instance with") ||
+               log_starts_with(msg, "Failed to check check_mumu_app_keep_alive");
+    }
+    static const char* prefixes[] = {
+        "[AdbClient]", "[AdbBinary]", "[AdbDevice]", "[u2.Device]", "[Device Orientation]",
+        "[Screen_size]", "[Scrcpy Device]", "[Scrcpy Resolution]", "[nemud.player_version]",
+        "[nemu_ipc_available]", "[ldopengl_available]", "[Package_name]", "[Server]", "[Lang]",
+        "[DailyActivity]", "[DailyQuest]", "[DungeonWeekly]",
+        "Create video socket", "Create control socket", "Fetch device info",
+        "Start video stream loop thread", "Scrcpy server is up", "newCommandTimeout updated",
+        "Save config ", "Bind task ", "Unknown ui page", "FIND EMULATOR INSTANCE", "DETECT DEVICE",
+        "DEVICE", "SUPPORT REWARD", "START", "App activity is already started", "<<<",
+    };
+    for (const char* p : prefixes) {
+        if (log_starts_with(msg, p)) return true;
+    }
+    return false;
+}
+
+static std::string src_task_label_cn(const std::string& name) {
+    if (name == "Dungeon") return "每日副本";
+    if (name == "Ornament") return "饰品提取";
+    if (name == "DailyQuest") return "每日任务";
+    if (name == "BattlePass") return "无名勋礼";
+    if (name == "Assignment") return "委托";
+    if (name == "DataUpdate") return "仪表盘更新";
+    if (name == "Freebies") return "白嫖奖励";
+    if (name == "Weekly") return "历战余响";
+    if (name == "Rogue") return "模拟宇宙";
+    if (name == "Daemon") return "剧情连点器";
+    if (name == "PlannerScan") return "角色养成规划";
+    if (name == "Start") return "启动游戏";
+    if (name == "Stop") return "关闭游戏";
+    if (name == "Restart") return "重启游戏";
+    return name;
+}
+
+static std::string src_translate_message(const std::string& msg) {
+    if (msg == "Game not running") return "游戏未运行";
+    if (msg == "Game not started after 30s") return "游戏 30 秒内未进入前台";
+    if (msg == "Game died during launch") return "游戏启动过程中退出";
+    if (msg == "Game resources downloading or loading") return "正在下载或加载游戏资源";
+    if (msg == "Login to main confirm") return "已进入游戏主界面";
+    if (msg == "Map loading") return "地图加载中";
+    if (msg == "Unable to initialize Unity Engine") return "Unity 引擎初始化失败";
+    if (log_starts_with(msg, "Task call: ")) {
+        std::string task = log_trim_ws(msg.substr(std::string("Task call: ").size()));
+        return "切换任务：" + src_task_label_cn(task);
+    }
+    if (log_starts_with(msg, "App start: ")) return "启动游戏";
+    if (log_starts_with(msg, "App stop: ")) return "关闭游戏";
+    return msg;
+}
+
+static bool format_src_log_line(const std::string& raw, std::wstring& out, int& severity) {
+    std::string line = log_trim_ws(raw);
+    if (line.empty()) return false;
+    std::string level, msg;
+    if (!src_log_split(line, level, msg)) {
+        if (line == "START" || line == "DEVICE" || line == "SUPPORT REWARD" ||
+            src_log_separator(line) || log_starts_with(line, "<<<"))
+            return false;
+        bool header = true;
+        for (unsigned char c : line) {
+            if ((c >= 'A' && c <= 'Z') || c == ' ' || c == '_') continue;
+            header = false;
+            break;
+        }
+        if (header) return false;
+        level = "INFO";
+        msg = line;
+    }
+    if (src_log_noise(level, msg)) return false;
+    msg = src_translate_message(msg);
+    const bool is_error = (level == "ERROR" || level == "CRITICAL" || level == "FATAL");
+    const bool is_warn = (level == "WARNING");
+    severity = is_error ? 3 : (is_warn ? 2 : 0);
+    if (is_error) out = L"错误：" + gui::widen(msg);
+    else if (is_warn) out = L"警告：" + gui::widen(msg);
+    else out = gui::widen(msg);
+    return true;
+}
+
+static bool format_src_event(const mj::Value& e, std::wstring& out, int& severity) {
+    const std::string what = e.get_str("what", "");
+    const std::string raw = e.get_str("raw", "");
+    const std::string cat = e.get_str("category", "");
+    if (what == "SrcLog") return format_src_log_line(raw, out, severity);
+    if (what == "SrcTaskStart") {
+        std::string msg = raw;
+        const std::string p = "开始执行 StarRailCopilot 任务: ";
+        if (log_starts_with(msg, p.c_str())) msg = "开始：" + msg.substr(p.size());
+        else if (msg.empty()) msg = "开始任务";
+        out = gui::widen(msg);
+        severity = 5;
+        return true;
+    }
+    if (what == "SrcTaskDone") {
+        std::string msg = raw;
+        const std::string p = "任务完成: ";
+        if (log_starts_with(msg, p.c_str())) msg = "完成：" + msg.substr(p.size());
+        else if (msg.empty()) msg = "任务完成";
+        out = gui::widen(msg);
+        severity = 4;
+        return true;
+    }
+    if (what == "SrcTaskError") {
+        std::string msg = raw;
+        const std::string p = "任务失败: ";
+        if (log_starts_with(msg, p.c_str())) msg = "失败：" + msg.substr(p.size());
+        else if (msg.empty()) msg = "任务失败";
+        out = gui::widen(msg);
+        severity = 3;
+        return true;
+    }
+    if (!raw.empty()) {
+        out = gui::widen(raw);
+        severity = cat == "error" ? 3 : ((cat == "warning" || cat == "connection") ? 2 : 0);
+        return true;
+    }
+    if (what.empty()) return false;
+    out = gui::widen(what);
+    severity = cat == "error" ? 3 : ((cat == "warning" || cat == "connection") ? 2 : 0);
+    return true;
+}
+
+static bool format_event_summary(const mj::Value& e, std::wstring& out, int& severity) {
+    const std::string app = e.get_str("app", "");
+    const std::string what = e.get_str("what", "");
+    const std::string cat = e.get_str("category", "");
+    if (app == "src" || what == "SrcLog" || log_starts_with(what, "SrcTask")) {
+        if (format_src_event(e, out, severity)) return true;
+    }
+    if (what == "SrcLog") return format_src_log_line(e.get_str("raw", ""), out, severity);
+    std::string text = what;
+    if (app == "maa" || app == "maaend") {
+        if (what == "TaskChainStart") text = "开始任务";
+        else if (what == "TaskChainCompleted") text = "任务完成";
+        else if (what == "TaskChainStopped") text = "任务已停止";
+        else if (what == "AllTasksCompleted") text = "全部任务已完成";
+        else if (what == "TaskChainError") text = "任务失败";
+        else if (what == "SubTaskStart") text = "开始子任务";
+        else if (what == "SubTaskCompleted") text = "子任务完成";
+        else if (what == "SubTaskStopped") text = "子任务已停止";
+        else if (what == "SubTaskError") text = "子任务失败";
+        else if (what == "Connect") text = "模拟器连接";
+    }
+    if (text.empty()) {
+        const std::string raw = e.get_str("raw", "");
+        if (raw.empty() || raw[0] == '{' || raw[0] == '[') return false;
+        text = raw;
+    }
+    severity = cat == "error" ? 3 : ((cat == "warning" || cat == "connection") ? 2
+             : (log_starts_with(text, "开始") ? 5 : ((cat == "task" || cat == "success") ? 4 : 0)));
+    out = gui::widen(text);
+    return true;
+}
+
 // 右列日志区（官方 TaskQueueView Column=2）
 // 官方结构：顶部下载卡片（有下载任务时显示）+ 信息流日志列表。
 // MAA 与 MaaEnd 均按事件格式化中文日志并保留逐条事件数量；SRC 保持原始文本。
@@ -3190,16 +3390,15 @@ void AutoHubWindow::draw_log_column(RECT area, const std::string& id, const std:
             format_maaend_event(e, formatted, r.col);
             r.text = gui::widen(formatted);
         } else {
-            std::string what = e.get_str("what", "");
-            std::string raw = e.get_str("raw", "");
-            std::string task = e.get_str("task", "");
-            std::string body = raw.empty()
-                ? (what + (task.empty() ? "" : (" / " + task))) : raw;
-            r.text = gui::widen(body.empty() ? what : body);
-            std::string cat = e.get_str("category", "");
-            r.col = cat == "error" ? gui_.theme.err
-                  : (cat == "warning" || cat == "connection") ? gui_.theme.warn
-                                                              : gui_.theme.text;
+            int sev = 0;
+            std::wstring text;
+            if (!format_src_event(e, text, sev)) return false;
+            r.text = std::move(text);
+            r.col = sev == 3 ? gui_.theme.err
+                  : sev == 2 ? gui_.theme.warn
+                  : sev == 4 ? gui_.theme.ok
+                  : sev == 5 ? gui_.theme.primary
+                  : gui_.theme.text;
         }
         return true;
     };
@@ -11317,37 +11516,57 @@ void AutoHubWindow::draw_prts_stage_research(RECT content) {
 void AutoHubWindow::page_events(RECT content) {
     mj::Value snap = snapshot_fields({ "events" });
     RECT panel{ content.left, content.top, content.right, content.bottom };
-    gui_.panel(panel, L"📡 实时事件（全部执行器）");
+    gui_.panel(panel, L"事件日志");
+    struct EventRow {
+        std::wstring time;
+        std::wstring exec;
+        std::wstring text;
+        COLORREF col = 0;
+    };
+    std::vector<EventRow> rows;
+    if (auto* e = snap.find("events"); e && e->is_array()) {
+        rows.reserve(e->items().size());
+        for (const auto& ev : e->items()) {
+            std::wstring text;
+            int sev = 0;
+            if (!format_event_summary(ev, text, sev)) continue;
+            EventRow row;
+            int64_t ts = ev.get_int("ts", 0);
+            row.time = L"--:--:--";
+            if (ts > 0) {
+                time_t tt = (time_t)ts;
+                struct tm tmv;
+                if (localtime_s(&tmv, &tt) == 0) {
+                    wchar_t buf[16];
+                    swprintf(buf, 16, L"%02d:%02d:%02d", tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+                    row.time = buf;
+                }
+            }
+            row.exec = ev.get_str("exec_label", "").empty()
+                ? gui::widen(ev.get_str("exec_id", "")) : gui::widen(ev.get_str("exec_label", ""));
+            row.text = std::move(text);
+            row.col = sev == 3 ? gui_.theme.err
+                    : sev == 2 ? gui_.theme.warn
+                    : sev == 4 ? gui_.theme.ok
+                    : sev == 5 ? gui_.theme.primary
+                    : gui_.theme.text;
+            rows.push_back(std::move(row));
+        }
+    }
     int row_h = 26;
-    static const std::vector<mj::Value> kNoEvents;
-    const std::vector<mj::Value>* evs = &kNoEvents;
-    if (auto* e = snap.find("events"); e && e->is_array()) evs = &e->items();
     gui_.begin_scroll({ panel.left + 10, panel.top + 40, panel.right - 10, panel.bottom - 10 },
-                      (int)evs->size() * row_h + 10, scroll_["ev"]);
+                      (int)rows.size() * row_h + 10, scroll_["ev"]);
     int ry = panel.top + 44 - (int)scroll_["ev"];
-    if (evs->empty()) gui_.text(panel.left + 16, ry + 8, L"暂无事件", gui_.theme.dim, gui_.font_small);
+    if (rows.empty()) gui_.text(panel.left + 16, ry + 8, L"暂无事件", gui_.theme.dim, gui_.font_small);
     const int ev_clip_bottom = panel.bottom - 10;
-    for (const auto& e : *evs) {
-        // 只剔除完全在裁剪区外的行；半行交给 ETO_CLIPPED 裁掉，否则一滚动整页会变空
+    for (const auto& row : rows) {
         if (ry + row_h <= panel.top + 40) { ry += row_h; continue; }
         if (ry >= ev_clip_bottom) break;
-        std::string cat = e.get_str("category", "");
-        COLORREF c = cat == "error" ? gui_.theme.err :
-                     cat == "connection" ? gui_.theme.warn : gui_.theme.dim;
-        std::wstring el = e.get_str("exec_label", "").empty()
-            ? gui::widen(e.get_str("exec_id", "")) : gui::widen(e.get_str("exec_label", ""));
-        gui_.text(panel.left + 16, ry + 4, el, gui_.theme.primary, gui_.font_small);
-        gui_.text(panel.left + 170, ry + 4, gui::widen(e.get_str("what", "")), c, gui_.font_small);
-        {
-            // raw 只用于单行预览：先截到有界前缀，避免超长载荷拖慢布局/省略号量宽。
-            std::wstring raw_w = gui::widen(e.get_str("raw", ""));
-            if (raw_w.size() > 512) {
-                raw_w.resize(512);
-                if (!raw_w.empty() && (raw_w.back() & 0xFC00) == 0xD800) raw_w.pop_back();
-            }
-            gui_.text_clipped({ panel.left + 420, ry + 4, panel.right - 16, ry + 24 },
-                              raw_w, gui_.theme.dim, gui_.font_small);
-        }
+        gui_.text(panel.left + 16, ry + 4, row.time, gui_.theme.dim, gui_.font_small);
+        gui_.text_clipped({ panel.left + 86, ry + 4, panel.left + 222, ry + 24 },
+                          row.exec, gui_.theme.primary, gui_.font_small);
+        gui_.text_clipped({ panel.left + 232, ry + 4, panel.right - 16, ry + 24 },
+                          row.text, row.col, gui_.font_small);
         ry += row_h;
     }
     gui_.end_scroll();
