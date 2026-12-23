@@ -1065,7 +1065,8 @@ void AutoHubWindow::on_paint(HDC dc, RECT client) {
     }
     // 独立 scrcpy 不挡操作；内嵌 ADB 预览有遮罩，不能点穿到下方按钮。
     const bool emu_fallback_modal = !emu_preview_id_.empty() && !emu_scrcpy_proc_;
-    bool global_modal = show_new_exec_ || show_edit_exec_ || exec_ctx_open_ || show_edit_sched_
+    bool global_modal = show_new_exec_ || show_core_download_ || show_emulator_config_
+                     || show_edit_exec_ || exec_ctx_open_ || show_edit_sched_
                      || show_batch_sched_ || show_new_emu_ || !emu_confirm_del_.empty()
                      || power_active || emu_fallback_modal;
     // r32：帧初快照，供浮层「点外部关闭」区分本帧刚打开它的那次按键
@@ -1090,12 +1091,14 @@ void AutoHubWindow::on_paint(HDC dc, RECT client) {
     RECT rail{ client.left, client.top, client.left + RAIL_W, client.bottom };
     RECT body{ rail.right, client.top, client.right, client.bottom };
     RECT tabbar{ body.left, body.top, body.right, body.top + topbar_h_ };
+    const bool welcome_page = (page_ == "executor" && selected_exec_.empty());
     // 官方窗口 800x600，内容区边距收窄到 10（TaskQueueView 内部仍是 Margin 20 的比例）
-    RECT content{ body.left + 10, body.top + topbar_h_ + 12,
+    // 无执行器欢迎页没有执行器页签，内容从 body 顶部直接开始。
+    RECT content{ body.left + 10, body.top + (welcome_page ? 12 : topbar_h_ + 12),
                   body.right - 10, body.bottom - 8 };
 
     draw_left_rail(rail);
-    draw_top_tabs(tabbar);
+    if (!welcome_page) draw_top_tabs(tabbar);
 
     try {
         // 离开定时页时收起详情/批量选择，避免下次进入仍停留在旧二级页
@@ -1125,6 +1128,8 @@ void AutoHubWindow::on_paint(HDC dc, RECT client) {
     draw_gif_widget(client);
     if (global_modal) gui_.begin(input_);
     draw_new_exec_overlay();   // 左栏「+ 新建」的弹窗，盖在所有页面之上
+    draw_core_download_overlay();   // 引导页「去下载核心」弹出式下载窗口
+    draw_emulator_config_overlay(); // 引导页「去配置模拟器」弹出式配置窗口
     draw_emu_preview_overlay();   // 模拟器画面：关闭只收起画面，实例继续后台运行
     draw_edit_exec_overlay();
     draw_exec_ctx_menu();
@@ -3352,9 +3357,170 @@ void AutoHubWindow::draw_log_column(RECT area, const std::string& id, const std:
 // ================================================================ 实例页（MAA 1:1 布局）
 // 复刻 MAA 官方 TaskQueueView：左列 190px 任务列表 + 右侧任务设置 + 底部控制栏。
 // 配色/圆角(4)/控件高(28)/外边距(20) 对齐 HandyControl Light 主题。
+void AutoHubWindow::page_welcome(RECT content) {
+    mj::Value snap = snapshot_fields({ "cores", "emulators" });
+    int core_n = 0, emu_n = 0;
+    if (auto* a = snap.find("cores"); a && a->is_array()) core_n = (int)a->items().size();
+    if (auto* a = snap.find("emulators"); a && a->is_array()) emu_n = (int)a->items().size();
+
+    const int left = content.left + 20;
+    const int right = content.right - 20;
+    const int width = right - left;
+    int y = content.top + 12;
+
+    // 顶部欢迎卡：只保留标题与说明，具体操作全部放到下面三步卡片内
+    RECT hero{ left, y, right, y + 116 };
+    gui_.round_rect(hero, gui_.theme.primary_light, gui_.theme.border, 10);
+    RECT chip{ hero.left + 24, hero.top + 16, hero.left + 116, hero.top + 40 };
+    gui_.round_rect(chip, gui_.theme.primary, CLR_INVALID, 12);
+    gui_.text_centered_clipped(chip, L"快速开始", RGB(255, 255, 255), gui_.font_small);
+    gui_.text(hero.left + 24, hero.top + 46, L"欢迎使用 AutoHub", gui_.theme.text, gui_.font_hero);
+    gui_.text(hero.left + 24, hero.top + 84, L"三步完成首次配置，每一步都可以直接操作。",
+              gui_.theme.dim, gui_.font);
+    RECT badge{ hero.right - 172, hero.top + 42, hero.right - 24, hero.top + 70 };
+    gui_.round_rect(badge, gui_.theme.card_bg, gui_.theme.border, 14);
+    gui_.text_centered_clipped(badge, L"全程约 1 分钟", gui_.theme.dim, gui_.font_small);
+    y = hero.bottom + 18;
+
+    const wchar_t* titles[3] = { L"创建执行器", L"准备运行环境", L"编排并启动任务" };
+    const wchar_t* line1s[3] = { L"选择游戏类型并命名，", L"安装核心，并绑定模拟器", L"选择任务加入队列，" };
+    const wchar_t* line2s[3] = { L"自动准备对应核心。", L"或现有游戏窗口。", L"立即执行或交给定时计划。" };
+    const wchar_t* nums[3] = { L"1", L"2", L"3" };
+    const int gap = 14;
+    const int cw = (width - gap * 2) / 3;
+    const int card_h = 374;
+    RECT cards[3];
+    for (int i = 0; i < 3; ++i) {
+        int cx = left + i * (cw + gap);
+        cards[i] = { cx, y, cx + cw, y + card_h };
+        RECT card = cards[i];
+        gui_.round_rect(card, gui_.theme.card_bg, gui_.theme.border, 8);
+        RECT num{ card.left + 16, card.top + 16, card.left + 44, card.top + 44 };
+        gui_.round_rect(num, gui_.theme.primary_light, gui_.theme.primary, 14);
+        gui_.text_centered_clipped(num, nums[i], gui_.theme.accent_text, gui_.font_bold);
+        gui_.text_clipped({ card.left + 54, card.top + 18, card.right - 12, card.top + 42 },
+                          titles[i], gui_.theme.text, gui_.font_title);
+        gui_.text(card.left + 16, card.top + 58, line1s[i], gui_.theme.dim, gui_.font_small);
+        gui_.text(card.left + 16, card.top + 76, line2s[i], gui_.theme.dim, gui_.font_small);
+        gui_.fill({ card.left + 16, card.top + 100, card.right - 16, card.top + 101 },
+                  gui_.theme.border);
+    }
+
+    auto draw_pill = [&](int x, int y0, const std::wstring& text, bool ready) {
+        SIZE ps = gui_.text_size(text, gui_.font_small);
+        int pw = ps.cx + 18;
+        RECT pill{ x, y0, x + pw, y0 + 22 };
+        gui_.round_rect(pill, ready ? gui_.theme.status_done : gui_.theme.warn_bg,
+                        CLR_INVALID, 11);
+        gui_.text_centered_clipped(pill, text, ready ? gui_.theme.ok : gui_.theme.warn_text,
+                                   gui_.font_small);
+        return pw;
+    };
+    auto draw_right_pill = [&](RECT card, int y0, const std::wstring& text, bool ready) {
+        SIZE ps = gui_.text_size(text, gui_.font_small);
+        int pw = ps.cx + 18;
+        draw_pill(card.right - 16 - pw, y0, text, ready);
+    };
+
+    // 第 1 步：直接创建执行器
+    {
+        RECT card = cards[0];
+        int x0 = card.left + 16, xr = card.right - 16;
+        gui_.text(x0, card.top + 114, L"立即开始", gui_.theme.dim, gui_.font_small);
+        draw_pill(x0, card.top + 136, L"尚未创建", false);
+        RECT btn{ x0, card.top + 172, xr, card.top + 216 };
+        if (gui_.button("welcome-create", btn, L"＋ 创建第一个执行器", 1)) {
+            show_new_exec_ = true;
+            new_label_.clear();
+        }
+        gui_.text_centered_clipped({ x0, card.top + 222, xr, card.top + 240 },
+                                   L"选择游戏类型和名称即可", gui_.theme.faint, gui_.font_small);
+        RECT box{ x0, card.top + 262, xr, card.top + 356 };
+        gui_.round_rect(box, gui_.theme.row_alt, CLR_INVALID, 8);
+        gui_.text(box.left + 12, box.top + 10, L"支持的游戏类型", gui_.theme.dim, gui_.font_small);
+        const wchar_t* games[3] = { L"明日方舟 · MAA", L"终末地 · MaaEnd", L"星穹铁道 · SRC" };
+        int gy = box.top + 32;
+        for (int i = 0; i < 3; ++i) {
+            gui_.round_rect({ box.left + 12, gy + 5, box.left + 18, gy + 11 },
+                            gui_.theme.primary, gui_.theme.primary, 3);
+            gui_.text(box.left + 26, gy, games[i], gui_.theme.text, gui_.font_small);
+            gy += 18;
+        }
+    }
+
+    // 第 2 步：核心和模拟器的入口都放在这一步里
+    {
+        RECT card = cards[1];
+        int x0 = card.left + 16, xr = card.right - 16;
+        gui_.text(x0, card.top + 114, L"环境准备", gui_.theme.dim, gui_.font_small);
+        auto env_block = [&](int y0, const wchar_t* title, const std::wstring& pill,
+                             bool ready, const std::wstring& desc,
+                             const std::wstring& btn_label, const char* btn_id,
+                             bool open_download, bool open_emulator) {
+            gui_.text(x0, y0, title, gui_.theme.text, gui_.font_bold);
+            draw_right_pill(card, y0 - 3, pill, ready);
+            gui_.text_clipped({ x0, y0 + 20, xr, y0 + 38 }, desc,
+                              gui_.theme.dim, gui_.font_small);
+            RECT b{ x0, y0 + 44, xr, y0 + 80 };
+            if (gui_.button(btn_id, b, btn_label, 0)) {
+                if (open_download) show_core_download_ = true;
+                else if (open_emulator) open_emulator_config();
+            }
+        };
+        env_block(card.top + 136, L"自动化核心",
+                  core_n == 0 ? L"未安装" : (L"已安装 " + std::to_wstring(core_n) + L" 个"),
+                  core_n > 0,
+                  core_n == 0 ? L"尚未安装，创建前请先下载一个核心"
+                              : L"核心已就绪，会自动匹配游戏类型",
+                  core_n == 0 ? L"去下载核心" : L"管理核心", "welcome-core",
+                  core_n == 0, false);
+        env_block(card.top + 236, L"模拟设备",
+                  emu_n == 0 ? L"未配置" : (L"已配置 " + std::to_wstring(emu_n) + L" 个"),
+                  emu_n > 0,
+                  emu_n == 0 ? L"还没有模拟器，可先创建托管实例"
+                             : L"模拟器已就绪，可绑定给执行器",
+                  emu_n == 0 ? L"去配置模拟器" : L"管理模拟器", "welcome-emu",
+                  false, true);
+        gui_.text_centered_clipped({ x0, card.top + 332, xr, card.top + 350 },
+                                   L"核心和模拟器可稍后调整", gui_.theme.faint, gui_.font_small);
+    }
+
+    // 第 3 步：任务与定时计划的说明和入口
+    {
+        RECT card = cards[2];
+        int x0 = card.left + 16, xr = card.right - 16;
+        gui_.text(x0, card.top + 114, L"任务与计划", gui_.theme.dim, gui_.font_small);
+        gui_.text(x0, card.top + 136, L"创建执行器后可以：", gui_.theme.text, gui_.font_bold);
+        const wchar_t* perks[3] = {
+            L"自由组合每日任务，一键执行",
+            L"按星期与时间自动触发",
+            L"完成后退出游戏或自动休眠",
+        };
+        int py = card.top + 168;
+        for (int i = 0; i < 3; ++i) {
+            gui_.round_rect({ x0, py + 5, x0 + 6, py + 11 },
+                            gui_.theme.primary, gui_.theme.primary, 3);
+            gui_.text(x0 + 14, py, perks[i], gui_.theme.dim, gui_.font_small);
+            py += 26;
+        }
+        RECT btn{ x0, card.top + 266, xr, card.top + 302 };
+        if (gui_.button("welcome-schedules", btn, L"查看定时计划", 0)) page_ = "schedules";
+        gui_.text_centered_clipped({ x0, card.top + 312, xr, card.top + 330 },
+                                   L"创建执行器后再来编排任务", gui_.theme.faint, gui_.font_small);
+    }
+
+    gui_.text(left, y + card_h + 14, L"创建后可随时在左侧调整核心、模拟器和定时计划。",
+              gui_.theme.faint, gui_.font_small);
+}
+
+
 void AutoHubWindow::page_executor(RECT content) {
     mj::Value ex;
     if (!find_executor(selected_exec_, ex)) {
+        if (hub_->executors().empty()) {
+            page_welcome(content);
+            return;
+        }
         gui_.text(content.left + 24, content.top + 40,
                   L"左侧「执行器」里选择一个实例，或点「＋ 新建执行器」创建。",
                   gui_.theme.dim, gui_.font);
@@ -4175,7 +4341,7 @@ void AutoHubWindow::page_executors(RECT content) {
         post_action([this, kind, label] {
             std::string id = hub_->create_executor(kind, label, "");
             if (id.empty()) {
-                set_notice("创建失败：没有可用核心，请先在「核心管理」中登记或拉取");
+                set_notice("创建失败：没有可用核心，请先在「核心管理」中登记或下载核心");
                 return;
             }
             hub_->ensure_worker(id);
@@ -8532,8 +8698,170 @@ void AutoHubWindow::draw_batch_edit_schedule_overlay() {
     }
 }
 
+void AutoHubWindow::draw_core_download_overlay() {
+    if (!show_core_download_) return;
+    RECT cl = logical_client_rect();
+    gui_.scrim(cl);
+
+    const int W = 760, H = 520;
+    const int cx = (cl.left + cl.right) / 2;
+    const int cy = (cl.top + cl.bottom) / 2;
+    RECT card{ cx - W / 2, cy - H / 2, cx + W / 2, cy + H / 2 };
+    gui_.round_rect(card, gui_.theme.panel, gui_.theme.border, 10);
+
+    gui_.text(card.left + 24, card.top + 14, L"下载核心", gui_.theme.text, gui_.font_hero);
+    gui_.text(card.left + 24, card.top + 50, L"选择需要的游戏核心，下载完成后自动安装。",
+              gui_.theme.dim, gui_.font_small);
+    {
+        const std::wstring tip = L"来源：GitHub 官方发行版";
+        SIZE ts = gui_.text_size(tip, gui_.font_small);
+        gui_.text(card.right - 24 - ts.cx, card.top + 52, tip, gui_.theme.faint, gui_.font_small);
+    }
+    if (gui_.button("cdl-close", { card.right - 88, card.top + 16, card.right - 16, card.top + 42 },
+                    L"关闭", 0)) {
+        show_core_download_ = false;
+        return;
+    }
+    if (input_.vk == VK_ESCAPE) {
+        show_core_download_ = false;
+        return;
+    }
+
+    mj::Value snap = snapshot_fields({ "cores" });
+    std::vector<mj::Value> cores;
+    if (auto* c = snap.find("cores"); c && c->is_array()) cores = c->items();
+    auto find_core = [&](const char* kind) {
+        mj::Value empty;
+        for (auto& c : cores) {
+            if (c.get_str("kind", "") == kind) return c;
+        }
+        return empty;
+    };
+    std::map<std::string, UpdateInfo> upds;
+    {
+        std::lock_guard<std::mutex> lk(upd_mtx_);
+        upds = update_infos_;
+    }
+
+    const int in_left = card.left + 24;
+    const int in_right = card.right - 24;
+    int cards_y = card.top + 78;
+    const int dp = dl_progress_.load();
+    if (dp >= 0) {
+        RECT prog{ in_left, card.top + 68, in_right, card.top + 102 };
+        gui_.round_rect(prog, gui_.theme.card_bg, gui_.theme.border, 4);
+        std::string stage;
+        { std::lock_guard<std::mutex> lk(msg_mtx_); stage = dl_stage_; }
+        const bool measured = dp > 0 && dp < 100;
+        std::wstring line = gui::widen(stage) + (measured ? L"  " + std::to_wstring(dp) + L"%" : L"…");
+        gui_.text_clipped({ prog.left + 12, prog.top + 4, prog.right - 12, prog.top + 27 },
+                          line, gui_.theme.primary, gui_.font_small);
+        const int width = prog.right - prog.left - 24;
+        if (width > 8) {
+            const int span = measured ? width * dp / 100 + 1 : width / 4;
+            const int x = prog.left + 12 + (measured ? 0 : int(GetTickCount64() / 4 % (width - span)));
+            gui_.round_rect({ x, prog.top + 27, x + span, prog.top + 31 },
+                            gui_.theme.primary, gui_.theme.primary, 1);
+        }
+        cards_y = prog.bottom + 10;
+    } else {
+        std::string notice;
+        { std::lock_guard<std::mutex> lk(msg_mtx_); notice = core_msg_; }
+        if (!notice.empty()) {
+            gui_.text_clipped({ in_left, card.top + 70, in_right, card.top + 88 },
+                              gui::widen(notice),
+                              notice.find("失败") != std::string::npos ? gui_.theme.err : gui_.theme.ok,
+                              gui_.font_small);
+            cards_y = card.top + 96;
+        }
+    }
+
+    struct CoreDef {
+        const char* kind;
+        const wchar_t* title;
+        const wchar_t* desc;
+    };
+    const CoreDef defs[3] = {
+        { "maa", L"MAA Core · 明日方舟", L"明日方舟自动化核心，支持日常、基建与肉鸽任务。" },
+        { "maaend", L"MaaEnd Core · 终末地", L"终末地自动化核心，支持全套日常与活动任务。" },
+        { "src", L"StarRailCopilot · 星穹铁道", L"星穹铁道自动化核心，支持每日、周常与模拟宇宙。" },
+    };
+    const int card_h = 116;
+    const int gap = 10;
+    const bool busy = dl_progress_.load() >= 0;
+    for (int i = 0; i < 3; ++i) {
+        RECT r{ in_left, cards_y + i * (card_h + gap), in_right, cards_y + i * (card_h + gap) + card_h };
+        gui_.round_rect(r, gui_.theme.card_bg, gui_.theme.border, 8);
+        const int mid = (r.top + r.bottom) / 2;
+
+        mj::Value c = find_core(defs[i].kind);
+        const bool has_core = c.is_object() && !c.get_str("id", "").empty();
+        std::string ver = has_core ? c.get_str("version", "") : "";
+        if (ver.empty() && has_core) ver = c.get_str("core_ver", "");
+        const int tx = r.left + 24;
+        gui_.text_clipped({ tx, r.top + 16, r.right - 170, r.top + 38 },
+                          defs[i].title, gui_.theme.text, gui_.font_title);
+        gui_.text_clipped({ tx, r.top + 40, r.right - 170, r.top + 58 },
+                          defs[i].desc, gui_.theme.dim, gui_.font_small);
+
+        std::wstring pill = has_core
+            ? (ver.empty() ? std::wstring(L"已安装") : (L"已安装 " + gui::widen(ver)))
+            : std::wstring(L"未安装");
+        SIZE ps = gui_.text_size(pill, gui_.font_small);
+        int pw = ps.cx + 18;
+        RECT pill_r{ tx, r.top + 70, tx + pw, r.top + 92 };
+        gui_.round_rect(pill_r, has_core ? gui_.theme.status_done : gui_.theme.warn_bg,
+                        CLR_INVALID, 11);
+        gui_.text_centered_clipped(pill_r, pill,
+                                   has_core ? gui_.theme.ok : gui_.theme.warn_text,
+                                   gui_.font_small);
+
+        UpdateInfo ui = upds.count(defs[i].kind) ? upds[defs[i].kind] : UpdateInfo{};
+        std::wstring meta;
+        COLORREF meta_col = gui_.theme.dim;
+        if (!ui.error.empty()) {
+            meta = L"检查失败：" + gui::widen(ui.error);
+            meta_col = gui_.theme.err;
+        } else if (ui.ok) {
+            if (ui.has_update) {
+                meta = L"发现新版本 " + gui::widen(ui.latest);
+                meta_col = gui_.theme.ok;
+            } else if (has_core) {
+                meta = L"已是最新版本";
+            } else {
+                meta = L"最新版本 " + gui::widen(ui.latest);
+            }
+        } else {
+            meta = has_core ? L"点击右侧按钮检查更新" : L"点击右侧按钮下载并安装";
+        }
+        gui_.text_clipped({ pill_r.right + 10, r.top + 72, r.right - 168, r.top + 90 },
+                          meta, meta_col, gui_.font_small);
+
+        RECT btn{ r.right - 152, mid - 16, r.right - 16, mid + 16 };
+        if (gui_.button((std::string("cdl-dl-") + defs[i].kind).c_str(), btn,
+                        has_core ? L"检查并更新" : L"下载核心", has_core ? 0 : 1, !busy)) {
+            std::string k = defs[i].kind;
+            post_action([this, k] { action_auto_update(k); }, has_core ? "更新核心" : "下载核心");
+        }
+    }
+
+    gui_.text(in_left, card.bottom - 28,
+              L"下载完成后会自动安装并设为默认核心，已创建的执行器会同步使用。",
+              gui_.theme.faint, gui_.font_small);
+}
+
+
 void AutoHubWindow::page_cores(RECT content) {
     mj::Value snap = snapshot_fields({ "cores", "executors" });
+    std::vector<mj::Value> cores;
+    if (auto* c = snap.find("cores"); c && c->is_array()) cores = c->items();
+    mj::Value maa_core, end_core, src_core;
+    for (auto& c : cores) {
+        std::string k = c.get_str("kind", "");
+        if (k == "maa") maa_core = c;
+        else if (k == "maaend") end_core = c;
+        else if (k == "src") src_core = c;
+    }
     RECT bar{ content.left, content.top, content.right, content.top + 84 };
     gui_.panel(bar);
     int bx = bar.left + 14;
@@ -8542,18 +8870,18 @@ void AutoHubWindow::page_cores(RECT content) {
     }
     bx += 126;
     if (gui_.button("core-pull-maa", { bx, bar.top + 8, bx + 168, bar.top + 32 },
-                    L"⬇ 更新 MAA Core", 1, dl_progress_.load() < 0)) {
-        post_action([this] { action_auto_update("maa"); }, "更新 MAA Core");
+                    (maa_core.get_str("id", "").empty() ? L"⬇ 下载核心 · MAA" : L"⬇ 更新核心 · MAA"), 1, dl_progress_.load() < 0)) {
+        post_action([this] { action_auto_update("maa"); }, maa_core.get_str("id", "").empty() ? "下载核心" : "更新核心");
     }
     bx += 178;
     if (gui_.button("core-pull-end", { bx, bar.top + 8, bx + 178, bar.top + 32 },
-                    L"⬇ 更新 MaaEnd Core", 1, dl_progress_.load() < 0)) {
-        post_action([this] { action_auto_update("maaend"); }, "更新 MaaEnd Core");
+                    (end_core.get_str("id", "").empty() ? L"⬇ 下载核心 · MaaEnd" : L"⬇ 更新核心 · MaaEnd"), 1, dl_progress_.load() < 0)) {
+        post_action([this] { action_auto_update("maaend"); }, end_core.get_str("id", "").empty() ? "下载核心" : "更新核心");
     }
     bx += 188;
     if (gui_.button("core-pull-src", { bx, bar.top + 8, bx + 168, bar.top + 32 },
-                    L"⬇ 更新 SRC Core", 1, dl_progress_.load() < 0)) {
-        post_action([this] { action_auto_update("src"); }, "更新 SRC Core");
+                    (src_core.get_str("id", "").empty() ? L"⬇ 下载核心 · SRC" : L"⬇ 更新核心 · SRC"), 1, dl_progress_.load() < 0)) {
+        post_action([this] { action_auto_update("src"); }, src_core.get_str("id", "").empty() ? "下载核心" : "更新核心");
     }
     std::string notice;
     { std::lock_guard<std::mutex> lk(msg_mtx_); notice = core_msg_; }
@@ -8588,8 +8916,15 @@ void AutoHubWindow::page_cores(RECT content) {
         gui_.round_rect(prog, gui_.theme.card_bg, gui_.theme.border, 4);
         std::string stage;
         { std::lock_guard<std::mutex> lk(msg_mtx_); stage = dl_stage_; }
-        std::wstring line = L"正在处理：" + gui::widen(stage) + L"  " + std::to_wstring(dp) + L"%";
-        gui_.text(prog.left + 14, prog.top + 7, line.c_str(), gui_.theme.primary, gui_.font);
+        const bool measured = dp > 0 && dp < 100;
+        std::wstring line = gui::widen(stage) + (measured ? L"  " + std::to_wstring(dp) + L"%" : L"…");
+        gui_.text_clipped({prog.left+14,y+4,prog.right-14,y+27},line,gui_.theme.primary,gui_.font_small);
+        int width = prog.right - prog.left - 28;
+        if (width > 8) {
+            int span = measured ? width * dp / 100 + 1 : width / 4;
+            int x = prog.left + 14 + (measured ? 0 : int(GetTickCount64() / 4 % (width - span)));
+            gui_.round_rect({x,y+27,x+span,y+31},gui_.theme.primary,gui_.theme.primary,1);
+        }
         y = prog.bottom + 10;
     }
 
@@ -8597,16 +8932,6 @@ void AutoHubWindow::page_cores(RECT content) {
     {
         std::lock_guard<std::mutex> lk(upd_mtx_);
         upds = update_infos_;
-    }
-
-    std::vector<mj::Value> cores;
-    if (auto* c = snap.find("cores"); c && c->is_array()) cores = c->items();
-    mj::Value maa_core, end_core, src_core;
-    for (auto& c : cores) {
-        std::string k = c.get_str("kind", "");
-        if (k == "maa") maa_core = c;
-        else if (k == "maaend") end_core = c;
-        else if (k == "src") src_core = c;
     }
 
     int maa_exec_cnt = 0, end_exec_cnt = 0, src_exec_cnt = 0;
@@ -8725,7 +9050,7 @@ void AutoHubWindow::page_cores(RECT content) {
 
         int ly = card.top + 42;
         if (!has_core) {
-            gui_.text(card.left + 14, ly, L"尚未安装此核心 — 请点击上方按钮更新或导入", gui_.theme.warn, gui_.font);
+            gui_.text(card.left + 14, ly, L"尚未安装此核心 — 请点击上方「下载核心」或导入", gui_.theme.warn, gui_.font);
         } else {
             if (std::string(kind_str) == "maaend") {
                 std::wstring vline = L"发行包版本: " + gui::widen(ver.empty() ? "-" : ver);
@@ -8768,9 +9093,9 @@ void AutoHubWindow::page_cores(RECT content) {
             if (ui.ok && ui.has_update && !ui.download_url.empty()) {
                 std::string pb_id = std::string("core-pull-one-") + kind_str;
                 RECT pb{ card.right - 124, ly - 3, card.right - 14, ly + 21 };
-                if (gui_.button(pb_id.c_str(), pb, L"⬇ 下载并更新", 1, dl_progress_.load() < 0)) {
+                if (gui_.button(pb_id.c_str(), pb, has_core ? L"⬇ 更新核心" : L"⬇ 下载核心", 1, dl_progress_.load() < 0)) {
                     std::string k = kind_str;
-                    post_action([this, k] { action_auto_update(k); }, "更新核心");
+                    post_action([this, k] { action_auto_update(k); }, has_core ? "更新核心" : "下载核心");
                 }
             }
             ly += 24;
@@ -8847,7 +9172,7 @@ void AutoHubWindow::page_cores(RECT content) {
         int ly = card.top + 42;
         if (!has_core) {
             gui_.text_clipped({ card.left + 14, ly, card.right - 14, ly + 20 },
-                              L"尚未导入 StarRailCopilot 完整包（可直接在线更新，或导入含 toolkit/python.exe 的目录）",
+                              L"尚未导入 StarRailCopilot 完整包（可直接在线下载，或导入含 toolkit/python.exe 的目录）",
                               gui_.theme.warn, gui_.font_small);
         } else {
             gui_.text(card.left + 14, ly, L"StarRailCopilot 版本: " + gui::widen(ver.empty() ? "-" : ver),
@@ -8880,8 +9205,8 @@ void AutoHubWindow::page_cores(RECT content) {
         gui_.text_clipped({ card.left + 14, ly, umax_r, ly + 20 }, uline, ucol, gui_.font_small);
         if (ui.ok && ui.has_update && !ui.download_url.empty()) {
             RECT pb{ card.right - 124, ly - 3, card.right - 14, ly + 21 };
-            if (gui_.button("core-pull-one-src", pb, L"⬇ 下载并更新", 1, dl_progress_.load() < 0)) {
-                post_action([this] { action_auto_update("src"); }, "更新核心");
+            if (gui_.button("core-pull-one-src", pb, has_core ? L"⬇ 更新核心" : L"⬇ 下载核心", 1, dl_progress_.load() < 0)) {
+                post_action([this] { action_auto_update("src"); }, has_core ? "更新核心" : "下载核心");
             }
         }
         ly += 24;
@@ -8916,6 +9241,252 @@ void AutoHubWindow::page_cores(RECT content) {
 }
 
 // ================================================================ 模拟器工厂页
+void AutoHubWindow::draw_emulator_config_overlay() {
+    if (!show_emulator_config_) return;
+    // 新建/删除确认弹窗在配置窗口之上：让出画面，返回后继续显示配置窗口。
+    if (show_new_emu_ || !emu_confirm_del_.empty()) return;
+    RECT cl = logical_client_rect();
+    gui_.scrim(cl);
+
+    mj::Value snap = snapshot_fields({ "emulator_runtime", "emulators" });
+    bool runtime_ready = false, template_ready = false;
+    if (const auto* rt = snap.find("emulator_runtime"); rt && rt->is_object()) {
+        runtime_ready = rt->get_bool("adb_ready", false) && rt->get_bool("core_ready", false);
+        template_ready = rt->get_bool("template_ready", false);
+    }
+    if (debug_emu_config_ready_) { runtime_ready = true; template_ready = true; }
+    const bool create_ready = runtime_ready && template_ready;
+
+    const int W = 880, H = create_ready ? 560 : 388;
+    const int cx = (cl.left + cl.right) / 2;
+    const int cy = (cl.top + cl.bottom) / 2;
+    RECT card{ cx - W / 2, cy - H / 2, cx + W / 2, cy + H / 2 };
+    gui_.round_rect(card, gui_.theme.panel, gui_.theme.border, 10);
+
+    gui_.text(card.left + 24, card.top + 14, L"配置模拟器", gui_.theme.text, gui_.font_hero);
+    gui_.text(card.left + 24, card.top + 48, L"按顺序完成：先准备运行资源，再创建模拟器实例。",
+              gui_.theme.dim, gui_.font_small);
+    if (gui_.button("emucfg-close", { card.right - 88, card.top + 16, card.right - 16, card.top + 42 },
+                    L"关闭", 0) || input_.vk == VK_ESCAPE) {
+        show_emulator_config_ = false;
+        gui_.clear_focus();
+        return;
+    }
+
+    std::string notice, pending, running_now;
+    {
+        std::lock_guard<std::mutex> lk(msg_mtx_);
+        notice = emu_msg_;
+        pending = emu_management_pending_;
+        running_now = action_now_;
+    }
+    const bool management_idle = pending.empty();
+    const bool deploy_busy = pending.find("部署") != std::string::npos
+                          || running_now == "部署 MuMu 核心";
+    const bool create_busy = pending.find("新实例") != std::string::npos
+                          || running_now == "新建模拟器";
+    const bool notice_step1 = !notice.empty() && (!create_ready
+        || notice.find("部署") != std::string::npos
+        || notice.find("模板") != std::string::npos
+        || notice.find("核心") != std::string::npos);
+
+    int emu_n = 0;
+    if (auto* arr = snap.find("emulators"); arr && arr->is_array()) {
+        for (auto& em : arr->items()) {
+            if (em.get_bool("is_base", false) || em.get_bool("frozen", false)) continue;
+            ++emu_n;
+        }
+    }
+
+    auto pill_width = [&](const std::wstring& t) {
+        return (int)gui_.text_size(t, gui_.font_small).cx + 18;
+    };
+    auto draw_pill = [&](int x, int y, const std::wstring& t, COLORREF bg, COLORREF fg) {
+        int pw = pill_width(t);
+        RECT p{ x, y, x + pw, y + 22 };
+        gui_.round_rect(p, bg, CLR_INVALID, 11);
+        gui_.text_centered_clipped(p, t, fg, gui_.font_small);
+    };
+
+    const int inner_l = card.left + 24;
+    const int inner_r = card.right - 24;
+
+    // 第 1 步：拉取并构建运行资源
+    RECT s1{ inner_l, card.top + 74, inner_r, card.top + 74 + 112 };
+    gui_.round_rect(s1, gui_.theme.card_bg, create_ready ? gui_.theme.border : gui_.theme.primary, 8);
+    RECT c1{ s1.left + 18, s1.top + 16, s1.left + 50, s1.top + 48 };
+    gui_.round_rect(c1, create_ready ? gui_.theme.status_done : gui_.theme.primary_light,
+                    create_ready ? gui_.theme.ok : gui_.theme.primary, 16);
+    gui_.text_centered_clipped(c1, L"1", create_ready ? gui_.theme.ok : gui_.theme.accent_text,
+                               gui_.font_bold);
+    gui_.text(s1.left + 62, s1.top + 14, L"拉取并构建资源", gui_.theme.text, gui_.font_title);
+    std::wstring s1desc;
+    COLORREF s1col = gui_.theme.dim;
+    if (deploy_busy) {
+        s1desc = !running_now.empty() ? (L"正在处理：" + gui::widen(running_now)) : gui::widen(pending);
+        s1col = gui_.theme.primary;
+    } else if (create_ready) {
+        s1desc = L"运行环境和模板已就绪，可以进入下一步。";
+    } else if (runtime_ready) {
+        s1desc = L"运行环境已就绪，还需要准备干净的模板资源。";
+    } else {
+        s1desc = L"准备工作尚未完成，请先拉取并构建运行资源。";
+    }
+    gui_.text_clipped({ s1.left + 62, s1.top + 40, s1.right - 190, s1.top + 58 },
+                      s1desc, s1col, gui_.font_small);
+    if (notice_step1) {
+        gui_.text_clipped({ s1.left + 62, s1.top + 66, s1.right - 190, s1.top + 84 },
+                          gui::widen(notice),
+                          notice.find("失败") != std::string::npos ? gui_.theme.err : gui_.theme.ok,
+                          gui_.font_small);
+    }
+    if (create_ready) {
+        std::wstring ok_txt = L"已完成";
+        int pw = pill_width(ok_txt);
+        draw_pill(s1.right - 18 - pw, s1.top + 18, ok_txt, gui_.theme.status_done, gui_.theme.ok);
+    } else if (gui_.button("emucfg-deploy",
+                           { s1.right - 18 - 148, s1.top + 18, s1.right - 18, s1.top + 50 },
+                           deploy_busy ? L"正在构建…" : L"拉取并构建资源", 1, management_idle)) {
+        queue_emu_management(false);
+    }
+
+    // 第 2 步：创建模拟器实例（第 1 步完成后自动展开表单）
+    RECT s2{ inner_l, s1.bottom + 12, inner_r, card.bottom - 54 };
+    gui_.round_rect(s2, gui_.theme.card_bg, create_ready ? gui_.theme.primary : gui_.theme.border, 8);
+    RECT c2{ s2.left + 18, s2.top + 16, s2.left + 50, s2.top + 48 };
+    gui_.round_rect(c2, create_ready ? gui_.theme.primary_light : gui_.theme.row_alt,
+                    create_ready ? gui_.theme.primary : gui_.theme.border, 16);
+    gui_.text_centered_clipped(c2, L"2", create_ready ? gui_.theme.accent_text : gui_.theme.faint,
+                               gui_.font_bold);
+    gui_.text(s2.left + 62, s2.top + 14, L"创建模拟器实例", gui_.theme.text, gui_.font_title);
+    {
+        std::wstring st = create_ready ? L"可创建" : L"等待上一步";
+        int pw = pill_width(st);
+        draw_pill(s2.right - 18 - pw, s2.top + 18, st,
+                  create_ready ? gui_.theme.status_done : gui_.theme.warn_bg,
+                  create_ready ? gui_.theme.ok : gui_.theme.warn_text);
+    }
+
+    if (!create_ready) {
+        gui_.text(s2.left + 62, s2.top + 56, L"完成第 1 步后，即可在这里配置并创建模拟器实例。",
+                  gui_.theme.dim, gui_.font);
+        gui_.text_clipped({ s2.left + 62, s2.top + 84, s2.right - 24, s2.top + 102 },
+                          L"资源就绪后会自动展开创建表单。", gui_.theme.faint, gui_.font_small);
+    } else {
+        const int lx = s2.left + 62;
+        const int fx = s2.left + 142;
+        gui_.text(lx, s2.top + 52, L"游戏预设", gui_.theme.dim, gui_.font_small);
+        int game = gui_.option_strip("emucfg-game",
+                                     { fx, s2.top + 46, fx + 300, s2.top + 72 },
+                                     { L"终末地", L"明日方舟", L"星穹铁道" }, new_emu_game_);
+        if (game >= 0) new_emu_game_ = game;
+        const char* key = new_emu_game_ == 0 ? "endfield"
+                         : (new_emu_game_ == 1 ? "arknights" : "starrail");
+        const auto* preset = EmulatorManager::find_game_preset(key);
+        const std::string prefix = preset ? preset->label : std::string("Emulator");
+        std::set<std::string> names;
+        bool has_base = false;
+        if (auto* arr = snap.find("emulators"); arr && arr->is_array()) {
+            for (auto& entry : arr->items()) {
+                names.insert(entry.get_str("name", ""));
+                if (entry.get_bool("is_base", false) && entry.get_bool("frozen", false) &&
+                    entry.get_str("game", "") == key) has_base = true;
+            }
+        }
+        int suffix = 1;
+        while (names.count(prefix + "-" + std::to_string(suffix))) ++suffix;
+        const std::string suggested = prefix + "-" + std::to_string(suffix);
+        const std::wstring hint = L"留空使用 " + gui::widen(suggested);
+
+        gui_.text(lx, s2.top + 94, L"实例名称", gui_.theme.dim, gui_.font_small);
+        gui_.text_input("emucfg-name", { fx, s2.top + 88, fx + 300, s2.top + 114 },
+                        new_emu_name_, hint.c_str());
+        if (preset) {
+            gui_.text(fx + 316, s2.top + 94,
+                      L"分辨率 " + std::to_wstring(preset->width) + L" × " +
+                      std::to_wstring(preset->height),
+                      gui_.theme.dim, gui_.font_small);
+        }
+
+        std::vector<int> cpu_vals{ 2, 4, 6, 8, 12, 16 };
+        int cpu_idx = -1;
+        for (size_t i = 0; i < cpu_vals.size(); ++i) if (cpu_vals[i] == new_emu_cpu_) cpu_idx = (int)i;
+        if (cpu_idx < 0) { cpu_idx = (int)cpu_vals.size(); cpu_vals.push_back(new_emu_cpu_); }
+        std::vector<std::wstring> cpu_opts;
+        for (int v : cpu_vals) cpu_opts.push_back(std::to_wstring(v) + L" 核");
+        std::vector<int> ram_vals{ 2048, 4096, 5120, 6144, 8192, 12288, 16384 };
+        int ram_idx = -1;
+        for (size_t i = 0; i < ram_vals.size(); ++i) if (ram_vals[i] == new_emu_ram_mb_) ram_idx = (int)i;
+        if (ram_idx < 0) { ram_idx = (int)ram_vals.size(); ram_vals.push_back(new_emu_ram_mb_); }
+        auto fmt_ram = [](int mb) -> std::wstring {
+            return mb % 1024 == 0 ? (std::to_wstring(mb / 1024) + L" GB")
+                                  : (std::to_wstring(mb) + L" MB");
+        };
+        std::vector<std::wstring> ram_opts;
+        for (int v : ram_vals) ram_opts.push_back(fmt_ram(v));
+
+        gui_.text(lx, s2.top + 132, L"性能分配", gui_.theme.dim, gui_.font_small);
+        const int csel = gui_.combo("emucfg-cpu",
+                                    { fx, s2.top + 122, fx + 104, s2.top + 146 },
+                                    cpu_opts, cpu_idx);
+        if (csel >= 0 && csel < (int)cpu_vals.size()) new_emu_cpu_ = cpu_vals[(size_t)csel];
+        gui_.text(fx + 116, s2.top + 132, L"内存", gui_.theme.dim, gui_.font_small);
+        const int rsel = gui_.combo("emucfg-ram",
+                                    { fx + 160, s2.top + 122, fx + 264, s2.top + 146 },
+                                    ram_opts, ram_idx);
+        if (rsel >= 0 && rsel < (int)ram_vals.size()) new_emu_ram_mb_ = ram_vals[(size_t)rsel];
+        gui_.text_clipped({ fx + 280, s2.top + 132, s2.right - 24, s2.top + 146 },
+                          L"创建时写入配置，启动后生效", gui_.theme.faint, gui_.font_small);
+
+        gui_.text_clipped({ lx, s2.top + 166, s2.right - 24, s2.top + 184 },
+                          has_base ? L"基于已冻结的基础镜像克隆（独立副本，请自行安装/登录游戏）。"
+                                   : L"创建纯净的独立 Android 实例，不含游戏，请自行安装。",
+                          gui_.theme.text, gui_.font_small);
+        gui_.text_clipped({ lx, s2.top + 188, s2.right - 24, s2.top + 206 },
+                          L"创建后不自动绑定执行器，可在模拟器页继续配置 GPU、性能与绑定。",
+                          gui_.theme.dim, gui_.font_small);
+
+        if (create_busy) {
+            std::wstring bl = !running_now.empty() ? (L"正在处理：" + gui::widen(running_now))
+                                                   : gui::widen(pending);
+            gui_.text_clipped({ lx, s2.top + 216, s2.right - 24, s2.top + 234 },
+                              bl, gui_.theme.primary, gui_.font_small);
+        } else if (!notice.empty() && !notice_step1) {
+            gui_.text_clipped({ lx, s2.top + 216, s2.right - 24, s2.top + 234 },
+                              gui::widen(notice),
+                              notice.find("失败") != std::string::npos ? gui_.theme.err : gui_.theme.ok,
+                              gui_.font_small);
+        }
+
+        gui_.text_clipped({ lx, s2.bottom - 40, s2.right - 186, s2.bottom - 22 },
+                          L"创建完成后可关闭窗口返回引导页。", gui_.theme.faint, gui_.font_small);
+        RECT create_b{ s2.right - 18 - 150, s2.bottom - 46, s2.right - 18, s2.bottom - 16 };
+        if (gui_.button("emucfg-create", create_b,
+                        create_busy ? L"正在创建…" : L"创建模拟器实例", 1, management_idle)) {
+            queue_emu_management(true, key,
+                                 new_emu_name_.empty() ? suggested : new_emu_name_,
+                                 new_emu_cpu_, new_emu_ram_mb_);
+            gui_.clear_focus();
+        }
+    }
+
+    // 底部：不在这里放迁移；已有实例交回完整模拟器页管理
+    const std::wstring foot = emu_n > 0
+        ? (L"已有 " + std::to_wstring(emu_n) + L" 个模拟器实例，创建新实例不会影响现有实例。")
+        : std::wstring(L"完成后可关闭窗口返回引导页。");
+    gui_.text_clipped({ inner_l, card.bottom - 36, inner_r - (emu_n > 0 ? 136 : 0), card.bottom - 18 },
+                      foot, gui_.theme.faint, gui_.font_small);
+    if (emu_n > 0) {
+        RECT mb{ inner_r - 126, card.bottom - 42, inner_r, card.bottom - 14 };
+        if (gui_.button("emucfg-manage", mb, L"管理已有实例", 0)) {
+            show_emulator_config_ = false;
+            gui_.clear_focus();
+            page_ = "emulators";
+        }
+    }
+}
+
+
 void AutoHubWindow::page_emulators(RECT content) {
     mj::Value snap = snapshot_fields({ "emulator_runtime", "emulators", "executors", "gpu_devices" });
 
@@ -8950,11 +9521,11 @@ void AutoHubWindow::page_emulators(RECT content) {
         }
     }
     if (gui_.button("emu-deploy", { bx + 76, bar.top + 8, bx + 204, bar.top + 32 },
-                    L"自动部署 MuMu 核心", 0, management_idle && !create_ready)) {
+                    L"拉取并构建资源", create_ready ? 0 : 1, management_idle && !create_ready)) {
         queue_emu_management(false);
     }
     if (gui_.button("emu-create", { bx + 212, bar.top + 8, bx + 304, bar.top + 32 },
-                    L"新建实例", 1, management_idle)) {
+                    L"新建实例", create_ready ? 1 : 0, management_idle && create_ready)) {
         open_new_emu();
     }
     bool has_legacy_disks = false;
@@ -8990,9 +9561,9 @@ void AutoHubWindow::page_emulators(RECT content) {
 
     const std::wstring status = !management_idle ? gui::widen(management_pending)
         : !running_now.empty() ? L"正在处理：" + gui::widen(running_now)
-        : create_ready ? L"运行环境和模板已就绪，可以新建实例。"
-        : runtime_ready ? L"现有实例可运行；新建实例需准备干净模板。"
-                        : L"运行环境未就绪；新建时会先尝试部署。";
+        : create_ready ? L"运行资源已就绪，可以新建模拟器实例。"
+        : runtime_ready ? L"运行环境可运行；请先拉取并构建模板资源，再新建实例。"
+                        : L"请先拉取并构建运行资源，完成后即可新建实例。";
     gui_.text_clipped({ bar.left + 14, bar.top + 40, bar.right - 14, bar.top + 58 },
                       status, (!management_idle || !running_now.empty()) ? gui_.theme.primary : gui_.theme.dim,
                       gui_.font_small);
@@ -9005,7 +9576,7 @@ void AutoHubWindow::page_emulators(RECT content) {
     int y = bar.bottom + 12;
 
     RECT panel{ content.left, y, content.right, content.bottom };
-    gui_.panel(panel, L"📱 自托管模拟器实例");
+    gui_.panel(panel, L"自托管模拟器实例");
 
     std::vector<mj::Value> emus;
     if (auto* arr = snap.find("emulators"); arr && arr->is_array()) {
@@ -9025,8 +9596,9 @@ void AutoHubWindow::page_emulators(RECT content) {
                       (int)emus.size() * row_h + 10, scroll_["emus"]);
     int ry = list_top + 4 - (int)scroll_["emus"];
     if (emus.empty()) {
-        gui_.text(panel.left + 18, ry + 10,
-                  L"还没有模拟器实例。点「新建实例」创建独立的 Android 环境。",
+        gui_.text_clipped({ panel.left + 18, ry + 10, panel.right - 18, ry + 32 },
+                  create_ready ? L"还没有模拟器实例。点「新建实例」创建独立的 Android 环境。"
+                               : L"运行资源尚未准备。请先点击上方「拉取并构建资源」，完成后即可新建模拟器实例。",
                   gui_.theme.dim, gui_.font_small);
     }
     const int list_bottom = panel.bottom - 10;   // 与 begin_scroll 的裁剪区一致
@@ -9340,6 +9912,20 @@ void AutoHubWindow::page_emulators(RECT content) {
     gui_.flush_combo_popup();
 }
 
+
+void AutoHubWindow::open_emulator_config() {
+    new_emu_game_ = 0;
+    new_emu_cpu_ = 4;
+    new_emu_ram_mb_ = 5120;
+    new_emu_name_.clear();
+    {
+        std::lock_guard<std::mutex> lk(msg_mtx_);
+        if (emu_management_pending_.empty()) emu_msg_.clear();
+    }
+    gui_.clear_focus();
+    show_emulator_config_ = true;
+    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+}
 
 void AutoHubWindow::open_new_emu() {
     new_emu_game_ = 0;
@@ -11181,6 +11767,7 @@ void AutoHubWindow::backend_loop() {
                     if (ui.ok && ui.has_update) {
                         if (auto_on && st.update_auto_download && !ui.download_url.empty()) {
                             set_notice("发现新版本 " + ui.latest + "，自动下载中…");
+                            struct ProgressReset { std::atomic<int>& p; ~ProgressReset() { p = -1; } } resetProgress{dl_progress_};
                             dl_progress_ = 0;
                             {
                                 std::lock_guard<std::mutex> lk(msg_mtx_);
@@ -11191,11 +11778,12 @@ void AutoHubWindow::backend_loop() {
                                 k, ui.download_url, "", &dl_progress_, &dl_stage_, &st,
                                 ui.latest_tag, /*set_default=*/st.update_auto_install,
                                 ui.asset_sha256, &installed, nullptr, &msg_mtx_, ui.latest);
-                            dl_progress_ = -1;
+
                             if (!id.empty()) {
                                 hub_->cores().reload();
                                 if (st.update_auto_install) {
                                     hub_->ensure_default_executors();
+                                    { std::lock_guard<std::mutex> lk(msg_mtx_); dl_stage_ = "同步执行器"; }
                                     hub_->sync_executors_to_latest_core(k);
                                     std::lock_guard<std::mutex> lk(upd_mtx_);
                                     update_infos_[k].has_update = false;
@@ -11385,7 +11973,7 @@ void AutoHubWindow::action_create_executor() {
     }
     std::string id = hub_->create_executor(kind, label, "");
     if (id.empty()) {
-        set_notice("创建失败：没有可用核心，请先在「核心管理」中登记或拉取");
+        set_notice("创建失败：没有可用核心，请先在「核心管理」中登记或下载核心");
         return;
     }
     selected_exec_ = id;
@@ -11983,6 +12571,9 @@ void AutoHubWindow::action_auto_update(const std::string& kind) {
     const std::string label = kind == "maa" ? "MAA" : (kind == "maaend" ? "MaaEnd" : "SRC");
     CoreInfo c = hub_->cores().default_core(kind);
     AppSettings st = hub_->app_settings();
+    struct ProgressReset { std::atomic<int>& p; ~ProgressReset() { p = -1; } } resetProgress{dl_progress_};
+    { std::lock_guard<std::mutex> lk(msg_mtx_); dl_stage_ = label + " · 检查版本"; }
+    dl_progress_ = 0;
     UpdateInfo ui = CoreManager::check_update(kind, c.version, c.release_tag, &st);
     ui.kind = kind;
     {
@@ -12015,18 +12606,19 @@ void AutoHubWindow::action_auto_update(const std::string& kind) {
     std::string id = CoreManager::pull_core(kind, ui.download_url, "", &dl_progress_, &dl_stage_,
                                             &st, ui.latest_tag, /*set_default=*/true,
                                             ui.asset_sha256, &installed, &unchanged, &msg_mtx_, ui.latest);
-    dl_progress_ = -1;
+
     if (id.empty()) {
         std::string err_stage;
         {
             std::lock_guard<std::mutex> lk(msg_mtx_);
             err_stage = dl_stage_;
         }
-        set_notice("更新失败：" + err_stage);
+        set_notice(std::string(c.id.empty() ? "下载核心失败：" : "更新核心失败：") + err_stage);
         return;
     }
     hub_->cores().reload();
     hub_->ensure_default_executors();
+    { std::lock_guard<std::mutex> lk(msg_mtx_); dl_stage_ = "同步执行器"; }
     hub_->sync_executors_to_latest_core(kind);
     {
         std::lock_guard<std::mutex> lk(upd_mtx_);
@@ -12035,7 +12627,7 @@ void AutoHubWindow::action_auto_update(const std::string& kind) {
     }
     refresh_snapshot();
     set_notice(unchanged ? ("已是最新核心（" + installed + "），已同步执行器")
-                         : ("已更新到 " + installed + "，已复制同步全部执行器"));
+                         : (std::string(c.id.empty() ? "已下载核心 " : "已更新到 ") + installed + "，已复制同步全部执行器"));
 }
 
 // ================================================================ 设置页

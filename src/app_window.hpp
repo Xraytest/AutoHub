@@ -60,6 +60,9 @@ public:
     void debug_apply_end_preset(const std::string& name);
     void debug_open_ctx_menu(const std::string& task);
     void debug_open_new_exec();
+    void debug_open_core_download() { show_core_download_ = true; }
+    void debug_open_emulator_config() { show_emulator_config_ = true; }
+    void debug_force_emulator_config_ready() { debug_emu_config_ready_ = true; }
     void debug_open_new_emu();
     void debug_open_edit_schedule(bool smart_agent);
     void debug_open_sched_detail(const std::string& exec_id = "");
@@ -117,6 +120,7 @@ private:
     void merge_log_history(const mj::Value& events);
     void clear_log_history(const std::string& id, int64_t cleared_ts);
     void poll_wait_and_stop();
+    void page_welcome(RECT content);
     void page_executor(RECT content);
     void draw_add_task_overlay(RECT area, const std::string& id, const std::string& kind,
                                bool busy = false);
@@ -340,9 +344,12 @@ private:
     bool edit_sched_exec_orphan_ = false;    // 打开编辑时原执行器已不存在
     bool edit_sched_exec_touched_ = false;   // 本次编辑中用户重新选过执行器
     void page_executors(RECT content);
+    void draw_core_download_overlay();
+    void draw_emulator_config_overlay();
     void page_cores(RECT content);
     void page_emulators(RECT content);
     void draw_emu_management_overlay(RECT client);
+    void open_emulator_config();
     void open_new_emu();
     bool queue_emu_management(bool create, std::string game = {}, std::string name = {},
                               int cpu_cores = 4, int ram_mb = 5120);
@@ -520,6 +527,9 @@ private:
     std::map<std::string, std::set<std::string>> task_checks_;
     std::map<std::string, std::set<std::string>> task_ui_init_;
     bool show_new_exec_ = false;
+    bool show_core_download_ = false;   // 引导页「去下载核心」弹出式下载窗口
+    bool show_emulator_config_ = false; // 引导页「去配置模拟器」弹出式配置窗口
+    bool debug_emu_config_ready_ = false; // 离屏渲染用：强制展示第二步表单
     int new_kind_ = 0;
     std::string new_label_;
     // 编辑执行器浮层 & 左侧列表右键菜单

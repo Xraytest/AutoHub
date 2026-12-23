@@ -149,6 +149,8 @@ public:
     HFONT font_bold = nullptr;  // 12px 粗体
     HFONT font_small = nullptr; // 11px —— 官方辅助/次级文字
     HFONT font_title = nullptr; // 14px 粗体 —— 官方标题
+    HFONT font_lg = nullptr;    // 16px 粗体 —— 引导页分节标题
+    HFONT font_hero = nullptr;  // 24px 粗体 —— 欢迎页主标题
 
     ~Gui() {
         release_scrim();
@@ -158,6 +160,8 @@ public:
         if (font_bold) { DeleteObject(font_bold); font_bold = nullptr; }
         if (font_small) { DeleteObject(font_small); font_small = nullptr; }
         if (font_title) { DeleteObject(font_title); font_title = nullptr; }
+        if (font_lg) { DeleteObject(font_lg); font_lg = nullptr; }
+        if (font_hero) { DeleteObject(font_hero); font_hero = nullptr; }
     }
 
     void init_fonts() {
@@ -169,6 +173,8 @@ public:
         font_bold = make_font(12, true);
         font_small = make_font(11, false);
         font_title = make_font(14, true);
+        font_lg = make_font(16, true);
+        font_hero = make_font(24, true);
     }
 
     // ------------------------------------------------------------ 帧

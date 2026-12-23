@@ -920,7 +920,7 @@ public:
                 *stage = s;
             }
         };
-        set_stage("准备下载");
+        set_stage("下载核心");
 
         std::string tmp = default_cores_root() + "\\.tmp";
         remove_tree(tmp);

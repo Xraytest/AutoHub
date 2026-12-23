@@ -1217,6 +1217,9 @@ int main() {
     bool show_advanced = false;
     bool show_ctx_menu = false;
     bool show_new_exec = false;
+    bool show_core_download = false;
+    bool show_emulator_config = false;
+    bool emu_config_ready = false;
 bool show_new_emu = false;   // --show-new-emu：离屏渲染「新建自托管模拟器」浮层
 bool show_edit_sched = false; // --show-edit-sched：离屏渲染定时编辑浮层
 bool edit_sched_smart = false; // --smart-sched：配合 --show-edit-sched 选中智能代理
@@ -1249,6 +1252,9 @@ std::string open_preview_id; // --emu-preview <id>：启动后直接打开该实
         else if (a == "--apply-preset" && i + 1 < argc) apply_preset = argv[++i];
         else if (a == "--advanced") show_advanced = true;
         else if (a == "--show-new-exec") show_new_exec = true;
+        else if (a == "--show-core-download") show_core_download = true;
+        else if (a == "--show-emulator-config") show_emulator_config = true;
+        else if (a == "--show-emulator-config-ready") { show_emulator_config = true; emu_config_ready = true; }
         else if (a == "--show-new-emu") show_new_emu = true;
         else if (a == "--show-edit-sched") show_edit_sched = true;
         else if (a == "--smart-sched") edit_sched_smart = true;
@@ -1433,6 +1439,11 @@ std::string open_preview_id; // --emu-preview <id>：启动后直接打开该实
         if (show_preset) win.debug_open_end_preset();
         if (show_ctx_menu) win.debug_open_ctx_menu(ctx_menu_task);
         if (show_new_exec) win.debug_open_new_exec();
+        if (show_core_download) win.debug_open_core_download();
+        if (show_emulator_config) {
+            win.debug_open_emulator_config();
+            if (emu_config_ready) win.debug_force_emulator_config_ready();
+        }
         if (show_new_emu) win.debug_open_new_emu();
         if (show_edit_sched) win.debug_open_edit_schedule(edit_sched_smart);
         if (show_sched_batch) win.debug_open_sched_batch_edit();
