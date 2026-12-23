@@ -61,8 +61,21 @@ public:
     void debug_open_ctx_menu(const std::string& task);
     void debug_open_new_exec();
     void debug_open_core_download() { show_core_download_ = true; }
-    void debug_open_emulator_config() { show_emulator_config_ = true; }
-    void debug_force_emulator_config_ready() { debug_emu_config_ready_ = true; }
+    void debug_open_emulator_config() { open_emulator_config(); }
+    void debug_force_emulator_config_ready() {
+        debug_emu_config_ready_ = true;
+        new_emu_game_ = 0;
+        emu_game_chosen_ = true;
+        debug_emu_base_ready_ = true;
+    }
+    void debug_emulator_config_building() {
+        show_emulator_config_ = true;
+        new_emu_game_ = 2;
+        emu_game_chosen_ = true;
+        debug_emu_base_busy_ = true;
+        debug_emu_base_progress_ = 42;
+        debug_emu_base_stage_ = "下载游戏包";
+    }
     void debug_open_new_emu();
     void debug_open_edit_schedule(bool smart_agent);
     void debug_open_sched_detail(const std::string& exec_id = "");
@@ -351,6 +364,8 @@ private:
     void draw_emu_management_overlay(RECT client);
     void open_emulator_config();
     void open_new_emu();
+    bool start_emu_base_build(const std::string& game);
+    void run_emu_base_build(const std::string& game);
     bool queue_emu_management(bool create, std::string game = {}, std::string name = {},
                               int cpu_cores = 4, int ram_mb = 5120);
     void draw_emu_preview_overlay();
@@ -685,6 +700,16 @@ private:
     std::string emu_confirm_del_;
     std::string emu_confirm_name_;
     double last_emu_refresh_ = 0.0;
+    bool emu_game_chosen_ = false;          // 当前弹窗已选定游戏并触发镜像准备
+    std::atomic<bool> emu_base_busy_{ false };
+    std::atomic<int> emu_base_progress_{ -1 };
+    std::string emu_base_game_;             // msg_mtx_
+    std::string emu_base_stage_;            // msg_mtx_
+    std::string emu_base_error_;            // msg_mtx_
+    bool debug_emu_base_ready_ = false;
+    bool debug_emu_base_busy_ = false;
+    int debug_emu_base_progress_ = -1;
+    std::string debug_emu_base_stage_;
 
     // 模拟器画面预览：关闭只收起预览，模拟器继续在后台运行
     std::string emu_preview_id_;

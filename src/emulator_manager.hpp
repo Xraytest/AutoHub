@@ -30,6 +30,7 @@ struct EmulatorGamePreset {
     std::string key;
     std::string label;
     std::string package;
+    std::string apk_url;
     int width = 1280;
     int height = 720;
 };
@@ -224,12 +225,15 @@ public:
 
     static const EmulatorGamePreset* find_game_preset(const std::string& key) {
         static const EmulatorGamePreset presets[] = {
-            { "arknights", "明日方舟", "com.hypergryph.arknights", 1080, 1920 },
+            { "arknights", "明日方舟", "com.hypergryph.arknights",
+              "https://ak.hypergryph.com/downloads/android_lastest", 1080, 1920 },
             // 终末地与 MaaEndCore 的 PC/ADB 任务模板基准 1280x720 保持一致；
             // 1920x1080 下 Android 游戏 UI 相对模板缩放到 0.91，模板匹配会静默失败。
-            { "endfield", "终末地", "com.hypergryph.endfield", 1280, 720 },
+            { "endfield", "终末地", "com.hypergryph.endfield",
+              "https://launcher.hypergryph.com/game/latest/6LL0KJuqHBVz33WK/1/1", 1280, 720 },
             // 崩坏：星穹铁道（StarRailCopilot 默认国服包名，1280x720 横屏）
-            { "starrail", "星穹铁道", "com.miHoYo.hkrpg", 1280, 720 },
+            { "starrail", "星穹铁道", "com.miHoYo.hkrpg",
+              "https://api-takumi.mihoyo.com/event/download_porter/link/hkrpg_cn/official/android_default", 1280, 720 },
         };
         for (const auto& p : presets) if (key == p.key) return &p;
         return nullptr;

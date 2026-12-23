@@ -805,7 +805,8 @@ LRESULT AutoHubWindow::handle_msg(HWND hwnd, UINT m, WPARAM wp, LPARAM lp) {
                 std::lock_guard<std::mutex> lk(pa_mtx_);
                 power_active = !pending_power_action_.empty();
             }
-            if (seen != snap_seen_ || power_active || dl_progress_.load() >= 0) {
+            if (seen != snap_seen_ || power_active || dl_progress_.load() >= 0 ||
+                emu_base_busy_.load() || emu_base_progress_.load() >= 0) {
                 snap_seen_ = seen;
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
@@ -9241,6 +9242,13 @@ void AutoHubWindow::page_cores(RECT content) {
 }
 
 // ================================================================ 模拟器工厂页
+static const char* emu_config_game_key(int index) {
+    return index == 1 ? "arknights" : (index == 2 ? "starrail" : "endfield");
+}
+static int emu_config_game_index(const std::string& key) {
+    return key == "arknights" ? 1 : (key == "starrail" ? 2 : (key == "endfield" ? 0 : -1));
+}
+
 void AutoHubWindow::draw_emulator_config_overlay() {
     if (!show_emulator_config_) return;
     // 新建/删除确认弹窗在配置窗口之上：让出画面，返回后继续显示配置窗口。
@@ -9255,16 +9263,16 @@ void AutoHubWindow::draw_emulator_config_overlay() {
         template_ready = rt->get_bool("template_ready", false);
     }
     if (debug_emu_config_ready_) { runtime_ready = true; template_ready = true; }
-    const bool create_ready = runtime_ready && template_ready;
+    const bool runtime_prepared = runtime_ready && template_ready;
 
-    const int W = 880, H = create_ready ? 560 : 388;
+    const int W = 880, H = 560;
     const int cx = (cl.left + cl.right) / 2;
     const int cy = (cl.top + cl.bottom) / 2;
     RECT card{ cx - W / 2, cy - H / 2, cx + W / 2, cy + H / 2 };
     gui_.round_rect(card, gui_.theme.panel, gui_.theme.border, 10);
 
     gui_.text(card.left + 24, card.top + 14, L"配置模拟器", gui_.theme.text, gui_.font_hero);
-    gui_.text(card.left + 24, card.top + 48, L"按顺序完成：先准备运行资源，再创建模拟器实例。",
+    gui_.text(card.left + 24, card.top + 48, L"先选择游戏，随后自动拉取游戏包并构建基础镜像。",
               gui_.theme.dim, gui_.font_small);
     if (gui_.button("emucfg-close", { card.right - 88, card.top + 16, card.right - 16, card.top + 42 },
                     L"关闭", 0) || input_.vk == VK_ESCAPE) {
@@ -9273,22 +9281,23 @@ void AutoHubWindow::draw_emulator_config_overlay() {
         return;
     }
 
-    std::string notice, pending, running_now;
+    std::string notice, pending, running_now, base_stage, base_error, base_game;
     {
         std::lock_guard<std::mutex> lk(msg_mtx_);
         notice = emu_msg_;
         pending = emu_management_pending_;
         running_now = action_now_;
+        base_stage = emu_base_stage_;
+        base_error = emu_base_error_;
+        base_game = emu_base_game_;
     }
-    const bool management_idle = pending.empty();
-    const bool deploy_busy = pending.find("部署") != std::string::npos
-                          || running_now == "部署 MuMu 核心";
+    bool base_busy = emu_base_busy_.load() || debug_emu_base_busy_;
+    int base_prog = emu_base_busy_.load() ? emu_base_progress_.load()
+                  : (debug_emu_base_busy_ ? debug_emu_base_progress_ : -1);
+    if (debug_emu_base_busy_) { base_stage = debug_emu_base_stage_; base_game = "starrail"; }
+    const bool management_idle = pending.empty() && !base_busy;
     const bool create_busy = pending.find("新实例") != std::string::npos
                           || running_now == "新建模拟器";
-    const bool notice_step1 = !notice.empty() && (!create_ready
-        || notice.find("部署") != std::string::npos
-        || notice.find("模板") != std::string::npos
-        || notice.find("核心") != std::string::npos);
 
     int emu_n = 0;
     if (auto* arr = snap.find("emulators"); arr && arr->is_array()) {
@@ -9311,100 +9320,209 @@ void AutoHubWindow::draw_emulator_config_overlay() {
     const int inner_l = card.left + 24;
     const int inner_r = card.right - 24;
 
-    // 第 1 步：拉取并构建运行资源
-    RECT s1{ inner_l, card.top + 74, inner_r, card.top + 74 + 112 };
-    gui_.round_rect(s1, gui_.theme.card_bg, create_ready ? gui_.theme.border : gui_.theme.primary, 8);
-    RECT c1{ s1.left + 18, s1.top + 16, s1.left + 50, s1.top + 48 };
-    gui_.round_rect(c1, create_ready ? gui_.theme.status_done : gui_.theme.primary_light,
-                    create_ready ? gui_.theme.ok : gui_.theme.primary, 16);
-    gui_.text_centered_clipped(c1, L"1", create_ready ? gui_.theme.ok : gui_.theme.accent_text,
+    // 第 1 步：选择游戏。选定即触发后续拉取与基础镜像构建。
+    RECT s1{ inner_l, card.top + 72, inner_r, card.top + 72 + 78 };
+    bool game_selected = emu_game_chosen_ && new_emu_game_ >= 0;
+    gui_.round_rect(s1, gui_.theme.card_bg, game_selected ? gui_.theme.primary : gui_.theme.border, 8);
+    RECT c1{ s1.left + 18, s1.top + 14, s1.left + 46, s1.top + 42 };
+    gui_.round_rect(c1, game_selected ? gui_.theme.status_done : gui_.theme.primary_light,
+                    game_selected ? gui_.theme.ok : gui_.theme.primary, 14);
+    gui_.text_centered_clipped(c1, L"1", game_selected ? gui_.theme.ok : gui_.theme.accent_text,
                                gui_.font_bold);
-    gui_.text(s1.left + 62, s1.top + 14, L"拉取并构建资源", gui_.theme.text, gui_.font_title);
-    std::wstring s1desc;
-    COLORREF s1col = gui_.theme.dim;
-    if (deploy_busy) {
-        s1desc = !running_now.empty() ? (L"正在处理：" + gui::widen(running_now)) : gui::widen(pending);
-        s1col = gui_.theme.primary;
-    } else if (create_ready) {
-        s1desc = L"运行环境和模板已就绪，可以进入下一步。";
-    } else if (runtime_ready) {
-        s1desc = L"运行环境已就绪，还需要准备干净的模板资源。";
+    gui_.text(s1.left + 56, s1.top + 12, L"选择游戏", gui_.theme.text, gui_.font_title);
+    std::vector<int> locked_games{ 0, 1, 2 };
+    const int game = gui_.option_strip("emucfg-game",
+                                       { s1.left + 150, s1.top + 8, s1.left + 500, s1.top + 34 },
+                                       { L"终末地", L"明日方舟", L"星穹铁道" }, new_emu_game_,
+                                       false, false, base_busy ? &locked_games : nullptr);
+    if (game >= 0 && !base_busy) {
+        const bool changed = game != new_emu_game_;
+        new_emu_game_ = game;
+        emu_game_chosen_ = true;
+        game_selected = true;
+        if (changed || !base_error.empty()) {
+            std::lock_guard<std::mutex> lk(msg_mtx_);
+            emu_base_error_.clear();
+            if (!emu_base_busy_.load()) emu_base_stage_.clear();
+            base_error.clear();
+            if (!base_busy) base_stage.clear();
+        }
+        if (changed) {
+            const char* key = emu_config_game_key(game);
+            if (!debug_emu_base_ready_ && hub_->emulators().default_base_id(key).empty()) {
+                if (start_emu_base_build(key)) {
+                    base_busy = true;
+                    base_stage = "准备运行环境";
+                    base_prog = -1;
+                    base_game = key;
+                    base_error.clear();
+                }
+            }
+        }
+    }
+    const bool has_selection = emu_game_chosen_ && new_emu_game_ >= 0;
+    const char* selected_key = has_selection ? emu_config_game_key(new_emu_game_) : "";
+    const auto* selected_preset = has_selection ? EmulatorManager::find_game_preset(selected_key) : nullptr;
+    if (has_selection) {
+        int pw = pill_width(L"已选择");
+        draw_pill(s1.right - 18 - pw, s1.top + 16, L"已选择", gui_.theme.status_done, gui_.theme.ok);
+        std::wstring info = selected_preset
+            ? (gui::widen(selected_preset->label) + L" · " + gui::widen(selected_preset->package) +
+               L" · " + std::to_wstring(selected_preset->width) + L" × " +
+               std::to_wstring(selected_preset->height))
+            : std::wstring(L"已选择游戏");
+        gui_.text_clipped({ s1.left + 150, s1.top + 42, s1.right - 110, s1.top + 62 },
+                          info, gui_.theme.dim, gui_.font_small);
     } else {
-        s1desc = L"准备工作尚未完成，请先拉取并构建运行资源。";
-    }
-    gui_.text_clipped({ s1.left + 62, s1.top + 40, s1.right - 190, s1.top + 58 },
-                      s1desc, s1col, gui_.font_small);
-    if (notice_step1) {
-        gui_.text_clipped({ s1.left + 62, s1.top + 66, s1.right - 190, s1.top + 84 },
-                          gui::widen(notice),
-                          notice.find("失败") != std::string::npos ? gui_.theme.err : gui_.theme.ok,
-                          gui_.font_small);
-    }
-    if (create_ready) {
-        std::wstring ok_txt = L"已完成";
-        int pw = pill_width(ok_txt);
-        draw_pill(s1.right - 18 - pw, s1.top + 18, ok_txt, gui_.theme.status_done, gui_.theme.ok);
-    } else if (gui_.button("emucfg-deploy",
-                           { s1.right - 18 - 148, s1.top + 18, s1.right - 18, s1.top + 50 },
-                           deploy_busy ? L"正在构建…" : L"拉取并构建资源", 1, management_idle)) {
-        queue_emu_management(false);
+        int pw = pill_width(L"未选择");
+        draw_pill(s1.right - 18 - pw, s1.top + 16, L"未选择", gui_.theme.warn_bg, gui_.theme.warn_text);
+        gui_.text_clipped({ s1.left + 150, s1.top + 42, s1.right - 110, s1.top + 62 },
+                          L"点选一个游戏后自动下载游戏包，并构建可克隆的基础镜像。",
+                          gui_.theme.dim, gui_.font_small);
     }
 
-    // 第 2 步：创建模拟器实例（第 1 步完成后自动展开表单）
-    RECT s2{ inner_l, s1.bottom + 12, inner_r, card.bottom - 54 };
-    gui_.round_rect(s2, gui_.theme.card_bg, create_ready ? gui_.theme.primary : gui_.theme.border, 8);
-    RECT c2{ s2.left + 18, s2.top + 16, s2.left + 50, s2.top + 48 };
-    gui_.round_rect(c2, create_ready ? gui_.theme.primary_light : gui_.theme.row_alt,
-                    create_ready ? gui_.theme.primary : gui_.theme.border, 16);
-    gui_.text_centered_clipped(c2, L"2", create_ready ? gui_.theme.accent_text : gui_.theme.faint,
-                               gui_.font_bold);
-    gui_.text(s2.left + 62, s2.top + 14, L"创建模拟器实例", gui_.theme.text, gui_.font_title);
+    bool has_base = false;
+    if (has_selection) {
+        if (auto* arr = snap.find("emulators"); arr && arr->is_array()) {
+            for (auto& em : arr->items()) {
+                if (em.get_bool("is_base", false) && em.get_bool("frozen", false) &&
+                    em.get_str("game", "") == selected_key) { has_base = true; break; }
+            }
+        }
+        if (debug_emu_base_ready_) has_base = true;
+    }
+    base_busy = emu_base_busy_.load() || debug_emu_base_busy_;
+    const bool building_this = has_selection && base_busy &&
+        (debug_emu_base_busy_ || base_game.empty() || base_game == selected_key);
+    const bool base_ready = has_selection && has_base && !base_busy;
+    const bool base_failed = has_selection && !has_base && !base_busy && !base_error.empty();
+    base_prog = emu_base_busy_.load() ? emu_base_progress_.load()
+              : (debug_emu_base_busy_ ? debug_emu_base_progress_ : -1);
+
+    // 第 2 步：拉取游戏并构建基础镜像
+    RECT s2{ inner_l, s1.bottom + 10, inner_r, s1.bottom + 10 + 104 };
+    const COLORREF s2border = base_failed ? gui_.theme.err
+                              : (building_this ? gui_.theme.primary : gui_.theme.border);
+    gui_.round_rect(s2, gui_.theme.card_bg, s2border, 8);
+    RECT c2{ s2.left + 18, s2.top + 14, s2.left + 46, s2.top + 42 };
+    const COLORREF c2bg = base_ready ? gui_.theme.status_done
+                        : (base_failed ? gui_.theme.status_error
+                        : (building_this ? gui_.theme.primary_light : gui_.theme.row_alt));
+    const COLORREF c2fg = base_ready ? gui_.theme.ok
+                        : (base_failed ? gui_.theme.err
+                        : (building_this ? gui_.theme.accent_text : gui_.theme.faint));
+    const COLORREF c2bd = base_ready ? gui_.theme.ok
+                        : (base_failed ? gui_.theme.err
+                        : (building_this ? gui_.theme.primary : gui_.theme.border));
+    gui_.round_rect(c2, c2bg, c2bd, 14);
+    gui_.text_centered_clipped(c2, L"2", c2fg, gui_.font_bold);
+    gui_.text(s2.left + 56, s2.top + 12, L"拉取游戏并构建基础镜像", gui_.theme.text, gui_.font_title);
     {
-        std::wstring st = create_ready ? L"可创建" : L"等待上一步";
+        const wchar_t* st = L"等待选择";
+        COLORREF bg = gui_.theme.warn_bg, fg = gui_.theme.warn_text;
+        if (base_ready) { st = L"已完成"; bg = gui_.theme.status_done; fg = gui_.theme.ok; }
+        else if (building_this) { st = L"构建中"; bg = gui_.theme.status_running; fg = gui_.theme.primary; }
+        else if (base_failed) { st = L"失败"; bg = gui_.theme.status_error; fg = gui_.theme.err; }
+        else if (has_selection) { st = L"准备中"; bg = gui_.theme.status_running; fg = gui_.theme.primary; }
         int pw = pill_width(st);
-        draw_pill(s2.right - 18 - pw, s2.top + 18, st,
+        draw_pill(s2.right - 18 - pw, s2.top + 14, st, bg, fg);
+    }
+
+    std::wstring d2;
+    COLORREF d2col = gui_.theme.dim;
+    if (!has_selection) {
+        d2 = L"选择游戏后会自动拉取游戏包并构建基础镜像，无需手动放置安装包。";
+    } else if (base_ready) {
+        d2 = L"基础镜像已就绪；后续创建的实例直接共享其中的游戏本体。";
+    } else if (building_this) {
+        d2 = gui::widen(base_stage.empty() ? "准备中" : base_stage);
+        if (base_prog > 0 && base_prog < 100) d2 += L"  " + std::to_wstring(base_prog) + L"%";
+        else d2 += L"…";
+        d2col = gui_.theme.primary;
+    } else if (base_failed) {
+        d2 = L"失败：" + gui::widen(base_error);
+        d2col = gui_.theme.err;
+    } else {
+        d2 = L"正在准备拉取游戏包…";
+        d2col = gui_.theme.primary;
+    }
+    gui_.text_clipped({ s2.left + 56, s2.top + 40, s2.right - (base_failed ? 136 : 24), s2.top + 62 },
+                      d2, d2col, gui_.font_small);
+    if (building_this) {
+        const int bl = s2.left + 56, br = s2.right - 24;
+        const int by = s2.top + 74;
+        RECT track{ bl, by, br, by + 8 };
+        gui_.round_rect(track, gui_.theme.row_alt, gui_.theme.border, 4);
+        const int width = (br - bl) - 4;
+        if (width > 8) {
+            int span = 0, x = bl + 2;
+            if (base_prog > 0 && base_prog < 100) {
+                span = width * base_prog / 100 + 1;
+            } else if (base_prog >= 100) {
+                span = width;
+            } else {
+                span = width / 4;
+                x += int(GetTickCount64() / 4 % (width - span));
+            }
+            gui_.round_rect({ x, by + 2, x + span, by + 6 },
+                            gui_.theme.primary, gui_.theme.primary, 2);
+        }
+    } else if (base_failed) {
+        if (gui_.button("emucfg-base-retry",
+                        { s2.right - 110, s2.top + 48, s2.right - 18, s2.top + 78 },
+                        L"重试", 0, !base_busy)) {
+            start_emu_base_build(selected_key);
+        }
+    }
+
+    // 第 3 步：创建模拟器实例（基础镜像就绪后展开）
+    RECT s3{ inner_l, s2.bottom + 10, inner_r, card.bottom - 52 };
+    const bool create_ready = has_selection && has_base && !base_busy;
+    gui_.round_rect(s3, gui_.theme.card_bg, create_ready ? gui_.theme.primary : gui_.theme.border, 8);
+    RECT c3{ s3.left + 18, s3.top + 14, s3.left + 46, s3.top + 42 };
+    gui_.round_rect(c3, create_ready ? gui_.theme.primary_light : gui_.theme.row_alt,
+                    create_ready ? gui_.theme.primary : gui_.theme.border, 14);
+    gui_.text_centered_clipped(c3, L"3", create_ready ? gui_.theme.accent_text : gui_.theme.faint,
+                               gui_.font_bold);
+    gui_.text(s3.left + 56, s3.top + 12, L"创建模拟器实例", gui_.theme.text, gui_.font_title);
+    {
+        std::wstring st = create_ready ? L"可创建"
+                        : (base_failed ? L"等待重试" : (has_selection ? L"等待构建" : L"等待上一步"));
+        int pw = pill_width(st);
+        draw_pill(s3.right - 18 - pw, s3.top + 14, st,
                   create_ready ? gui_.theme.status_done : gui_.theme.warn_bg,
                   create_ready ? gui_.theme.ok : gui_.theme.warn_text);
     }
 
     if (!create_ready) {
-        gui_.text(s2.left + 62, s2.top + 56, L"完成第 1 步后，即可在这里配置并创建模拟器实例。",
+        gui_.text(s3.left + 56, s3.top + 54,
+                  has_selection ? L"基础镜像就绪后，将在这里展开模拟器创建表单。"
+                                : L"完成前两步后，即可在这里创建模拟器实例。",
                   gui_.theme.dim, gui_.font);
-        gui_.text_clipped({ s2.left + 62, s2.top + 84, s2.right - 24, s2.top + 102 },
-                          L"资源就绪后会自动展开创建表单。", gui_.theme.faint, gui_.font_small);
+        gui_.text_clipped({ s3.left + 56, s3.top + 82, s3.right - 24, s3.top + 100 },
+                          L"新实例共享基础镜像中的游戏本体，仅保存自己的账号与数据。",
+                          gui_.theme.faint, gui_.font_small);
     } else {
-        const int lx = s2.left + 62;
-        const int fx = s2.left + 142;
-        gui_.text(lx, s2.top + 52, L"游戏预设", gui_.theme.dim, gui_.font_small);
-        int game = gui_.option_strip("emucfg-game",
-                                     { fx, s2.top + 46, fx + 300, s2.top + 72 },
-                                     { L"终末地", L"明日方舟", L"星穹铁道" }, new_emu_game_);
-        if (game >= 0) new_emu_game_ = game;
-        const char* key = new_emu_game_ == 0 ? "endfield"
-                         : (new_emu_game_ == 1 ? "arknights" : "starrail");
-        const auto* preset = EmulatorManager::find_game_preset(key);
-        const std::string prefix = preset ? preset->label : std::string("Emulator");
+        const int lx = s3.left + 56;
+        const int fx = s3.left + 136;
         std::set<std::string> names;
-        bool has_base = false;
         if (auto* arr = snap.find("emulators"); arr && arr->is_array()) {
-            for (auto& entry : arr->items()) {
-                names.insert(entry.get_str("name", ""));
-                if (entry.get_bool("is_base", false) && entry.get_bool("frozen", false) &&
-                    entry.get_str("game", "") == key) has_base = true;
-            }
+            for (auto& entry : arr->items()) names.insert(entry.get_str("name", ""));
         }
+        const std::string prefix = selected_preset ? selected_preset->label : std::string("Emulator");
         int suffix = 1;
         while (names.count(prefix + "-" + std::to_string(suffix))) ++suffix;
         const std::string suggested = prefix + "-" + std::to_string(suffix);
         const std::wstring hint = L"留空使用 " + gui::widen(suggested);
 
-        gui_.text(lx, s2.top + 94, L"实例名称", gui_.theme.dim, gui_.font_small);
-        gui_.text_input("emucfg-name", { fx, s2.top + 88, fx + 300, s2.top + 114 },
+        const int name_top = s3.top + 42;
+        gui_.text(lx, name_top + 6, L"实例名称", gui_.theme.dim, gui_.font_small);
+        gui_.text_input("emucfg-name", { fx, name_top, fx + 300, name_top + 26 },
                         new_emu_name_, hint.c_str());
-        if (preset) {
-            gui_.text(fx + 316, s2.top + 94,
-                      L"分辨率 " + std::to_wstring(preset->width) + L" × " +
-                      std::to_wstring(preset->height),
+        if (selected_preset) {
+            gui_.text(fx + 316, name_top + 6,
+                      L"分辨率 " + std::to_wstring(selected_preset->width) + L" × " +
+                      std::to_wstring(selected_preset->height),
                       gui_.theme.dim, gui_.font_small);
         }
 
@@ -9425,45 +9543,45 @@ void AutoHubWindow::draw_emulator_config_overlay() {
         std::vector<std::wstring> ram_opts;
         for (int v : ram_vals) ram_opts.push_back(fmt_ram(v));
 
-        gui_.text(lx, s2.top + 132, L"性能分配", gui_.theme.dim, gui_.font_small);
+        const int perf_top = s3.top + 76;
+        gui_.text(lx, perf_top + 6, L"性能分配", gui_.theme.dim, gui_.font_small);
         const int csel = gui_.combo("emucfg-cpu",
-                                    { fx, s2.top + 122, fx + 104, s2.top + 146 },
+                                    { fx, perf_top, fx + 104, perf_top + 24 },
                                     cpu_opts, cpu_idx);
         if (csel >= 0 && csel < (int)cpu_vals.size()) new_emu_cpu_ = cpu_vals[(size_t)csel];
-        gui_.text(fx + 116, s2.top + 132, L"内存", gui_.theme.dim, gui_.font_small);
+        gui_.text(fx + 116, perf_top + 6, L"内存", gui_.theme.dim, gui_.font_small);
         const int rsel = gui_.combo("emucfg-ram",
-                                    { fx + 160, s2.top + 122, fx + 264, s2.top + 146 },
+                                    { fx + 160, perf_top, fx + 264, perf_top + 24 },
                                     ram_opts, ram_idx);
         if (rsel >= 0 && rsel < (int)ram_vals.size()) new_emu_ram_mb_ = ram_vals[(size_t)rsel];
-        gui_.text_clipped({ fx + 280, s2.top + 132, s2.right - 24, s2.top + 146 },
+        gui_.text_clipped({ fx + 280, perf_top + 6, s3.right - 24, perf_top + 20 },
                           L"创建时写入配置，启动后生效", gui_.theme.faint, gui_.font_small);
 
-        gui_.text_clipped({ lx, s2.top + 166, s2.right - 24, s2.top + 184 },
-                          has_base ? L"基于已冻结的基础镜像克隆（独立副本，请自行安装/登录游戏）。"
-                                   : L"创建纯净的独立 Android 实例，不含游戏，请自行安装。",
+        gui_.text_clipped({ lx, s3.top + 108, s3.right - 24, s3.top + 126 },
+                          gui::widen(prefix) + L" 基础镜像已包含游戏本体，新实例仅保存账号与数据。",
                           gui_.theme.text, gui_.font_small);
-        gui_.text_clipped({ lx, s2.top + 188, s2.right - 24, s2.top + 206 },
+        gui_.text_clipped({ lx, s3.top + 128, s3.right - 24, s3.top + 146 },
                           L"创建后不自动绑定执行器，可在模拟器页继续配置 GPU、性能与绑定。",
                           gui_.theme.dim, gui_.font_small);
 
         if (create_busy) {
             std::wstring bl = !running_now.empty() ? (L"正在处理：" + gui::widen(running_now))
                                                    : gui::widen(pending);
-            gui_.text_clipped({ lx, s2.top + 216, s2.right - 24, s2.top + 234 },
+            gui_.text_clipped({ lx, s3.top + 152, s3.right - 24, s3.top + 170 },
                               bl, gui_.theme.primary, gui_.font_small);
-        } else if (!notice.empty() && !notice_step1) {
-            gui_.text_clipped({ lx, s2.top + 216, s2.right - 24, s2.top + 234 },
+        } else if (!notice.empty()) {
+            gui_.text_clipped({ lx, s3.top + 152, s3.right - 24, s3.top + 170 },
                               gui::widen(notice),
                               notice.find("失败") != std::string::npos ? gui_.theme.err : gui_.theme.ok,
                               gui_.font_small);
         }
 
-        gui_.text_clipped({ lx, s2.bottom - 40, s2.right - 186, s2.bottom - 22 },
+        gui_.text_clipped({ lx, s3.bottom - 38, s3.right - 186, s3.bottom - 20 },
                           L"创建完成后可关闭窗口返回引导页。", gui_.theme.faint, gui_.font_small);
-        RECT create_b{ s2.right - 18 - 150, s2.bottom - 46, s2.right - 18, s2.bottom - 16 };
+        RECT create_b{ s3.right - 18 - 150, s3.bottom - 44, s3.right - 18, s3.bottom - 14 };
         if (gui_.button("emucfg-create", create_b,
                         create_busy ? L"正在创建…" : L"创建模拟器实例", 1, management_idle)) {
-            queue_emu_management(true, key,
+            queue_emu_management(true, selected_key,
                                  new_emu_name_.empty() ? suggested : new_emu_name_,
                                  new_emu_cpu_, new_emu_ram_mb_);
             gui_.clear_focus();
@@ -9511,7 +9629,8 @@ void AutoHubWindow::page_emulators(RECT content) {
         management_pending = emu_management_pending_;
         running_now = action_now_;
     }
-    const bool management_idle = management_pending.empty();
+    const bool base_working = emu_base_busy_.load();
+    const bool management_idle = management_pending.empty() && !base_working;
     const int bx = bar.left + 14;
     if (gui_.button("emu-refresh", { bx, bar.top + 8, bx + 68, bar.top + 32 },
                     L"刷新", 0, management_idle)) {
@@ -9559,7 +9678,8 @@ void AutoHubWindow::page_emulators(RECT content) {
         }
     }
 
-    const std::wstring status = !management_idle ? gui::widen(management_pending)
+    const std::wstring status = base_working ? std::wstring(L"正在拉取游戏并构建基础镜像…")
+        : !management_idle ? gui::widen(management_pending)
         : !running_now.empty() ? L"正在处理：" + gui::widen(running_now)
         : create_ready ? L"运行资源已就绪，可以新建模拟器实例。"
         : runtime_ready ? L"运行环境可运行；请先拉取并构建模板资源，再新建实例。"
@@ -9914,13 +10034,26 @@ void AutoHubWindow::page_emulators(RECT content) {
 
 
 void AutoHubWindow::open_emulator_config() {
-    new_emu_game_ = 0;
+    new_emu_game_ = -1;
     new_emu_cpu_ = 4;
     new_emu_ram_mb_ = 5120;
     new_emu_name_.clear();
+    emu_game_chosen_ = false;
+    debug_emu_config_ready_ = false;
+    debug_emu_base_ready_ = false;
+    debug_emu_base_busy_ = false;
+    debug_emu_base_progress_ = -1;
+    debug_emu_base_stage_.clear();
     {
         std::lock_guard<std::mutex> lk(msg_mtx_);
         if (emu_management_pending_.empty()) emu_msg_.clear();
+        if (emu_base_busy_.load() || !emu_base_error_.empty()) {
+            const int idx = emu_config_game_index(emu_base_game_);
+            if (idx >= 0) {
+                new_emu_game_ = idx;
+                emu_game_chosen_ = true;
+            }
+        }
     }
     gui_.clear_focus();
     show_emulator_config_ = true;
@@ -9937,11 +10070,169 @@ void AutoHubWindow::open_new_emu() {
     if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
+bool AutoHubWindow::start_emu_base_build(const std::string& game) {
+    if (game.empty()) return false;
+    bool expected = false;
+    if (!emu_base_busy_.compare_exchange_strong(expected, true)) return false;
+    {
+        std::lock_guard<std::mutex> lk(msg_mtx_);
+        emu_base_game_ = game;
+        emu_base_stage_ = "准备运行环境";
+        emu_base_error_.clear();
+    }
+    emu_base_progress_ = -1;
+    const bool queued = post_action([this, game] { run_emu_base_build(game); },
+                                    "拉取游戏并构建基础镜像");
+    if (!queued) {
+        std::lock_guard<std::mutex> lk(msg_mtx_);
+        emu_base_error_ = "操作队列已满，请稍后重试";
+        emu_base_stage_.clear();
+        emu_base_progress_ = -1;
+        emu_base_busy_ = false;
+    }
+    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+    return queued;
+}
+
+void AutoHubWindow::run_emu_base_build(const std::string& game) {
+    auto stage = [&](const char* text) {
+        std::lock_guard<std::mutex> lk(msg_mtx_);
+        emu_base_stage_ = text;
+    };
+    auto fail = [&](const std::string& message) {
+        std::lock_guard<std::mutex> lk(msg_mtx_);
+        emu_base_error_ = message;
+        emu_base_stage_.clear();
+        util::trace("[emu] base build failed: " + message);
+    };
+    auto finish = [&]() {
+        emu_base_progress_ = -1;
+        emu_base_busy_ = false;
+    };
+    const auto* preset = EmulatorManager::find_game_preset(game);
+    EmulatorInstance created;
+    bool has_created = false;
+    auto cleanup = [&]() {
+        if (!has_created) return;
+        std::string err;
+        hub_->emulators().stop(created.id, err);
+        hub_->emulators().remove(created.id, err);
+        has_created = false;
+    };
+    try {
+        if (!preset) { fail("未知游戏类型"); finish(); return; }
+        if (!hub_->emulators().default_base_id(game).empty()) {
+            {
+                std::lock_guard<std::mutex> lk(msg_mtx_);
+                emu_base_stage_ = "基础镜像已就绪";
+                emu_base_error_.clear();
+            }
+            emu_base_progress_ = 100;
+            refresh_snapshot();
+            finish();
+            return;
+        }
+
+        std::string err;
+        stage("准备运行环境");
+        emu_base_progress_ = -1;
+        if (!hub_->emulators().deploy(err)) {
+            fail("准备运行环境失败：" + err);
+            finish();
+            return;
+        }
+        if (preset->apk_url.empty()) {
+            fail("未配置该游戏的官方下载地址");
+            finish();
+            return;
+        }
+
+        stage("下载游戏包");
+        emu_base_progress_ = 0;
+        const std::string packages = util::data_sub("emulators") + "\\packages";
+        util::ensure_dir(packages);
+        const std::string apk = packages + "\\" + game + ".apk";
+        const std::string part = apk + ".part";
+        AppSettings st = hub_->app_settings();
+        if (!CoreManager::download_file(preset->apk_url, part, &emu_base_progress_, &st)) {
+            DeleteFileW(util::utf8_to_wide(part).c_str());
+            fail("下载游戏包失败，请检查网络后重试");
+            finish();
+            return;
+        }
+        if (!MoveFileExW(util::utf8_to_wide(part).c_str(), util::utf8_to_wide(apk).c_str(),
+                         MOVEFILE_REPLACE_EXISTING) || !util::file_exists(apk)) {
+            DeleteFileW(util::utf8_to_wide(part).c_str());
+            fail("保存游戏包失败");
+            finish();
+            return;
+        }
+
+        stage("创建基础实例");
+        emu_base_progress_ = -1;
+        std::string name = preset->label + "·基础镜像";
+        std::set<std::string> names;
+        for (const auto& item : hub_->emulators().list()) names.insert(item.name);
+        for (int n = 2; names.count(name); ++n) name = preset->label + "·基础镜像" + std::to_string(n);
+        if (!hub_->emulators().create(game, name, created, err, 4, 5120)) {
+            fail("创建基础实例失败：" + err);
+            finish();
+            return;
+        }
+        has_created = true;
+
+        stage("启动基础实例");
+        if (!hub_->emulators().start(created.id, err, 180)) {
+            cleanup();
+            fail("启动基础实例失败：" + err);
+            finish();
+            return;
+        }
+        stage("安装游戏");
+        if (!hub_->emulators().install_apk(created.id, apk, err)) {
+            cleanup();
+            fail("安装游戏失败：" + err);
+            finish();
+            return;
+        }
+        stage("冻结基础镜像");
+        std::string stop_err;
+        if (!hub_->emulators().stop(created.id, stop_err)) {
+            cleanup();
+            fail("停止基础实例失败：" + stop_err);
+            finish();
+            return;
+        }
+        if (!hub_->emulators().freeze(created.id, err)) {
+            cleanup();
+            fail("冻结基础镜像失败：" + err);
+            finish();
+            return;
+        }
+        refresh_snapshot();
+        {
+            std::lock_guard<std::mutex> lk(msg_mtx_);
+            emu_base_stage_ = "基础镜像已就绪";
+            emu_base_error_.clear();
+        }
+        emu_base_progress_ = 100;
+        finish();
+    } catch (const std::exception& e) {
+        cleanup();
+        fail(std::string("构建基础镜像异常：") + e.what());
+        finish();
+    } catch (...) {
+        cleanup();
+        fail("构建基础镜像异常");
+        finish();
+    }
+}
+
 bool AutoHubWindow::queue_emu_management(bool create, std::string game, std::string name,
                                         int cpu_cores, int ram_mb) {
     {
         std::lock_guard<std::mutex> lk(msg_mtx_);
-        if (!emu_management_pending_.empty()) return false;
+        if (!emu_management_pending_.empty() || emu_base_busy_.load()) return false;
         emu_msg_.clear();
         emu_management_pending_ = create ? "已受理：正在准备新实例…" : "已受理：正在部署 MuMu 核心…";
     }
