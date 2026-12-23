@@ -3024,14 +3024,14 @@ private:
                     std::string why = pr.get_str("error", "");
                     util::trace("[prep] " + step.exec_id + " skipped " + why);
                 }
-                // 绑定了托管模拟器时：游戏进程未打开就自动执行「打开游戏」。
-                // MAA StartUp / SRC Start 自己会拉起游戏；纯关游戏队列不预开。
+                // 绑定了托管模拟器时：游戏未在前台就自动执行「打开游戏」。
+                // MAA StartUp 自己会拉起游戏；SRC Start/Restart 也自带 app_start，但仅凭
+                // am start 的 Warning 容易误判成功，因此由 AutoHub 先确保游戏前台更稳。
                 bool skip_auto_open = false;
                 bool any_non_close = false;
                 for (const auto& ps : plan.steps) {
                     if (ps.exec_id != step.exec_id) continue;
                     if (cur_exec.kind == "maa" && ps.task == "StartUp") skip_auto_open = true;
-                    if (cur_exec.kind == "src" && (ps.task == "Start" || ps.task == "Restart")) skip_auto_open = true;
                     if (ps.task != "CloseDown" && ps.task != "CloseGame" && ps.task != "CloseGamePC" &&
                         ps.task != "Stop") any_non_close = true;
                 }

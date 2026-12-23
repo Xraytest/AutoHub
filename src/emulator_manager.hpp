@@ -1082,7 +1082,33 @@ public:
                !util::trim_ascii(out).empty();
     }
 
-    // 启动自动化前的托管准备：确保模拟器就绪；游戏进程未打开时自动发出启动指令并等待。
+    // 前台包名判断：游戏进程可能留在后台（甚至只有 PushService），此时 pidof 仍为真。
+    // 自动化前必须确认游戏 Activity 在前台；否则先带回前台，避免 SRC 等只凭进程或
+    // am start 的 Warning 误判成功，随后却一直看到 Chrome/桌面。
+    bool package_foreground(const EmulatorInstance& row, const std::string& pkg) const {
+        if (pkg.empty()) return false;
+        std::string out;
+        if (!MumuCore::run(adb_path(), "-s " + row.adb_serial() +
+                              " shell dumpsys activity activities", out, 3500))
+            return package_running(row, pkg);
+        std::istringstream lines(out);
+        std::string line;
+        bool saw_top = false;
+        const std::string needle = " " + pkg + "/";
+        while (std::getline(lines, line)) {
+            if (line.find("topResumedActivity") == std::string::npos &&
+                line.find("mResumedActivity") == std::string::npos &&
+                line.find("ResumedActivity:") == std::string::npos)
+                continue;
+            saw_top = true;
+            if (line.find(needle) != std::string::npos ||
+                line.find("{" + pkg + "/") != std::string::npos)
+                return true;
+        }
+        return saw_top ? false : package_running(row, pkg);
+    }
+
+    // 启动自动化前的托管准备：确保模拟器就绪并把游戏切到前台；仅在后台有进程时也重新拉起。
     bool ensure_package_running(const std::string& id, const std::string& pkg, int wait_sec,
                                 bool& opened, std::string& err) {
         opened = false;
@@ -1093,16 +1119,16 @@ public:
         if (row.frozen || row.is_base) { err = "基础镜像已冻结，不能打开游戏"; return false; }
         if (!start(id, err, 120)) { err = "模拟器未就绪：" + err; return false; }
         if (!get(id, row)) { err = "模拟器实例不存在"; return false; }
-        if (package_running(row, pkg)) return true;
+        if (package_foreground(row, pkg)) return true;
         opened = true;
         std::string lerr;
         if (!launch_package_once(row, pkg, lerr)) { err = lerr; return false; }
         const ULONGLONG deadline = GetTickCount64() + (ULONGLONG)(std::max)(1, wait_sec) * 1000ULL;
         while (GetTickCount64() < deadline) {
-            if (package_running(row, pkg)) return true;
+            if (package_foreground(row, pkg)) return true;
             Sleep(500);
         }
-        err = "等待游戏进程超时";
+        err = "等待游戏进入前台超时";
         return false;
     }
 

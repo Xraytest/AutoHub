@@ -356,6 +356,24 @@ private:
         while (!out.empty() && (out.back() == ' ' || out.back() == '\t')) out.pop_back();
         return out;
     }
+    static std::string trim_copy(const std::string& in) {
+        size_t a = 0, b = in.size();
+        while (a < b && (in[a] == ' ' || in[a] == '\t' || in[a] == '\r' || in[a] == '\n')) ++a;
+        while (b > a && (in[b - 1] == ' ' || in[b - 1] == '\t' || in[b - 1] == '\r' || in[b - 1] == '\n')) --b;
+        return in.substr(a, b - a);
+    }
+    // StarRailCopilot 日志行：'2026-... 00:09:29.599 | INFO | 消息'。
+    static bool split_src_log(const std::string& line, std::string& level, std::string& message) {
+        const std::string sep = " | ";
+        size_t p1 = line.find(sep);
+        if (p1 == std::string::npos) return false;
+        size_t p2 = line.find(sep, p1 + sep.size());
+        if (p2 == std::string::npos) return false;
+        level = trim_copy(line.substr(p1 + sep.size(), p2 - p1 - sep.size()));
+        for (char& c : level) c = (char)std::toupper((unsigned char)c);
+        message = trim_copy(line.substr(p2 + sep.size()));
+        return !level.empty() && !message.empty();
+    }
     static bool set_db_path(mj::Value& doc, const std::string& path, const mj::Value& val) {
         if (!doc.is_object()) return false;
         mj::Value* cur = &doc;
@@ -449,7 +467,7 @@ private:
         }
         std::string buf, line;
         bool done_seen = false, done_ok = false;
-        std::string done_err;
+        std::string done_err, last_error, last_warning;
         char chunk[4096];
         const std::string prefix = "@@AUTOHUB@@";
         auto handle_line = [&](const std::string& raw_line) {
@@ -467,11 +485,26 @@ private:
             }
             std::string clean = clean_line(raw_line);
             if (clean.empty()) return;
+            std::string level, message;
+            const bool structured = split_src_log(clean, level, message);
+            const std::string text = structured ? message : trim_copy(clean);
             std::string low = clean;
             for (char& c : low) c = (char)std::tolower((unsigned char)c);
-            const char* cat = (low.find("error") != std::string::npos || low.find("traceback") != std::string::npos
-                               || low.find("critical") != std::string::npos) ? "error"
-                            : (low.find("warning") != std::string::npos) ? "warning" : "info";
+            const bool is_error = structured
+                ? (level == "ERROR" || level == "CRITICAL" || level == "FATAL")
+                : (low.find("error") != std::string::npos || low.find("traceback") != std::string::npos
+                   || low.find("critical") != std::string::npos);
+            const bool is_warning = !is_error && (structured ? level == "WARNING"
+                : low.find("warning") != std::string::npos);
+            const bool ignored = text.rfind("Unable to use NemuIpc", 0) == 0 ||
+                                 text.rfind("No emulator instance with", 0) == 0 ||
+                                 text.rfind("Failed to check check_mumu_app_keep_alive", 0) == 0;
+            if (is_error) {
+                if (!ignored) last_error = text;
+            } else if (is_warning) {
+                if (!ignored) last_warning = text;
+            }
+            const char* cat = is_error ? "error" : (is_warning ? "warning" : "info");
             emit_event(cat, "SrcLog", clean, clean, tid, task);
         };
         while (out_read) {
@@ -502,10 +535,18 @@ private:
         }
         const bool ok = done_seen ? (done_ok && code == 0) : (code == 0 && !stop_requested_.load());
         std::string why = done_err;
-        if (!ok && why.empty()) {
-            if (stop_requested_.load()) why = "已停止";
-            else if (!done_seen) why = "StarRailCopilot 进程异常退出（exit=" + std::to_string((unsigned)code) + "）";
-            else why = "StarRailCopilot 任务失败（exit=" + std::to_string((unsigned)code) + "）";
+        if (!ok) {
+            if (why.empty()) {
+                if (stop_requested_.load()) why = "已停止";
+                else if (!done_seen) why = "StarRailCopilot 进程异常退出（exit=" + std::to_string((unsigned)code) + "）";
+                else why = "StarRailCopilot 任务失败（exit=" + std::to_string((unsigned)code) + "）";
+            }
+            const std::string detail = last_error.empty() ? last_warning : last_error;
+            if (!detail.empty() && why.find(detail) == std::string::npos) {
+                if (why == "task returned False" || why == "exit 1" ||
+                    why.rfind("StarRailCopilot 任务失败", 0) == 0)
+                    why += "：" + detail;
+            }
         }
         {
             std::lock_guard<std::mutex> lk(st_mtx_);
