@@ -1082,7 +1082,7 @@ public:
         return true;
     }
 
-    // 随绑定执行器启停：仅影响任务结束后是否自动停止，运行前仍按绑定关系拉起。
+    // 随绑定执行器启停：只保存勾选标记；勾选时段与执行器忙闲的对齐由 Hub 同步。
     bool set_follow_executor(const std::string& id, bool enabled, std::string& err) {
         err.clear();
         auto tx = registry_lock(15000);

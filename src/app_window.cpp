@@ -12431,6 +12431,8 @@ void AutoHubWindow::backend_loop() {
             PostMessageW(hwnd_, WM_APP_SNAP, 0, 0);
         } else {
             refresh_snapshot();
+            // 随执行器启停：模拟器状态与绑定执行器状态随时对齐（启动/空闲/手动改动都能追平）。
+            if (!offscreen_) hub_->reconcile_follow_emulators();
             poll_task_states();   // 同步左列任务状态点（运行中 -> 完成/出错）
             if (!offscreen_ && running_ && !hub_->any_executor_busy()) {
                 double now = util::now_sec();

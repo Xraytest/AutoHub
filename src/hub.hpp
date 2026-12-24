@@ -495,6 +495,7 @@ public:
             if (!commit_executor_edits_locked(changes, restart, err)) return false;
         }
         for (const auto& worker_id : restart) restart_worker(worker_id);
+        reconcile_follow_emulators();
         return true;
     }
 
@@ -546,6 +547,7 @@ public:
         }
         rebind_schedules();
         for (const auto& worker_id : restart) restart_worker(worker_id);
+        reconcile_follow_emulators();
         return true;
     }
 
@@ -2878,47 +2880,198 @@ public:
         return ensure_emulator_game_latest_impl(emu_id, err, exec_hint);
     }
 
-    // 设置「随执行器启停」。开启时若绑定执行器当前空闲，立即收起已经启动的模拟器；
-    // 执行器运行中则留给任务串结束时的收尾逻辑停止。
+    // 设置「随执行器启停」。勾选的瞬间立即按绑定执行器的当前状态同步模拟器：
+    // 执行器在工作就拉起模拟器，执行器空闲就收起模拟器。之后由任务启停钩子与
+    // reconcile_follow_emulators() 周期对账，随时保持两边状态一致。
     bool set_emulator_follow_executor(const std::string& emu_id, bool enabled, std::string& err) {
         err.clear();
         if (!emulators_ || !emulators_->set_follow_executor(emu_id, enabled, err)) return false;
         if (!enabled) return true;
-        std::string target_exec;
-        for (const auto& e : executors()) {
-            if (e.emulator_id == emu_id) { target_exec = e.id; break; }
-        }
-        if (target_exec.empty()) return true;
-        bool busy = false;
+        // 登记在途标记，避免对账在本次同步期间重复派发同一模拟器。
+        bool owns_inflight = false;
         {
-            std::lock_guard<std::mutex> lk(tp_mtx_);
-            auto it = running_task_.find(target_exec);
-            if (it != running_task_.end() && !it->second.empty()) busy = true;
-            if (seq_running_.count(target_exec) > 0) busy = true;
+            std::lock_guard<std::mutex> lk(follow_sync_mtx_);
+            owns_inflight = follow_sync_inflight_.insert(emu_id).second;
         }
-        if (busy) return true;
-        EmulatorInstance inst;
-        if (!emulators_->get(emu_id, inst)) return true;
-        std::string stop_err;
-        const bool stopped = emulators_->stop(emu_id, stop_err);
-        if (stopped) {
-            AdapterEvent ev;
-            ExecutorEntry ee;
-            const bool has_exec = get_executor(target_exec, ee);
-            ev.app = has_exec ? ee.kind : std::string("hub");
-            ev.source = "hub";
-            ev.category = "emulator";
-            ev.what = "执行器当前空闲，已停止模拟器：" + inst.name;
-            ev.raw = ev.what;
-            on_worker_event(target_exec, ev);
-            util::trace("[emu] follow idle stop " + emu_id + " ok");
-        } else {
-            util::trace("[emu] follow idle stop " + emu_id + " skipped: " + stop_err);
-        }
+        struct Release {
+            Hub* h;
+            std::string id;
+            bool owns;
+            ~Release() {
+                if (!owns) return;
+                {
+                    std::lock_guard<std::mutex> lk(h->follow_sync_mtx_);
+                    h->follow_sync_inflight_.erase(id);
+                }
+                h->follow_sync_cv_.notify_all();
+            }
+        } release{ this, emu_id, owns_inflight };
+        // 以真实 VM 状态为准，不拿缓存里的旧状态做判断；同一模拟器的启停由操作锁串行化。
+        std::string sync_err;
+        if (!sync_follow_emulator(emu_id, &sync_err, /*refresh_first=*/true))
+            util::trace("[emu] follow enable sync failed " + emu_id + ": " + sync_err);
         return true;
     }
 
+    // 随执行器启停：0 = 无需动作，1 = 拉起模拟器，2 = 停止模拟器。
+    static int follow_sync_action(bool executor_busy, const std::string& emulator_state) {
+        if (executor_busy) {
+            // starting 说明模拟器已在启动中；stopped / error 都要拉起，执行器工作期间模拟器必须可用。
+            if (emulator_state == "running" || emulator_state == "starting") return 0;
+            return 1;
+        }
+        // 执行器空闲：只收起真正在运行的模拟器；starting 等它落定，下一轮再判断。
+        return emulator_state == "running" ? 2 : 0;
+    }
+
+    // 周期对账：勾选了「随执行器启停」的模拟器，其运行状态必须与绑定执行器的工作状态一致。
+    // 发现偏差且没有同实例同步在跑时，派后台线程执行真正的启动/停止（耗时较长，不占用调用线程）。
+    void reconcile_follow_emulators() {
+        if (!full_runtime_ || !emulators_ || stopping_) return;
+        std::vector<EmulatorInstance> emus = emulators_->list();
+        std::vector<std::string> todo;
+        const double now = util::now_sec();
+        for (const auto& em : emus) {
+            if (em.frozen || em.is_base || !em.follow_executor) continue;
+            const std::string exec_id = bound_executor_for_emulator(em.id);
+            if (exec_id.empty()) continue;
+            const int action = follow_sync_action(follow_executor_busy_for(exec_id), em.state);
+            if (action == 0) continue;
+            {
+                std::lock_guard<std::mutex> lk(follow_sync_mtx_);
+                if (follow_sync_inflight_.count(em.id) > 0) continue;
+                auto it = follow_sync_retry_after_.find(em.id);
+                if (it != follow_sync_retry_after_.end() && now < it->second) continue;
+                if (action == 1) {
+                    // 任务串刚收尾停掉模拟器时，执行器线程还带着运行标记；宽限 2 秒避免对账误拉起。
+                    auto g = follow_stop_grace_.find(em.id);
+                    if (g != follow_stop_grace_.end() && now < g->second) continue;
+                }
+            }
+            todo.push_back(em.id);
+        }
+        for (const auto& id : todo) dispatch_follow_sync(id);
+    }
+
 private:
+    // ---- 随执行器启停：状态同步辅助 ----
+    // 绑定执行器当前是否在工作：任务串在跑、单任务在跑，或 worker 最近上报 running/stopping。
+    // worker 状态缓存超过 2 秒视为过期（无界面模式不会刷新缓存），只以 Hub 自身运行状态为准。
+    bool follow_executor_busy_for(const std::string& exec_id) const {
+        if (exec_id.empty()) return false;
+        {
+            std::lock_guard<std::mutex> lk(tp_mtx_);
+            auto it = running_task_.find(exec_id);
+            if (it != running_task_.end() && !it->second.empty()) return true;
+            if (seq_running_.count(exec_id) > 0) return true;
+        }
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = executors_.find(exec_id);
+        if (it == executors_.end()) return false;
+        if (!it->second.status_cache.is_object()) return false;
+        if (util::now_sec() - it->second.status_ts > 2.0) return false;
+        const mj::Value& st = it->second.status_cache;
+        if (st.get_bool("busy", false)) return true;
+        const std::string run = st.get_str("run", "idle");
+        return run == "running" || run == "stopping";
+    }
+
+    void note_follow_stopped(const std::string& emu_id) {
+        std::lock_guard<std::mutex> lk(follow_sync_mtx_);
+        follow_stop_grace_[emu_id] = util::now_sec() + 2.0;
+    }
+
+    void emit_follow_sync_event(const std::string& exec_id, const std::string& kind,
+                                bool ok, const std::string& text) {
+        AdapterEvent ev;
+        ev.app = kind;
+        ev.source = "hub";
+        ev.category = ok ? "emulator" : "error";
+        ev.what = text;
+        ev.raw = text;
+        on_worker_event(exec_id, ev);
+    }
+
+    // 同一模拟器的随执行器启停操作串行化（任务预检、勾选同步、后台对账可能同时触发）。
+    std::shared_ptr<std::mutex> follow_op_mutex_for(const std::string& emu_id) {
+        std::lock_guard<std::mutex> lk(follow_op_map_mtx_);
+        auto& p = follow_op_mutexes_[emu_id];
+        if (!p) p = std::make_shared<std::mutex>();
+        return p;
+    }
+
+    // 真正执行一次启动/停止；调用方需先把 emu_id 记入 follow_sync_inflight_ 防并发重复。
+    // 进入后先拿该模拟器的操作锁再重新判断状态，所以排队期间状态已对齐时不会重复启停。
+    bool sync_follow_emulator(const std::string& emu_id, std::string* err_out, bool refresh_first = false) {
+        if (err_out) err_out->clear();
+        if (!emulators_) return true;
+        auto op = follow_op_mutex_for(emu_id);
+        std::lock_guard<std::mutex> oplk(*op);
+        if (refresh_first) emulators_->refresh_status();
+        EmulatorInstance inst;
+        if (!emulators_->get(emu_id, inst)) return true;
+        if (inst.frozen || inst.is_base || !inst.follow_executor) return true;
+        const std::string exec_id = bound_executor_for_emulator(emu_id);
+        if (exec_id.empty()) return true;
+        ExecutorEntry ex;
+        if (!get_executor(exec_id, ex)) return true;
+        const int action = follow_sync_action(follow_executor_busy_for(exec_id), inst.state);
+        if (action == 0) return true;
+        std::string serr;
+        if (action == 1) {
+            if (!emulators_->start(emu_id, serr, 180)) {
+                if (err_out) *err_out = serr;
+                emit_follow_sync_event(exec_id, ex.kind, false, "随执行器启动模拟器失败：" + serr);
+                util::trace("[emu] follow sync start failed " + emu_id + ": " + serr);
+                return false;
+            }
+            emit_follow_sync_event(exec_id, ex.kind, true, "随执行器启动模拟器：" + inst.name);
+            util::trace("[emu] follow sync start " + emu_id + " ok");
+            return true;
+        }
+        if (!emulators_->stop(emu_id, serr)) {
+            if (err_out) *err_out = serr;
+            emit_follow_sync_event(exec_id, ex.kind, false, "随执行器停止模拟器失败：" + serr);
+            util::trace("[emu] follow sync stop failed " + emu_id + ": " + serr);
+            return false;
+        }
+        note_follow_stopped(emu_id);
+        emit_follow_sync_event(exec_id, ex.kind, true, "随执行器停止模拟器：" + inst.name);
+        util::trace("[emu] follow sync stop " + emu_id + " ok");
+        return true;
+    }
+
+    void dispatch_follow_sync(const std::string& emu_id) {
+        {
+            std::lock_guard<std::mutex> lk(follow_sync_mtx_);
+            if (follow_sync_inflight_.count(emu_id) > 0) return;
+            follow_sync_inflight_.insert(emu_id);
+        }
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        try {
+            std::thread thr([this, emu_id, done] {
+                std::string err;
+                const bool ok = sync_follow_emulator(emu_id, &err);
+                {
+                    std::lock_guard<std::mutex> lk(follow_sync_mtx_);
+                    follow_sync_inflight_.erase(emu_id);
+                    if (ok) follow_sync_retry_after_.erase(emu_id);
+                    else follow_sync_retry_after_[emu_id] = util::now_sec() + 30.0;
+                }
+                follow_sync_cv_.notify_all();
+                done->store(true, std::memory_order_release);
+            });
+            track_seq_thread(std::move(thr), std::move(done));
+        } catch (...) {
+            {
+                std::lock_guard<std::mutex> lk(follow_sync_mtx_);
+                follow_sync_inflight_.erase(emu_id);
+            }
+            follow_sync_cv_.notify_all();
+            throw;
+        }
+    }
+
     std::shared_ptr<WorkerClient> worker_of(const std::string& id) {
         std::lock_guard<std::mutex> lk(mtx_);
         auto it = executors_.find(id);
@@ -3079,7 +3232,25 @@ private:
                     if (ei.follow_executor) {
                         std::string serr;
                         const double st0 = util::now_sec();
-                        if (emulators_->start(fe.emulator_id, serr, 180)) {
+                        bool follow_started = false;
+                        {
+                            auto op = follow_op_mutex_for(fe.emulator_id);
+                            std::lock_guard<std::mutex> oplk(*op);
+                            bool owns = false;
+                            {
+                                std::lock_guard<std::mutex> lk(follow_sync_mtx_);
+                                owns = follow_sync_inflight_.insert(fe.emulator_id).second;
+                            }
+                            follow_started = emulators_->start(fe.emulator_id, serr, 180);
+                            if (owns) {
+                                {
+                                    std::lock_guard<std::mutex> lk(follow_sync_mtx_);
+                                    follow_sync_inflight_.erase(fe.emulator_id);
+                                }
+                                follow_sync_cv_.notify_all();
+                            }
+                        }
+                        if (follow_started) {
                             AdapterEvent ev;
                             ev.app = fe.kind;
                             ev.source = "hub";
@@ -3403,6 +3574,7 @@ private:
                 if (!emulators_ || !emulators_->get(emu_id, ei) || !ei.follow_executor) continue;
                 std::string serr;
                 const bool ok = emulators_->stop(emu_id, serr);
+                if (ok) note_follow_stopped(emu_id);
                 AdapterEvent ev;
                 ev.app = fe.kind;
                 ev.source = "hub";
@@ -3957,6 +4129,9 @@ private:
             if (stopping_) break;
             try {
                 scheduler_tick(/*async_exec=*/true);
+                // 随执行器启停随时对账：先刷新模拟器真实状态，再按执行器忙闲同步。
+                emulators_->refresh_status();
+                reconcile_follow_emulators();
             } catch (const std::exception& e) {
                 util::trace(std::string("[sched] tick exception: ") + e.what());
             } catch (...) {
@@ -4352,6 +4527,14 @@ private:
     std::map<std::string, std::shared_ptr<std::mutex>> dev_mtx_map_;
     std::mutex game_upd_mtx_;
     std::mutex game_upd_run_mtx_;
+    // 随执行器启停：同步在途集合、失败冷却、刚停止后的宽限（follow_sync_mtx_ 保护）
+    mutable std::mutex follow_sync_mtx_;
+    std::condition_variable follow_sync_cv_;
+    std::set<std::string> follow_sync_inflight_;
+    std::map<std::string, double> follow_sync_retry_after_;
+    std::map<std::string, double> follow_stop_grace_;
+    std::mutex follow_op_map_mtx_;
+    std::map<std::string, std::shared_ptr<std::mutex>> follow_op_mutexes_;
     std::map<std::string, double> game_upd_checked_;
 };
 
