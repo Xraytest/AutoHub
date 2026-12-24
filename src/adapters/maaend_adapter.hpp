@@ -9,6 +9,8 @@
 #include <random>
 #include <algorithm>
 #include <set>
+#include <functional>
+#include <vector>
 
 namespace hub {
 
@@ -57,9 +59,29 @@ public:
         const mj::Value* refs = task.find("option");
         if (!refs || !refs->is_array()) return arr;
         const std::string tn = task.get_str("name", "");
-        for (auto& r : refs->items()) {
-            if (!r.is_string()) continue;
-            std::string key = r.as_string();
+        // 递归展开：option 的 cases[].option 引用了子选项（如 AutoEssenceMenu 下的地点/获取方式/词条规则），
+        // 官方界面按选中 case 动态显示；Hub 面板是静态列表，所以把整棵 option 树的子项也列出，
+        // 否则像「基质刷取」只能看到 4 个顶层开关、看不到选择地点/获取方式等设置。
+        std::vector<std::string> keys;
+        std::set<std::string> seen;
+        std::function<void(const std::string&, int)> collect = [&](const std::string& key, int depth) {
+            if (depth > 8 || key.empty() || !seen.insert(key).second) return;
+            auto it = all_opts.members().find(key);
+            if (it == all_opts.members().end() || !it->second.is_object()) return;
+            keys.push_back(key);
+            const mj::Value* cases = it->second.find("cases");
+            if (!cases || !cases->is_array()) return;
+            for (auto& cs : cases->items()) {
+                if (!cs.is_object()) continue;
+                const mj::Value* sub = cs.find("option");
+                if (!sub || !sub->is_array()) continue;
+                for (auto& sk : sub->items())
+                    if (sk.is_string()) collect(sk.as_string(), depth + 1);
+            }
+        };
+        for (auto& r : refs->items())
+            if (r.is_string()) collect(r.as_string(), 0);
+        for (const auto& key : keys) {
             auto it = all_opts.members().find(key);
             if (it == all_opts.members().end()) continue;
             const mj::Value& spec = it->second;
