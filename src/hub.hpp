@@ -2857,6 +2857,46 @@ public:
         return ensure_emulator_game_latest_impl(emu_id, err, exec_hint);
     }
 
+    // 设置「随执行器启停」。开启时若绑定执行器当前空闲，立即收起已经启动的模拟器；
+    // 执行器运行中则留给任务串结束时的收尾逻辑停止。
+    bool set_emulator_follow_executor(const std::string& emu_id, bool enabled, std::string& err) {
+        err.clear();
+        if (!emulators_ || !emulators_->set_follow_executor(emu_id, enabled, err)) return false;
+        if (!enabled) return true;
+        std::string target_exec;
+        for (const auto& e : executors()) {
+            if (e.emulator_id == emu_id) { target_exec = e.id; break; }
+        }
+        if (target_exec.empty()) return true;
+        bool busy = false;
+        {
+            std::lock_guard<std::mutex> lk(tp_mtx_);
+            auto it = running_task_.find(target_exec);
+            if (it != running_task_.end() && !it->second.empty()) busy = true;
+            if (seq_running_.count(target_exec) > 0) busy = true;
+        }
+        if (busy) return true;
+        EmulatorInstance inst;
+        if (!emulators_->get(emu_id, inst)) return true;
+        std::string stop_err;
+        const bool stopped = emulators_->stop(emu_id, stop_err);
+        if (stopped) {
+            AdapterEvent ev;
+            ExecutorEntry ee;
+            const bool has_exec = get_executor(target_exec, ee);
+            ev.app = has_exec ? ee.kind : std::string("hub");
+            ev.source = "hub";
+            ev.category = "emulator";
+            ev.what = "执行器当前空闲，已停止模拟器：" + inst.name;
+            ev.raw = ev.what;
+            on_worker_event(target_exec, ev);
+            util::trace("[emu] follow idle stop " + emu_id + " ok");
+        } else {
+            util::trace("[emu] follow idle stop " + emu_id + " skipped: " + stop_err);
+        }
+        return true;
+    }
+
 private:
     std::shared_ptr<WorkerClient> worker_of(const std::string& id) {
         std::lock_guard<std::mutex> lk(mtx_);
@@ -3006,7 +3046,6 @@ private:
             connect_executor(id);
         }
         // 执行前预检：随执行器启停的托管模拟器先启动；检测到游戏更新时自动更新并刷新基础镜像。
-        std::vector<std::pair<std::string, std::string>> follow_emus;   // emulator_id -> event exec_id
         {
             std::set<std::string> seen_exec, seen_emu;
             for (const auto& step : plan.steps) {
@@ -3020,7 +3059,6 @@ private:
                         std::string serr;
                         const double st0 = util::now_sec();
                         if (emulators_->start(fe.emulator_id, serr, 180)) {
-                            follow_emus.emplace_back(fe.emulator_id, step.exec_id);
                             AdapterEvent ev;
                             ev.app = fe.kind;
                             ev.source = "hub";
@@ -3331,23 +3369,29 @@ private:
             });
             if (last) set_running_task(plan.steps[i].exec_id, "");
         }
-        // 随执行器启停：任务串结束（完成、部分失败、失败或停止）后停止本次拉起的模拟器。
-        for (const auto& item : follow_emus) {
-            const std::string& emu_id = item.first;
-            EmulatorInstance ei;
-            if (!emulators_ || !emulators_->get(emu_id, ei)) continue;
-            std::string serr;
-            const bool ok = emulators_->stop(emu_id, serr);
-            AdapterEvent ev;
-            ExecutorEntry fe;
-            ev.app = get_executor(item.second, fe) ? fe.kind : std::string("hub");
-            ev.source = "hub";
-            ev.category = ok ? "emulator" : "error";
-            ev.what = ok ? ("随执行器停止模拟器：" + ei.name)
-                         : ("随执行器停止模拟器失败：" + serr);
-            ev.raw = ev.what;
-            on_worker_event(item.second, ev);
-            util::trace("[emu] follow stop " + emu_id + (ok ? " ok" : (" failed: " + serr)));
+        // 随执行器启停：任务串结束（完成、部分失败、失败或停止）后，按当前勾选状态停止模拟器。
+        // 每次重新读取 follow_executor，兼容运行期间才勾选/取消的情况。
+        {
+            std::set<std::string> stopped_emus;
+            for (const auto& step : plan.steps) {
+                ExecutorEntry fe;
+                if (step.exec_id.empty() || !get_executor(step.exec_id, fe) || fe.emulator_id.empty()) continue;
+                const std::string& emu_id = fe.emulator_id;
+                if (!stopped_emus.insert(emu_id).second) continue;
+                EmulatorInstance ei;
+                if (!emulators_ || !emulators_->get(emu_id, ei) || !ei.follow_executor) continue;
+                std::string serr;
+                const bool ok = emulators_->stop(emu_id, serr);
+                AdapterEvent ev;
+                ev.app = fe.kind;
+                ev.source = "hub";
+                ev.category = ok ? "emulator" : "error";
+                ev.what = ok ? ("随执行器停止模拟器：" + ei.name)
+                             : ("随执行器停止模拟器失败：" + serr);
+                ev.raw = ev.what;
+                on_worker_event(step.exec_id, ev);
+                util::trace("[emu] follow stop " + emu_id + (ok ? " ok" : (" failed: " + serr)));
+            }
         }
     }
 

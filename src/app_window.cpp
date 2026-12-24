@@ -10057,7 +10057,7 @@ void AutoHubWindow::page_emulators(RECT content) {
             post_emu_action(id, next_follow ? "已受理：开启随执行器启停…" : "已受理：关闭随执行器启停…",
                 [this, id, name, next_follow] {
                     std::string err;
-                    const bool ok = hub_->emulators().set_follow_executor(id, next_follow, err);
+                    const bool ok = hub_->set_emulator_follow_executor(id, next_follow, err);
                     {
                         std::lock_guard<std::mutex> lk(msg_mtx_);
                         emu_pending_.erase(id);

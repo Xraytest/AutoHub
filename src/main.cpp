@@ -549,7 +549,7 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
             }
             std::string err;
             const bool enabled = args[3] == "on";
-            if (!em.set_follow_executor(inst.id, enabled, err)) {
+            if (!hub.set_emulator_follow_executor(inst.id, enabled, err)) {
                 fprintf(stderr, "FOLLOW_FAILED %s\n", err.c_str());
                 return 1;
             }
