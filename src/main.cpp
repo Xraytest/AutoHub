@@ -263,6 +263,16 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
             fprintf(stderr, "usage: AutoHub --cli emulators gpus [--json]\n");
             return 2;
         }
+        if (sub == "follow" && (args.size() != 4 || util::trim_ascii(args[2]).empty() ||
+            (args[3] != "on" && args[3] != "off"))) {
+            fprintf(stderr, "usage: AutoHub --cli emulators follow <emulator> <on|off>\n");
+            return 2;
+        }
+        if (sub == "check-update" && (args.size() != 3 || util::trim_ascii(args[2]).empty() ||
+            args[2].rfind("--", 0) == 0)) {
+            fprintf(stderr, "usage: AutoHub --cli emulators check-update <emulator>\n");
+            return 2;
+        }
         if (sub == "perf" && (args.size() != 5 || util::trim_ascii(args[2]).empty() ||
             util::trim_ascii(args[3]).empty() || util::trim_ascii(args[4]).empty() ||
             args[2].rfind("--", 0) == 0 || args[3].rfind("--", 0) == 0 || args[4].rfind("--", 0) == 0)) {
@@ -528,6 +538,41 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
             }
             em.get(inst.id, inst);
             printf("PERF_SET id=%s cpu=%d ram_mb=%d\n", inst.id.c_str(), inst.cpu_cores, inst.ram_mb);
+            return 0;
+        }
+        if (sub == "follow") {
+            std::string key = cli_arg(args, 2);
+            EmulatorInstance inst;
+            if (!em.find_by_key(key, inst)) {
+                printf("emulator not found: %s\n", key.c_str());
+                return 1;
+            }
+            std::string err;
+            const bool enabled = args[3] == "on";
+            if (!em.set_follow_executor(inst.id, enabled, err)) {
+                fprintf(stderr, "FOLLOW_FAILED %s\n", err.c_str());
+                return 1;
+            }
+            em.get(inst.id, inst);
+            printf("FOLLOW_SET id=%s follow=%d\n", inst.id.c_str(), (int)inst.follow_executor);
+            return 0;
+        }
+        if (sub == "check-update") {
+            std::string key = cli_arg(args, 2);
+            EmulatorInstance inst;
+            if (!em.find_by_key(key, inst)) {
+                printf("emulator not found: %s\n", key.c_str());
+                return 1;
+            }
+            std::string err;
+            if (!hub.ensure_emulator_game_latest(inst.id, err)) {
+                fprintf(stderr, "GAME_UPDATE_FAILED %s\n", err.c_str());
+                return 1;
+            }
+            em.get(inst.id, inst);
+            em.refresh_status();
+            printf("GAME_READY id=%s game=%s sig=%s\n", inst.id.c_str(), inst.game.c_str(),
+                   inst.game_sig.c_str());
             return 0;
         }
         if (sub == "start" || sub == "restart") {

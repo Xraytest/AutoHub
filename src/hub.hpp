@@ -656,6 +656,11 @@ public:
                 }
                 if (emu_ms >= 2000) util::trace("[emu] " + id + " ensure ok " + std::to_string(emu_ms) + "ms");
                 log_emu("托管模拟器已就绪: " + inst.adb_serial());
+                if (inst.game == "starrail" || inst.game == "endfield" || inst.game == "arknights") {
+                    std::string uerr;
+                    if (!ensure_emulator_game_latest(cur.emulator_id, uerr, id))
+                        util::trace("[game-update] connect preflight failed " + id + ": " + uerr);
+                }
             }
             std::string mode = cur.config.get_path_str("connect.mode", "win32");
             std::string addr = cur.config.get_path_str("adb.address", "");
@@ -2846,6 +2851,12 @@ public:
         return schedule_task_list_for(exec_id);
     }
 
+    // 供界面在打开游戏前调用：检测并完成官方游戏更新，必要时重建基础镜像。
+    bool ensure_emulator_game_latest(const std::string& emu_id, std::string& err,
+                                     const std::string& exec_hint = std::string()) {
+        return ensure_emulator_game_latest_impl(emu_id, err, exec_hint);
+    }
+
 private:
     std::shared_ptr<WorkerClient> worker_of(const std::string& id) {
         std::lock_guard<std::mutex> lk(mtx_);
@@ -2993,6 +3004,49 @@ private:
             const auto& id = plan.steps.front().exec_id;
             restart_worker(id);
             connect_executor(id);
+        }
+        // 执行前预检：随执行器启停的托管模拟器先启动；检测到游戏更新时自动更新并刷新基础镜像。
+        std::vector<std::pair<std::string, std::string>> follow_emus;   // emulator_id -> event exec_id
+        {
+            std::set<std::string> seen_exec, seen_emu;
+            for (const auto& step : plan.steps) {
+                if (step.exec_id.empty() || !seen_exec.insert(step.exec_id).second) continue;
+                ExecutorEntry fe;
+                if (!get_executor(step.exec_id, fe) || fe.emulator_id.empty()) continue;
+                EmulatorInstance ei;
+                if (!emulators_ || !emulators_->get(fe.emulator_id, ei)) continue;
+                if (seen_emu.insert(fe.emulator_id).second) {
+                    if (ei.follow_executor) {
+                        std::string serr;
+                        const double st0 = util::now_sec();
+                        if (emulators_->start(fe.emulator_id, serr, 180)) {
+                            follow_emus.emplace_back(fe.emulator_id, step.exec_id);
+                            AdapterEvent ev;
+                            ev.app = fe.kind;
+                            ev.source = "hub";
+                            ev.category = "emulator";
+                            ev.what = "随执行器启动模拟器：" + ei.name;
+                            ev.raw = ev.what;
+                            on_worker_event(step.exec_id, ev);
+                            util::trace("[emu] follow start " + fe.emulator_id + " " +
+                                        std::to_string((int)((util::now_sec() - st0) * 1000)) + "ms");
+                        } else {
+                            util::trace("[emu] follow start failed " + fe.emulator_id + ": " + serr);
+                            AdapterEvent ev;
+                            ev.app = fe.kind;
+                            ev.source = "hub";
+                            ev.category = "error";
+                            ev.what = "随执行器启动模拟器失败：" + serr;
+                            ev.raw = ev.what;
+                            on_worker_event(step.exec_id, ev);
+                        }
+                    }
+                    std::string uerr;
+                    if (!ensure_emulator_game_latest(fe.emulator_id, uerr, step.exec_id)) {
+                        util::trace("[game-update] preflight failed " + fe.emulator_id + ": " + uerr);
+                    }
+                }
+            }
         }
         std::set<std::string> prepared;   // 每个执行器整串只准备一次
         std::set<std::string> recovered_login;
@@ -3277,6 +3331,24 @@ private:
             });
             if (last) set_running_task(plan.steps[i].exec_id, "");
         }
+        // 随执行器启停：任务串结束（完成、部分失败、失败或停止）后停止本次拉起的模拟器。
+        for (const auto& item : follow_emus) {
+            const std::string& emu_id = item.first;
+            EmulatorInstance ei;
+            if (!emulators_ || !emulators_->get(emu_id, ei)) continue;
+            std::string serr;
+            const bool ok = emulators_->stop(emu_id, serr);
+            AdapterEvent ev;
+            ExecutorEntry fe;
+            ev.app = get_executor(item.second, fe) ? fe.kind : std::string("hub");
+            ev.source = "hub";
+            ev.category = ok ? "emulator" : "error";
+            ev.what = ok ? ("随执行器停止模拟器：" + ei.name)
+                         : ("随执行器停止模拟器失败：" + serr);
+            ev.raw = ev.what;
+            on_worker_event(item.second, ev);
+            util::trace("[emu] follow stop " + emu_id + (ok ? " ok" : (" failed: " + serr)));
+        }
     }
 
     std::vector<mj::Value> accounts_json() const {
@@ -3362,6 +3434,146 @@ private:
         }
         wcfg.set("connect", std::move(conn));
         return wcfg;
+    }
+
+    static long long local_file_size(const std::string& path) {
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (!GetFileAttributesExW(util::utf8_to_wide(path).c_str(), GetFileExInfoStandard, &fad))
+            return -1;
+        LARGE_INTEGER li{};
+        li.HighPart = (LONG)fad.nFileSizeHigh;
+        li.LowPart = fad.nFileSizeLow;
+        return (long long)li.QuadPart;
+    }
+
+    std::string bound_executor_for_emulator(const std::string& emu_id) const {
+        if (!emu_id.empty()) {
+            for (const auto& e : executors()) {
+                if (e.emulator_id == emu_id) return e.id;
+            }
+        }
+        return {};
+    }
+
+    // 检测官方游戏包是否更新；有新包时自动下载、安装到当前实例，并重建该游戏的基础镜像。
+    // 仅在未记录签名时写入基准，避免老数据第一次启动被无故重装。
+    bool ensure_emulator_game_latest_impl(const std::string& emu_id, std::string& err,
+                                          const std::string& exec_hint = std::string()) {
+        err.clear();
+        if (!emulators_ || emu_id.empty()) return true;
+        EmulatorInstance row;
+        if (!emulators_->get(emu_id, row)) { err = "模拟器实例不存在"; return false; }
+        if (row.frozen || row.is_base || row.game.empty()) return true;
+        const auto* preset = EmulatorManager::find_game_preset(row.game);
+        if (!preset || preset->apk_url.empty()) return true;
+        std::lock_guard<std::mutex> run_lock(game_upd_run_mtx_);
+        const double now = util::now_sec();
+        {
+            std::lock_guard<std::mutex> lk(game_upd_mtx_);
+            auto it = game_upd_checked_.find(emu_id);
+            if (it != game_upd_checked_.end() && now - it->second < 60.0) return true;
+            game_upd_checked_[emu_id] = now;
+        }
+        AppSettings st = settings_ ? settings_->get() : AppSettings();
+        auto emit = [&](const std::string& text, const char* cat = "emulator") {
+            std::string id = exec_hint;
+            ExecutorEntry ee;
+            if (id.empty() || !get_executor(id, ee)) id = bound_executor_for_emulator(emu_id);
+            AdapterEvent ev;
+            ev.app = "hub";
+            ev.source = "hub";
+            ev.category = cat;
+            ev.what = text;
+            ev.raw = text;
+            on_worker_event(id, ev);
+            util::trace("[game-update] " + emu_id + " " + text);
+        };
+        const CoreManager::RemoteFileInfo remote =
+            CoreManager::probe_remote_file(preset->apk_url, 10000, &st);
+        if (!remote.ok) {
+            util::trace("[game-update] probe failed emu=" + emu_id + " game=" + row.game);
+            return true;
+        }
+        const std::string remote_sig = remote.signature();
+        if (remote_sig.empty()) return true;
+        EmulatorInstance base;
+        bool has_base = false;
+        if (!row.base_image_id.empty()) has_base = emulators_->get(row.base_image_id, base);
+        if (!has_base) {
+            const std::string bid = emulators_->default_base_id(row.game);
+            if (!bid.empty()) has_base = emulators_->get(bid, base);
+        }
+        std::string current_sig = row.game_sig;
+        if (current_sig.empty() && has_base) current_sig = base.game_sig;
+        if (current_sig.empty()) {
+            std::string serr;
+            if (has_base) emulators_->set_game_signature(base.id, remote_sig, serr);
+            emulators_->set_game_signature(row.id, remote_sig, serr);
+            util::trace("[game-update] baseline " + emu_id + " game=" + row.game + " sig=" + remote_sig);
+            return true;
+        }
+        if (current_sig == remote_sig) {
+            std::string serr;
+            if (row.game_sig != remote_sig) emulators_->set_game_signature(row.id, remote_sig, serr);
+            if (has_base && base.game_sig.empty())
+                emulators_->set_game_signature(base.id, remote_sig, serr);
+            return true;
+        }
+        emit("检测到游戏更新：" + preset->label + "，正在准备更新");
+        const std::string packages = util::data_sub("emulators") + "\\packages";
+        util::ensure_dir(packages);
+        const std::string apk = packages + "\\" + row.game + ".apk";
+        const bool cached = remote.size > 0 && local_file_size(apk) == (long long)remote.size;
+        if (!cached) {
+            const std::string part = apk + ".part";
+            if (!CoreManager::download_file(preset->apk_url, part, nullptr, &st)) {
+                DeleteFileW(util::utf8_to_wide(part).c_str());
+                err = "下载游戏更新失败";
+                emit("游戏更新失败：" + err, "error");
+                return false;
+            }
+            if (!MoveFileExW(util::utf8_to_wide(part).c_str(), util::utf8_to_wide(apk).c_str(),
+                             MOVEFILE_REPLACE_EXISTING) || !util::file_exists(apk)) {
+                DeleteFileW(util::utf8_to_wide(part).c_str());
+                err = "保存游戏更新包失败";
+                emit("游戏更新失败：" + err, "error");
+                return false;
+            }
+        }
+        emit("游戏包已下载，正在安装更新");
+        std::string start_err;
+        if (!emulators_->start(row.id, start_err, 180)) {
+            err = "启动模拟器失败：" + start_err;
+            emit("游戏更新失败：" + err, "error");
+            return false;
+        }
+        if (!emulators_->install_apk(row.id, apk, err)) {
+            err = "安装游戏更新失败：" + err;
+            emit("游戏更新失败：" + err, "error");
+            return false;
+        }
+        std::string serr;
+        emulators_->set_game_signature(row.id, remote_sig, serr);
+        std::string active_base = emulators_->default_base_id(row.game);
+        EmulatorInstance active_row;
+        bool base_ready = false;
+        if (!active_base.empty() && emulators_->get(active_base, active_row))
+            base_ready = active_row.game_sig == remote_sig;
+        if (!base_ready) {
+            emit("正在更新基础镜像：" + preset->label);
+            EmulatorInstance rebuilt;
+            std::string berr;
+            if (!emulators_->rebuild_base_from_apk(row.game, apk, remote_sig, rebuilt, berr)) {
+                err = "更新基础镜像失败：" + berr;
+                emit(err, "error");
+                return false;
+            }
+            util::trace("[game-update] base rebuilt emu=" + emu_id + " game=" + row.game +
+                        " base=" + rebuilt.id + " sig=" + remote_sig);
+            emit("基础镜像已更新：" + preset->label);
+        }
+        emit("游戏更新完成：" + preset->label);
+        return true;
     }
 
     // 绑定的托管模拟器上若游戏进程未打开，自动拉起模拟器并发起游戏启动。
@@ -4052,6 +4264,9 @@ private:
 
     mutable std::mutex dev_mtx_map_lk_;
     std::map<std::string, std::shared_ptr<std::mutex>> dev_mtx_map_;
+    std::mutex game_upd_mtx_;
+    std::mutex game_upd_run_mtx_;
+    std::map<std::string, double> game_upd_checked_;
 };
 
 } // namespace hub

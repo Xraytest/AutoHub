@@ -182,6 +182,16 @@ def run_suite(sandbox, exe):
         check("终末地实例 GPU auto 可用", rc_za == 0 and "GPU_SET" in out_za,
               (out_za + err_za).strip())
         emulators.write_bytes(original_gpu_bytes)
+    # 随执行器启停：参数校验与持久化
+    rejected("follow 拒绝非法开关", ("follow", "emu-test1", "maybe"), 2, "emulators follow")
+    rc_fo, out_fo, err_fo = cli("follow", "emu-test1", "on")
+    row_fo = json.loads(emulators.read_bytes())["emulators"][0]
+    check("follow on 落盘", rc_fo == 0 and "FOLLOW_SET" in out_fo and
+          row_fo.get("follow_executor") is True, (out_fo + err_fo).strip())
+    rc_ff, out_ff, _ = cli("follow", "emu-test1", "off")
+    row_ff = json.loads(emulators.read_bytes())["emulators"][0]
+    check("follow off 清除标记", rc_ff == 0 and "FOLLOW_SET" in out_ff and
+          row_ff.get("follow_executor", False) is False, (out_ff).strip())
     # 基础镜像冻结/隐藏/解绑/禁止调用回归
     rc_f, out_f, err_f = cli("freeze", "emu-test1")
     row_f = json.loads(emulators.read_bytes())["emulators"][0]
@@ -197,6 +207,7 @@ def run_suite(sandbox, exe):
     rejected("冻结基础镜像不可启动", ("start", "emu-test1"), 1, "基础镜像已冻结")
     rejected("冻结基础镜像不可修改 GPU", ("gpu", "emu-test1", "auto"), 1, "基础镜像已冻结")
     rejected("冻结基础镜像不可绑定执行器", ("bind", "exec-maa1", "emu-test1"), 1, "冻结")
+    rejected("冻结基础镜像不可设置随执行器启停", ("follow", "emu-test1", "on"), 1, "基础镜像已冻结")
     rc_u, out_u, err_u = cli("unfreeze", "emu-test1")
     row_u = json.loads(emulators.read_bytes())["emulators"][0]
     check("unfreeze 清除基础镜像标记", rc_u == 0 and "UNFROZEN" in out_u and

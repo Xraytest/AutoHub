@@ -2794,6 +2794,18 @@ static bool log_starts_with(const std::string& s, const char* prefix) {
 }
 
 static bool src_log_split(const std::string& line, std::string& level, std::string& msg) {
+    const std::string bar = " \xE2\x94\x82 ";
+    size_t bar_pos = line.find(bar);
+    if (bar_pos != std::string::npos) {
+        std::string left = log_trim_ws(line.substr(0, bar_pos));
+        size_t eol = left.find_first_of(" \t\r\n");
+        level = log_trim_ws(eol == std::string::npos ? left : left.substr(0, eol));
+        for (char& c : level) {
+            if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+        }
+        msg = log_trim_ws(line.substr(bar_pos + bar.size()));
+        return !level.empty() && !msg.empty();
+    }
     const std::string sep = " | ";
     size_t p1 = line.find(sep);
     if (p1 == std::string::npos) return false;
@@ -2825,7 +2837,17 @@ static bool src_log_noise(const std::string& level, const std::string& msg) {
     }
     if (level == "WARNING") {
         return log_starts_with(msg, "No emulator instance with") ||
-               log_starts_with(msg, "Failed to check check_mumu_app_keep_alive");
+               log_starts_with(msg, "Failed to check check_mumu_app_keep_alive") ||
+               log_starts_with(msg, "Starting from current page is not supported") ||
+               log_starts_with(msg, "Supported page:") ||
+               log_starts_with(msg, "Saving error:");
+    }
+    if (level == "INFO") {
+        // SRC 启动/调度阶段会输出大量 [配置名] 状态行；展示层只保留玩家可读进展。
+        if (!msg.empty() && msg[0] == '[') {
+            const size_t close = msg.find(']');
+            if (close != std::string::npos && close > 1) return true;
+        }
     }
     static const char* prefixes[] = {
         "[AdbClient]", "[AdbBinary]", "[AdbDevice]", "[u2.Device]", "[Device Orientation]",
@@ -2836,6 +2858,10 @@ static bool src_log_noise(const std::string& level, const std::string& msg) {
         "Start video stream loop thread", "Scrcpy server is up", "newCommandTimeout updated",
         "Save config ", "Bind task ", "Unknown ui page", "FIND EMULATOR INSTANCE", "DETECT DEVICE",
         "DEVICE", "SUPPORT REWARD", "START", "App activity is already started", "<<<",
+        "Task call: ", "No provider specified, skip sending", "already connected to ",
+        "Here are the available devices", "127.0.0.1:", "b'[server]", "'page_",
+        "Dungeon.", "Rogue.", "Alas.", "Assignment.", "BattlePass.", "DailyQuest.",
+        "DailyActivity.", "DungeonDouble.",
     };
     for (const char* p : prefixes) {
         if (log_starts_with(msg, p)) return true;
@@ -2960,6 +2986,10 @@ static bool format_event_summary(const mj::Value& e, std::wstring& out, int& sev
     if (what == "SrcLog") return format_src_log_line(e.get_str("raw", ""), out, severity);
     std::string text = what;
     if (app == "maa" || app == "maaend") {
+        if (what == "SubTaskStart" || what == "SubTaskCompleted" || what == "SubTaskStopped")
+            return false;
+        if (log_starts_with(what, "Context.Task.") && what != "Context.Task.Failed")
+            return false;
         if (what == "TaskChainStart") text = "开始任务";
         else if (what == "TaskChainCompleted") text = "任务完成";
         else if (what == "TaskChainStopped") text = "任务已停止";
@@ -3075,16 +3105,12 @@ void AutoHubWindow::draw_log_column(RECT area, const std::string& id, const std:
             out_col = gui_.theme.ok;
             return true;
         }
-        if (what == "SubTaskStart" || what == "SubTaskCompleted" || what == "SubTaskError" || what == "SubTaskStopped") {
+        if (what == "SubTaskStart" || what == "SubTaskCompleted" || what == "SubTaskStopped")
+            return false;
+        if (what == "SubTaskError") {
             std::string sub = det.get_str("subtask", "");
-            std::string verb = what == "SubTaskStart" ? "\u6267\u884c\u5b50\u4efb\u52a1\uff1a"
-                             : what == "SubTaskCompleted" ? "\u5b50\u4efb\u52a1\u5b8c\u6210\uff1a"
-                             : what == "SubTaskStopped" ? "\u5b50\u4efb\u52a1\u5df2\u505c\u6b62\uff1a"
-                             : "\u5b50\u4efb\u52a1\u5931\u8d25\uff1a";
-            out_text = verb + (sub.empty() ? tname : sub);
-            out_col = what == "SubTaskError" ? gui_.theme.err
-                    : what == "SubTaskCompleted" ? gui_.theme.ok
-                    : what == "SubTaskStopped" ? gui_.theme.warn : gui_.theme.text;
+            out_text = "子任务失败：" + (sub.empty() ? tname : sub);
+            out_col = gui_.theme.err;
             return true;
         }
         if (what == "RecruitTagsDetected" && d && d->is_object()) {
@@ -3323,6 +3349,13 @@ void AutoHubWindow::draw_log_column(RECT area, const std::string& id, const std:
             }
             out_text = (action == "Starting" ? "等待画面静止：" : "画面已静止：") + name;
             out_col = gui_.theme.dim;
+            return true;
+        }
+        if (prefix == "Context.Task") {
+            if (action != "Failed") return false;
+            out_text = "子任务失败：" + name;
+            if (!reason.empty()) out_text += "（" + reason_cn(reason) + "）";
+            out_col = gui_.theme.err;
             return true;
         }
         std::string label;
@@ -10004,14 +10037,37 @@ void AutoHubWindow::page_emulators(RECT content) {
                               { card.left + 96, card.top + 58, card.left + 296, card.top + 82 },
                               bopts, bidx);
         if (emu_busy) bsel = -1;   // 进行中不接受再次改绑，避免连点排两条相反的绑定
-        gui_.text_clipped({ card.left + 304, card.top + 62, card.right - 12, card.top + 82 },
+        const bool follow_on = em.get_bool("follow_executor", false);
+        gui_.text_clipped({ card.left + 304, card.top + 62, card.right - 144, card.top + 82 },
                           emu_busy ? gui::widen(pending)
                                    : (bound_names.empty()
                                           ? std::wstring(L"未绑定：启动执行器时不会自动拉起模拟器")
-                                          : (L"已绑定 " + bound_names + L"：启动执行器会先拉起本模拟器")),
+                                          : (follow_on
+                                                ? (L"已绑定 " + bound_names + L"：随执行器启停")
+                                                : (L"已绑定 " + bound_names + L"：启动时自动拉起"))),
                           emu_busy ? gui_.theme.warn
                                    : (bound_names.empty() ? gui_.theme.dim : gui_.theme.primary),
                           gui_.font_small);
+        CheckState fst = (follow_on && !bound_names.empty()) ? CheckState::On : CheckState::Off;
+        if (gui_.checkbox3(("emu-follow-" + id).c_str(),
+                           { card.right - 136, card.top + 60, card.right - 12, card.top + 80 },
+                           L"随执行器启停", fst, nullptr, true,
+                           !emu_busy && !bound_names.empty())) {
+            const bool next_follow = fst == CheckState::On;
+            post_emu_action(id, next_follow ? "已受理：开启随执行器启停…" : "已受理：关闭随执行器启停…",
+                [this, id, name, next_follow] {
+                    std::string err;
+                    const bool ok = hub_->emulators().set_follow_executor(id, next_follow, err);
+                    {
+                        std::lock_guard<std::mutex> lk(msg_mtx_);
+                        emu_pending_.erase(id);
+                        emu_msg_ = ok ? (next_follow ? ("已开启 " + name + " 随执行器启停")
+                                                     : ("已关闭 " + name + " 随执行器启停"))
+                                      : ("设置随执行器启停失败：" + err);
+                    }
+                    refresh_snapshot();
+                }, "设置随执行器启停");
+        }
         if (bsel >= 0 && bsel != bidx) {
             const bool do_bind = bsel > 0;
             const std::string target = do_bind ? bexec_ids[(size_t)(bsel - 1)] : std::string();
@@ -10162,12 +10218,15 @@ void AutoHubWindow::page_emulators(RECT content) {
             if (gui_.button(("emu-game-" + id).c_str(), game_b, L"打开游戏", 0, can_view && !emu_busy)) {
                 post_emu_action(id, "已受理：打开游戏…",
                     [this, id] {
-                        std::string message, err;
-                        const bool ok = hub_->emulators().launch_game(id, message, err);
+                        std::string uerr, message, err;
+                        const bool update_ok = hub_->ensure_emulator_game_latest(id, uerr);
+                        const bool ok = update_ok && hub_->emulators().launch_game(id, message, err);
                         {
                             std::lock_guard<std::mutex> lk(msg_mtx_);
                             emu_pending_.erase(id);
-                            emu_msg_ = ok ? std::move(message) : ("打开游戏失败：" + err);
+                            emu_msg_ = !update_ok
+                                ? ("游戏更新失败：" + uerr)
+                                : (ok ? std::move(message) : ("打开游戏失败：" + err));
                         }
                     }, "打开游戏");
             }
@@ -10407,6 +10466,13 @@ void AutoHubWindow::run_emu_base_build(const std::string& game) {
             fail("冻结基础镜像失败：" + err);
             finish();
             return;
+        }
+        {
+            const CoreManager::RemoteFileInfo ri = CoreManager::probe_remote_file(preset->apk_url, 10000, &st);
+            if (ri.ok) {
+                std::string serr;
+                hub_->emulators().set_game_signature(created.id, ri.signature(), serr);
+            }
         }
         refresh_snapshot();
         {

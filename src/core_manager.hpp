@@ -804,6 +804,89 @@ public:
         return http_get(url, timeout_ms, settings, headers);
     }
 
+    struct RemoteFileInfo {
+        bool ok = false;
+        unsigned long status = 0;
+        long long size = 0;
+        std::string etag;
+        std::string last_modified;
+        std::string final_url;
+        std::string signature() const {
+            std::string url = final_url;
+            const size_t q = url.find('?');
+            if (q != std::string::npos) url.resize(q);
+            std::string s = etag + "|" + last_modified + "|" + std::to_string(size);
+            if (etag.empty() && last_modified.empty()) s += "|" + url;
+            return s;
+        }
+    };
+
+    // 只读取重定向后的响应头，用于检测官方游戏包是否变化（不下载正文）。
+    static RemoteFileInfo probe_remote_file(const std::string& url, int timeout_ms = 10000,
+                                            const AppSettings* settings = nullptr) {
+        RemoteFileInfo info;
+        std::wstring host, path;
+        INTERNET_PORT port;
+        bool https = true;
+        parse_url(url, host, path, port, https);
+        HINTERNET session = open_session(timeout_ms, settings);
+        if (!session) return info;
+        HINTERNET conn = WinHttpConnect(session, host.c_str(), port, 0);
+        if (!conn) { WinHttpCloseHandle(session); return info; }
+        HINTERNET req = WinHttpOpenRequest(conn, L"GET", path.c_str(), nullptr,
+                                           WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                           https ? WINHTTP_FLAG_SECURE : 0);
+        if (!req) { WinHttpCloseHandle(conn); WinHttpCloseHandle(session); return info; }
+        DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+        WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect));
+        const wchar_t* range = L"Range: bytes=0-0\r\n";
+        const bool sent = WinHttpSendRequest(req, range, (DWORD)-1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+                          WinHttpReceiveResponse(req, nullptr);
+        if (!sent) { WinHttpCloseHandle(req); WinHttpCloseHandle(conn); WinHttpCloseHandle(session); return info; }
+        DWORD code = 0, csz = sizeof(code);
+        WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &code, &csz, WINHTTP_NO_HEADER_INDEX);
+        info.status = code;
+        auto query_text = [&](DWORD flag) -> std::string {
+            DWORD sz = 0;
+            WinHttpQueryHeaders(req, flag, WINHTTP_HEADER_NAME_BY_INDEX,
+                                WINHTTP_NO_OUTPUT_BUFFER, &sz, WINHTTP_NO_HEADER_INDEX);
+            if (sz < 2) return {};
+            std::vector<wchar_t> buf(sz / sizeof(wchar_t) + 2, L'\0');
+            if (!WinHttpQueryHeaders(req, flag, WINHTTP_HEADER_NAME_BY_INDEX,
+                                     buf.data(), &sz, WINHTTP_NO_HEADER_INDEX)) return {};
+            size_t len = wcslen(buf.data());
+            return util::wide_to_utf8(std::wstring(buf.data(), len));
+        };
+        info.etag = query_text(WINHTTP_QUERY_ETAG);
+        info.last_modified = query_text(WINHTTP_QUERY_LAST_MODIFIED);
+        const std::string cr = query_text(WINHTTP_QUERY_CONTENT_RANGE);
+        const size_t slash = cr.rfind('/');
+        if (slash != std::string::npos && slash + 1 < cr.size()) {
+            try { info.size = std::stoll(cr.substr(slash + 1)); } catch (...) { info.size = 0; }
+        }
+        if (info.size <= 0) {
+            DWORD len = 0, lsz = sizeof(len);
+            if (WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                                    WINHTTP_HEADER_NAME_BY_INDEX, &len, &lsz, WINHTTP_NO_HEADER_INDEX))
+                info.size = len;
+        }
+        DWORD usz = 0;
+        WinHttpQueryOption(req, WINHTTP_OPTION_URL, WINHTTP_NO_OUTPUT_BUFFER, &usz);
+        if (usz >= sizeof(wchar_t)) {
+            std::vector<wchar_t> ubuf(usz / sizeof(wchar_t) + 2, L'\0');
+            DWORD got = usz;
+            if (WinHttpQueryOption(req, WINHTTP_OPTION_URL, ubuf.data(), &got))
+                info.final_url = util::wide_to_utf8(std::wstring(ubuf.data()));
+        }
+        info.ok = code >= 200 && code < 300 &&
+                  (!info.etag.empty() || !info.last_modified.empty() || !info.final_url.empty());
+        WinHttpCloseHandle(req);
+        WinHttpCloseHandle(conn);
+        WinHttpCloseHandle(session);
+        return info;
+    }
+
     // POST JSON：返回 true 表示请求完成并收到响应（任意状态码；与官方评价接口一致），false 表示网络异常。
     static bool post_json(const std::string& url, const std::string& body, std::string& response,
                           int timeout_ms = 15000, const AppSettings* settings = nullptr,

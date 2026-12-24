@@ -363,7 +363,18 @@ private:
         return in.substr(a, b - a);
     }
     // StarRailCopilot 日志行：'2026-... 00:09:29.599 | INFO | 消息'。
+    // 兼容日志文件（时间 | LEVEL | 消息）和进程 stdout（LEVEL 时间 │ 消息）两种格式。
     static bool split_src_log(const std::string& line, std::string& level, std::string& message) {
+        const std::string bar = " \xE2\x94\x82 ";
+        size_t bar_pos = line.find(bar);
+        if (bar_pos != std::string::npos) {
+            std::string left = trim_copy(line.substr(0, bar_pos));
+            size_t eol = left.find_first_of(" \t\r\n");
+            level = trim_copy(eol == std::string::npos ? left : left.substr(0, eol));
+            for (char& c : level) c = (char)std::toupper((unsigned char)c);
+            message = trim_copy(line.substr(bar_pos + bar.size()));
+            return !level.empty() && !message.empty();
+        }
         const std::string sep = " | ";
         size_t p1 = line.find(sep);
         if (p1 == std::string::npos) return false;

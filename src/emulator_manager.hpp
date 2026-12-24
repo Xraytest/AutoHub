@@ -70,6 +70,9 @@ struct EmulatorInstance {
     bool headless = true;
     bool is_base = false;           // 基础镜像（克隆源，冻结且不在托管列表显示）
     bool frozen = false;            // 已冻结：不可启动/修改/删除/绑定
+    bool superseded = false;        // 旧基础镜像：仅保留给既有克隆作父盘，不再供新克隆
+    bool follow_executor = false;   // 随绑定执行器启停：执行器任务结束后自动停止
+    std::string game_sig;           // 最近一次安装/构建时的官方游戏包签名
     std::string base_image_id;      // 克隆来源的基础镜像 id；空=非克隆
     double created_at = 0;
 
@@ -98,6 +101,9 @@ struct EmulatorInstance {
         v.set("headless", headless);
         if (is_base) v.set("is_base", true);
         if (frozen) v.set("frozen", true);
+        if (superseded) v.set("superseded", true);
+        if (follow_executor) v.set("follow_executor", true);
+        if (!game_sig.empty()) v.set("game_sig", game_sig);
         if (!base_image_id.empty()) v.set("base_image_id", base_image_id);
         v.set("image_tag", "mumu-core");
         v.set("adb_serial", adb_serial());
@@ -127,6 +133,9 @@ struct EmulatorInstance {
         e.headless = v.get_bool("headless", true);
         e.is_base = v.get_bool("is_base", false);
         e.frozen = v.get_bool("frozen", false);
+        e.superseded = v.get_bool("superseded", false);
+        e.follow_executor = v.get_bool("follow_executor", false);
+        e.game_sig = v.get_str("game_sig", "");
         e.base_image_id = v.get_str("base_image_id", "");
         if (const auto* created = v.find("created_at")) e.created_at = created->as_double();
         if (!v.find("index") && e.port >= 16484) e.index = e.port - 16484;
@@ -288,12 +297,17 @@ public:
     }
 
     // 冻结基础镜像 id（用于克隆）；game 非空时优先匹配同游戏基础镜像。
+    // 游戏更新会生成新的基础镜像并把旧镜像标为 superseded（旧克隆仍可凭 base_image_id 使用）。
     std::string default_base_id(const std::string& game = "") const {
         std::lock_guard<std::mutex> lk(mtx_);
+        std::string best;
+        double best_ts = -1.0;
         for (const auto& x : instances_) {
-            if (x.is_base && x.frozen && (game.empty() || x.game == game)) return x.id;
+            if (!x.is_base || !x.frozen || x.superseded) continue;
+            if (!game.empty() && x.game != game) continue;
+            if (best.empty() || x.created_at >= best_ts) { best = x.id; best_ts = x.created_at; }
         }
-        return {};
+        return best;
     }
 
     // 创建实例：若该游戏已有冻结基础镜像则自动从基础镜像克隆；否则从原厂模板新建。
@@ -330,7 +344,8 @@ public:
             err.clear();
         }
         const std::string target_game = game.empty() ? base.game : game;
-        return create_internal(target_game, name, vm_dir(base.index), base.id, out, err, cpu_cores, ram_mb);
+        return create_internal(target_game, name, vm_dir(base.index), base.id, out, err, cpu_cores, ram_mb,
+                               base.game_sig);
     }
 
     // 冻结为基础镜像：先停止 VM，再持久化 is_base+frozen；基础镜像不显示在托管列表且不可被调用。
@@ -420,7 +435,8 @@ public:
     bool create_internal(const std::string& game, const std::string& name,
                          const std::string& base_vm_dir, const std::string& base_image_id,
                          EmulatorInstance& out, std::string& err,
-                         int cpu_cores = 4, int ram_mb = 5120) {
+                         int cpu_cores = 4, int ram_mb = 5120,
+                         const std::string& game_sig = std::string()) {
         err.clear();
         if (!valid_performance(cpu_cores, ram_mb, err)) return false;
         const auto* preset = find_game_preset(game);
@@ -476,6 +492,7 @@ public:
         row.ram_mb = ram_mb;
         row.dpi = 280;
         row.base_image_id = base_image_id;
+        row.game_sig = game_sig;
         row.created_at = util::now_sec();
         if (!mumu_provision::create(index, row.width, row.height, err, base_vm_dir,
                                     row.cpu_cores, row.ram_mb)) return false;
@@ -534,6 +551,7 @@ public:
                                                                const EmulatorInstance& row) {
             std::string state;
             if (!core.state(state, why) || state != "running") {
+                if (!repair_vm_media_registry(row, why)) return false;
                 if (!apply_performance_xml(row, why)) return false;
             }
             return core.start(std::clamp(timeout_sec, 1, 300), why, true);
@@ -553,6 +571,7 @@ public:
                                                                const EmulatorInstance& row) {
             if (!core.prepare_gpu(why)) return false;
             if (!core.stop(why)) return false;
+            if (!repair_vm_media_registry(row, why)) return false;
             if (!apply_performance_xml(row, why)) return false;
             return core.start(std::clamp(timeout_sec, 1, 300), why, true);
         });
@@ -1063,6 +1082,98 @@ public:
         return true;
     }
 
+    // 随绑定执行器启停：仅影响任务结束后是否自动停止，运行前仍按绑定关系拉起。
+    bool set_follow_executor(const std::string& id, bool enabled, std::string& err) {
+        err.clear();
+        auto tx = registry_lock(15000);
+        if (!tx.acquired) return fail(err, "模拟器管理操作正在进行");
+        std::lock_guard<std::mutex> guard(mtx_);
+        EmulatorInstance row;
+        if (!current_locked(id, row, err)) return false;
+        if (row.frozen || row.is_base) return fail(err, "基础镜像已冻结，不能修改随执行器启停");
+        if (row.follow_executor == enabled) return true;
+        auto next = instances_;
+        for (auto& item : next) {
+            if (item.id == id) { item.follow_executor = enabled; break; }
+        }
+        if (!persist(next, err)) return false;
+        instances_.swap(next);
+        return true;
+    }
+
+    // 记录某个实例/基础镜像当前安装的官方游戏包签名（归档到 emulators.json）。
+    bool set_game_signature(const std::string& id, const std::string& signature, std::string& err) {
+        err.clear();
+        auto tx = registry_lock(15000);
+        if (!tx.acquired) return fail(err, "模拟器管理操作正在进行");
+        std::lock_guard<std::mutex> guard(mtx_);
+        EmulatorInstance row;
+        if (!current_locked(id, row, err)) return false;
+        if (row.game_sig == signature) return true;
+        auto next = instances_;
+        for (auto& item : next) {
+            if (item.id == id) { item.game_sig = signature; break; }
+        }
+        if (!persist(next, err)) return false;
+        instances_.swap(next);
+        return true;
+    }
+
+    // 用最新官方安装包重建本游戏的基础镜像：旧基础镜像保留给既有克隆作父盘，
+    // 新镜像标记为当前默认（新克隆使用），旧镜像标为 superseded 不再被 default_base_id 选中。
+    bool rebuild_base_from_apk(const std::string& game, const std::string& apk_path,
+                               const std::string& signature, EmulatorInstance& out,
+                               std::string& err) {
+        err.clear();
+        const auto* preset = find_game_preset(game);
+        if (!preset) return fail(err, "未知游戏类型: " + game);
+        if (!util::file_exists(apk_path)) return fail(err, "游戏安装包不存在: " + apk_path);
+        std::string base_name = preset->label + "·基础镜像";
+        {
+            std::lock_guard<std::mutex> guard(mtx_);
+            std::set<std::string> names;
+            for (const auto& item : instances_) names.insert(item.name);
+            for (int n = 2; names.count(base_name); ++n)
+                base_name = preset->label + "·基础镜像" + std::to_string(n);
+        }
+        EmulatorInstance temp;
+        if (!create_internal(game, base_name, "", "", temp, err, 4, 5120)) return false;
+        auto cleanup = [&]() {
+            EmulatorInstance cur;
+            if (!get(temp.id, cur) || cur.is_base || cur.frozen) return;
+            std::string ignored;
+            stop(temp.id, ignored);
+            remove(temp.id, ignored);
+        };
+        if (!start(temp.id, err, 180)) { cleanup(); return false; }
+        if (!install_apk(temp.id, apk_path, err)) { cleanup(); return false; }
+        if (!stop(temp.id, err)) { cleanup(); return false; }
+        if (!freeze(temp.id, err)) { cleanup(); return false; }
+        {
+            auto tx = registry_lock(15000);
+            if (!tx.acquired) return fail(err, "模拟器管理操作正在进行");
+            std::lock_guard<std::mutex> guard(mtx_);
+            if (!reload_locked(err)) return false;
+            auto next = instances_;
+            bool found = false;
+            for (auto& item : next) {
+                if (item.id == temp.id) {
+                    item.game_sig = signature;
+                    item.superseded = false;
+                    out = item;
+                    found = true;
+                } else if (item.is_base && item.game == game) {
+                    item.superseded = true;
+                }
+            }
+            if (!found) return fail(err, "新基础镜像未登记: " + temp.id);
+            if (!persist(next, err)) return false;
+            instances_.swap(next);
+        }
+        util::trace("[emu] base rebuilt game=" + game + " id=" + out.id + " sig=" + signature);
+        return true;
+    }
+
     // MuMu Core 以 headless 启动时 guest 的 nemuinput 服务会每 5 秒重启一次，短暂创建
     // 带 TOUCH 能力的 uinput 触屏（Xiaomi Input）后退出；触屏有无切换触发 Android
     // TOUCHSCREEN 配置变更，未声明 configChanges 的 Activity（如米哈游 SDK 登录页）被销毁
@@ -1351,6 +1462,50 @@ private:
         if (!util::read_file(path, xml)) return fail(err, "无法读取 VM 配置: " + path);
         if (!replace_performance_xml(xml, row.cpu_cores, row.ram_mb)) return true;
         if (!util::write_file(path, xml)) return fail(err, "无法写入 VM 性能配置: " + path);
+        return true;
+    }
+    // MuMu VMM 在异常关闭/清理后可能把 .nemu 的 MediaRegistry 重写成只剩 system.vdi，
+    // 导致下次 registervm 报“Could not find an open hard disk / Medium ... still attached”。
+    // 启动前按实际 data/ota 子盘 UUID 补齐缺失的媒体登记；已在运行时不改配置。
+    bool repair_vm_media_registry(const EmulatorInstance& row, std::string& err) const {
+        err.clear();
+        const std::string dir = vm_dir(row.index);
+        const std::string path = dir + "\\" + MumuCore::vm_name(row.index) + ".nemu";
+        std::string xml;
+        if (!util::read_file(path, xml)) return fail(err, "无法读取 VM 配置: " + path);
+        size_t close_pos = xml.find("</HardDisks>");
+        if (close_pos == std::string::npos)
+            return fail(err, "VM 配置缺少 HardDisks 段: " + path);
+        EmulatorInstance base;
+        bool has_base = false;
+        if (!row.base_image_id.empty()) {
+            EmulatorInstance found;
+            if (get(row.base_image_id, found)) { base = found; has_base = true; }
+        }
+        std::string added;
+        for (const auto& filename : { std::string("data.vdi"), std::string("ota.vdi") }) {
+            const std::string disk = dir + "\\" + filename;
+            uint32_t dtype = 0;
+            GUID duuid{}, dmod{};
+            if (!mumu_provision::inspect_vdi(disk, dtype, duuid, dmod, err)) return false;
+            const std::string uuid_text = mumu_provision::detail::uuid(duuid);
+            if (xml.find("<HardDisk uuid=\"{" + uuid_text + "}\"") != std::string::npos)
+                continue;
+            if (has_base) {
+                const std::string parent = vm_dir(base.index) + "\\" + filename;
+                if (!util::file_exists(parent))
+                    return fail(err, "基础镜像缺少磁盘，无法修复 VM 媒体表: " + parent);
+                added += "\n        " + mumu_provision::diff_registry_xml(parent, disk);
+            } else {
+                added += "\n        " + mumu_provision::normal_registry_xml(duuid, filename.c_str());
+            }
+            util::trace("[emu] repaired media registry entry " + filename + " for index " + std::to_string(row.index));
+        }
+        if (added.empty()) return true;
+        close_pos = xml.find("</HardDisks>");
+        if (close_pos == std::string::npos) return fail(err, "VM 配置缺少 HardDisks 段: " + path);
+        xml.insert(close_pos, added + "\n      ");
+        if (!util::write_file(path, xml)) return fail(err, "无法写入修复后的 VM 配置: " + path);
         return true;
     }
     bool open_vm(const EmulatorInstance& row, MumuCore& core, bool inspect_tree, std::string& err, const std::string& expected_uuid = {}) const {
