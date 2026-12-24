@@ -4574,7 +4574,15 @@ void AutoHubWindow::page_executors(RECT content) {
         post_action([this, kind, label] {
             std::string id = hub_->create_executor(kind, label, "");
             if (id.empty()) {
-                set_notice("创建失败：没有可用核心，请先在「核心管理」中登记或下载核心");
+                const std::string why = hub_->last_executor_error();
+                const std::string kind_name = kind == "maa" ? "MAA"
+                                            : (kind == "maaend" ? "MaaEnd" : "StarRailCopilot");
+                if (why.find("没有可用核心") != std::string::npos) {
+                    show_core_download_ = true;
+                    set_notice("还没有 " + kind_name + " 核心，已打开下载窗口；下载完成后会自动创建默认执行器");
+                } else {
+                    set_notice("创建失败：" + why);
+                }
                 return;
             }
             hub_->ensure_worker(id);
@@ -12549,7 +12557,18 @@ void AutoHubWindow::action_create_executor() {
     }
     std::string id = hub_->create_executor(kind, label, "");
     if (id.empty()) {
-        set_notice("创建失败：没有可用核心，请先在「核心管理」中登记或下载核心");
+        const std::string why = hub_->last_executor_error();
+        const std::string kind_name = kind == "maa" ? "MAA"
+                                    : (kind == "maaend" ? "MaaEnd" : "StarRailCopilot");
+        if (why.find("没有可用核心") != std::string::npos) {
+            // 引导页第 1 步承诺“自动准备对应核心”：缺核心时直接弹出下载窗口，
+            // 下载完成后 action_auto_update 会自动创建该类型的默认执行器。
+            show_new_exec_ = false;
+            show_core_download_ = true;
+            set_notice("还没有 " + kind_name + " 核心，已打开下载窗口；下载完成后会自动创建默认执行器");
+        } else {
+            set_notice("创建失败：" + why);
+        }
         return;
     }
     selected_exec_ = id;

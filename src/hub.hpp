@@ -382,17 +382,25 @@ public:
         return true;
     }
 
-    // 创建执行器：kind + label + account + core（core 为空用默认核心）
+    // 创建执行器：kind + label + account + core（core 为空用默认核心）。
+    // 失败原因写进 last_executor_error()，界面据此提示，不再一律报“没有可用核心”。
     std::string create_executor(const std::string& kind, const std::string& label,
                                 const std::string& account_id = "",
                                 const std::string& core_id = "") {
+        last_exec_error_.clear();
         CoreInfo core;
         if (!core_id.empty()) {
-            if (!cores_->get(core_id, core)) return "";
+            if (!cores_->get(core_id, core)) {
+                last_exec_error_ = "核心不存在: " + core_id;
+                return "";
+            }
         } else {
             core = cores_->default_core(kind);
         }
-        if (core.id.empty()) return "";
+        if (core.id.empty()) {
+            last_exec_error_ = "没有可用核心，请先下载或导入核心";
+            return "";
+        }
 
         ExecutorEntry e;
         e.id = "exec-" + util::random_hex(6);
@@ -406,10 +414,17 @@ public:
 
         {
             std::lock_guard<std::mutex> lk(mtx_);
+            ensure_exec_state_loaded();
             auto staged = executors_;
-            if (!staged.emplace(e.id, e).second) return "";
+            if (!staged.emplace(e.id, e).second) {
+                last_exec_error_ = "执行器 id 冲突，请重试";
+                return "";
+            }
             std::string err;
-            if (!persist_executors_locked(staged, err)) return "";
+            if (!persist_executors_locked(staged, err)) {
+                last_exec_error_ = err;
+                return "";
+            }
             executors_.emplace(e.id, e);
         }
         rebind_schedules();
@@ -417,10 +432,14 @@ public:
         return e.id;
     }
 
+    // 最近一次执行器写操作失败的原因（成功时清空）。
+    const std::string& last_executor_error() const { return last_exec_error_; }
+
     bool remove_executor(const std::string& id) {
         std::shared_ptr<WorkerClient> old;
         {
             std::lock_guard<std::mutex> lk(mtx_);
+            ensure_exec_state_loaded();
             auto it = executors_.find(id);
             if (it == executors_.end()) return false;
             auto staged = executors_;
@@ -452,6 +471,7 @@ public:
         std::vector<std::string> restart;
         {
             std::lock_guard<std::mutex> lk(mtx_);
+            ensure_exec_state_loaded();
             EmulatorInstance inst;
             if (emu_id.empty()) { err = "请输入模拟器实例 ID"; return false; }
             if (!emulators_->get_current(emu_id, inst, err)) return false;
@@ -490,6 +510,7 @@ public:
         std::vector<std::string> restart;
         {
             std::lock_guard<std::mutex> lk(mtx_);
+            ensure_exec_state_loaded();
             auto it = executors_.find(id);
             if (it == executors_.end()) {
                 err = "执行器不存在: " + id;
@@ -2716,6 +2737,7 @@ public:
         std::vector<std::string> ids;
         {
             std::lock_guard<std::mutex> lk(mtx_);
+            ensure_exec_state_loaded();
             for (auto& kv : executors_) ids.push_back(kv.first);
         }
         if (ids.empty()) return;
@@ -2728,24 +2750,23 @@ public:
 
     // 为每个已安装核心类型创建默认执行器（无核心时不创建，由 UI 引导拉取）
     void ensure_default_executors() {
-        std::vector<ExecutorEntry> existing = executors();
-        bool has_maa = std::any_of(existing.begin(), existing.end(), [](const ExecutorEntry& e) {
-            return e.kind == "maa";
-        });
-        bool has_end = std::any_of(existing.begin(), existing.end(), [](const ExecutorEntry& e) {
-            return e.kind == "maaend";
-        });
-        bool has_src = std::any_of(existing.begin(), existing.end(), [](const ExecutorEntry& e) {
-            return e.kind == "src";
-        });
-        if (!has_maa && !cores_->default_core("maa").id.empty()) {
-            create_executor("maa", "MAA 默认实例");
-        }
-        if (!has_end && !cores_->default_core("maaend").id.empty()) {
-            create_executor("maaend", "MaaEnd 默认实例");
-        }
-        if (!has_src && !cores_->default_core("src").id.empty()) {
-            create_executor("src", "StarRailCopilot 默认实例");
+        { std::lock_guard<std::mutex> lk(mtx_); ensure_exec_state_loaded(); }
+        struct Def { const char* kind; const char* label; };
+        const Def defs[] = {
+            { "maa", "MAA 默认实例" },
+            { "maaend", "MaaEnd 默认实例" },
+            { "src", "StarRailCopilot 默认实例" },
+        };
+        for (const auto& d : defs) {
+            // 每种类型单独重取列表：首个 create 若触发了核验基线自愈（见
+            // persist_executors_locked），后面的类型就不会再重复建默认实例。
+            std::vector<ExecutorEntry> existing = executors();
+            bool has = std::any_of(existing.begin(), existing.end(), [&](const ExecutorEntry& e) {
+                return e.kind == d.kind;
+            });
+            if (has || cores_->default_core(d.kind).id.empty()) continue;
+            if (create_executor(d.kind, d.label).empty())
+                util::trace(std::string("[exec] default ") + d.kind + " create failed: " + last_exec_error_);
         }
     }
 
@@ -4069,8 +4090,15 @@ private:
 
     void load_executors() {
         ExecutorFileLock disk_lock;
+        if (!disk_lock) {
+            util::trace("[exec] load skipped: file lock busy");
+            return;
+        }
         mj::Value entries;
-        if (!disk_lock || !read_executor_file(executor_disk_bytes_, executor_disk_exists_, entries)) return;
+        if (!read_executor_file(executor_disk_bytes_, executor_disk_exists_, entries)) {
+            util::trace("[exec] load skipped: executors.json unreadable");
+            return;
+        }
         executor_disk_loaded_ = true;
         for (const auto& e : entries.items()) {
             ExecutorEntry entry = ExecutorEntry::from_json(e);
@@ -4082,6 +4110,12 @@ private:
             }
             executors_[entry.id] = entry;
         }
+    }
+
+    // 需持 mtx_：启动时锁竞争/读盘失败会让核验基线缺失，此后任何写操作都应先
+    // 补取基线，而不是让整个进程生命周期内的执行器增删改被永久拒绝。
+    void ensure_exec_state_loaded() {
+        if (!executor_disk_loaded_) load_executors();
     }
 
     // 绑定前置：只有 MAA / MaaEnd 能挂托管模拟器，实例必须真实存在。
@@ -4137,6 +4171,13 @@ private:
                                   std::string& err) {
         ExecutorFileLock disk_lock;
         if (!disk_lock) { err = "无法锁定执行器配置，请稍后重试"; return false; }
+        // 兜底：上游入口都会先补取基线；真到这里说明基线仍缺失。重载后让调用方
+        // 用新基线重试，避免拿陈旧 staged 快照覆盖磁盘。
+        if (!executor_disk_loaded_) {
+            load_executors();
+            err = "执行器状态已重新加载，请重试本次操作";
+            return false;
+        }
         std::string bytes;
         bool exists = false;
         mj::Value entries;
@@ -4240,6 +4281,7 @@ private:
 
     mutable std::mutex mtx_;
     std::string executor_disk_bytes_;
+    std::string last_exec_error_;
     bool executor_disk_exists_ = false;
     bool executor_disk_loaded_ = false;
     std::map<std::string, ExecutorEntry> executors_;
