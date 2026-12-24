@@ -2907,6 +2907,25 @@ static std::string src_translate_message(const std::string& msg) {
 static bool format_src_log_line(const std::string& raw, std::wstring& out, int& severity) {
     std::string line = log_trim_ws(raw);
     if (line.empty()) return false;
+    // 精简：SRC 的逐行 INFO 细节只写日志文件（trace.log），事件日志只保留错误/警告与关键成功标记。
+    // 需要看细节时到 state/trace.log 查 [src-log] 行。
+    {
+        std::string lv, ms;
+        const bool structured = src_log_split(line, lv, ms);
+        const bool err = structured ? (lv == "ERROR" || lv == "CRITICAL" || lv == "FATAL")
+                                    : false;
+        const bool warn = structured && lv == "WARNING";
+        if (!err && !warn) {
+            // 关键成功标记（任务完成/成功）才放行到事件日志
+            std::string low = ms;
+            for (char& c : low) c = (char)std::tolower((unsigned char)c);
+            const bool key_success = low.find("success") != std::string::npos
+                || low.find("completed") != std::string::npos
+                || low.find("task done") != std::string::npos
+                || low.find("finished") != std::string::npos;
+            if (!key_success) return false;
+        }
+    }
     std::string level, msg;
     if (!src_log_split(line, level, msg)) {
         if (line == "START" || line == "DEVICE" || line == "SUPPORT REWARD" ||
@@ -4483,8 +4502,10 @@ void AutoHubWindow::page_executor(RECT content) {
     {
         const bool game_running = ex.get_bool("game_running", false);
         RECT top_bar{ log_col.left, log_col.top, log_col.right, log_col.top + 24 };
-        COLORREF dot = connected ? gui_.theme.ok :
-                       conn == "failed" ? gui_.theme.err :
+        // 执行器工作态（含「正在拉起模拟器」）优先显示运行色，任务/拉起期间一眼可见。
+        COLORREF dot = conn == "failed" ? gui_.theme.err :
+                       busy ? gui_.theme.primary :
+                       connected ? gui_.theme.ok :
                        (conn == "connecting" || game_running) ? gui_.theme.warn : gui_.theme.faint;
         gui_.round_rect({ top_bar.left + 4, top_bar.top + 7, top_bar.left + 14, top_bar.top + 17 },
                         dot, dot, 5);

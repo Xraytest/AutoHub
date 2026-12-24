@@ -516,7 +516,9 @@ private:
                 if (!ignored) last_warning = text;
             }
             const char* cat = is_error ? "error" : (is_warning ? "warning" : "info");
-            emit_event(cat, "SrcLog", clean, clean, tid, task);
+            // 详情只写日志文件（trace.log 的 [src-log] 行），事件流只保留错误/警告；成功/失败由 SrcTaskDone/SrcTaskError 表示。
+            util::trace("[src-log] " + task + " " + clean);
+            if (is_error || is_warning) emit_event(cat, "SrcLog", clean, clean, tid, task);
         };
         while (out_read) {
             DWORD n = 0;

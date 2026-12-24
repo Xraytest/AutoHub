@@ -2964,6 +2964,7 @@ private:
             auto it = running_task_.find(exec_id);
             if (it != running_task_.end() && !it->second.empty()) return true;
             if (seq_running_.count(exec_id) > 0) return true;
+            if (follow_launching_.count(exec_id) > 0) return true;
         }
         std::lock_guard<std::mutex> lk(mtx_);
         auto it = executors_.find(exec_id);
@@ -2979,6 +2980,22 @@ private:
     void note_follow_stopped(const std::string& emu_id) {
         std::lock_guard<std::mutex> lk(follow_sync_mtx_);
         follow_stop_grace_[emu_id] = util::now_sec() + 2.0;
+    }
+
+    // 执行器进入“拉起模拟器”工作状态：先落标记（指示灯/按钮立刻变运行中），再写一条
+    // 「正在拉起模拟器」日志，让用户在模拟器启动完成前就看到执行器在工作。
+    void emit_follow_launching(const std::string& exec_id, const std::string& kind,
+                               const std::string& emu_name) {
+        {
+            std::lock_guard<std::mutex> lk(tp_mtx_);
+            follow_launching_.insert(exec_id);
+        }
+        emit_follow_sync_event(exec_id, kind, true, "正在拉起模拟器：" + emu_name);
+    }
+
+    void clear_follow_launching(const std::string& exec_id) {
+        std::lock_guard<std::mutex> lk(tp_mtx_);
+        follow_launching_.erase(exec_id);
     }
 
     void emit_follow_sync_event(const std::string& exec_id, const std::string& kind,
@@ -3019,12 +3036,15 @@ private:
         if (action == 0) return true;
         std::string serr;
         if (action == 1) {
+            emit_follow_launching(exec_id, ex.kind, inst.name);
             if (!emulators_->start(emu_id, serr, 180)) {
+                clear_follow_launching(exec_id);
                 if (err_out) *err_out = serr;
                 emit_follow_sync_event(exec_id, ex.kind, false, "随执行器启动模拟器失败：" + serr);
                 util::trace("[emu] follow sync start failed " + emu_id + ": " + serr);
                 return false;
             }
+            clear_follow_launching(exec_id);
             emit_follow_sync_event(exec_id, ex.kind, true, "随执行器启动模拟器：" + inst.name);
             util::trace("[emu] follow sync start " + emu_id + " ok");
             return true;
@@ -3241,7 +3261,9 @@ private:
                                 std::lock_guard<std::mutex> lk(follow_sync_mtx_);
                                 owns = follow_sync_inflight_.insert(fe.emulator_id).second;
                             }
+                            emit_follow_launching(step.exec_id, fe.kind, ei.name);
                             follow_started = emulators_->start(fe.emulator_id, serr, 180);
+                            clear_follow_launching(step.exec_id);
                             if (owns) {
                                 {
                                     std::lock_guard<std::mutex> lk(follow_sync_mtx_);
@@ -4531,6 +4553,9 @@ private:
     mutable std::mutex follow_sync_mtx_;
     std::condition_variable follow_sync_cv_;
     std::set<std::string> follow_sync_inflight_;
+    // 正在自动拉起模拟器的执行器集合（tp_mtx_ 保护）：拉起期间即算“工作状态”，
+    // 让 UI 指示灯变蓝 / 显示「运行中」，并在日志输出「正在拉起模拟器」。
+    mutable std::set<std::string> follow_launching_;
     std::map<std::string, double> follow_sync_retry_after_;
     std::map<std::string, double> follow_stop_grace_;
     std::mutex follow_op_map_mtx_;
