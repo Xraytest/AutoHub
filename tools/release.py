@@ -28,7 +28,7 @@ LEGACY_MAX = (1, 2, 4)
 
 def run(cmd, check=True, capture=True):
     p = subprocess.run(cmd, cwd=str(REPO_ROOT), text=True,
-                       capture_output=capture)
+                       capture_output=capture, encoding="utf-8", errors="replace")
     if check and p.returncode != 0:
         raise SystemExit("command failed: %s\n%s%s" % (" ".join(cmd), p.stdout or "", p.stderr or ""))
     return p
