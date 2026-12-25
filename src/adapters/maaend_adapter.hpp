@@ -1850,6 +1850,7 @@ public:
             pending_task_ = tid;
             st_.run = "running";
             st_.last_error.clear();
+            startup_game_failed_.store(false, std::memory_order_release);
         }
         out = tid;
         return true;
@@ -1944,9 +1945,12 @@ public:
             // 结果（不加锁，避免与持有 st_mtx_ 的 status() 互锁），在这里统一落终态。
             const int64_t ev_task = event_terminal_task_.load(std::memory_order_acquire);
             if (ev_task == pending_task_) {
-                const bool ok = event_terminal_ok_.load(std::memory_order_acquire) != 0;
-                const std::string result = "task_id=" + std::to_string(pending_task_)
-                    + (ok ? " event=Tasker.Task.Succeeded" : " event=Tasker.Task.Failed");
+                const bool startup_failed = startup_game_failed_.exchange(false, std::memory_order_acq_rel);
+                const bool ok = (event_terminal_ok_.load(std::memory_order_acquire) != 0) && !startup_failed;
+                const std::string result = startup_failed
+                    ? ("task_id=" + std::to_string(pending_task_) + " node=StartUpGameFailed (启动游戏超时或失败)")
+                    : ("task_id=" + std::to_string(pending_task_)
+                        + (ok ? " event=Tasker.Task.Succeeded" : " event=Tasker.Task.Failed"));
                 util::trace("maaend terminal " + result);
                 st_.run = ok ? "idle" : "failed";
                 if (!ok) st_.last_error = result;
@@ -1957,10 +1961,14 @@ public:
         if (tasker_ && pending_task_ > 0 && st_.run == "running") {
             const int code = fn_.MaaTaskerStatus(tasker_, pending_task_);
             if (code != 1000 && code != 2000) { // pending / running
-                const std::string result = "task_id=" + std::to_string(pending_task_) + " status=" + std::to_string(code);
+                const bool startup_failed = startup_game_failed_.exchange(false, std::memory_order_acq_rel);
+                const bool ok = (code == MAA_STATUS_SUCCEEDED) && !startup_failed;
+                const std::string result = startup_failed
+                    ? ("task_id=" + std::to_string(pending_task_) + " node=StartUpGameFailed (启动游戏超时或失败)")
+                    : ("task_id=" + std::to_string(pending_task_) + " status=" + std::to_string(code));
                 util::trace("maaend terminal " + result);
-                st_.run = code == MAA_STATUS_SUCCEEDED ? "idle" : "failed";
-                if (code != MAA_STATUS_SUCCEEDED) st_.last_error = result;
+                st_.run = ok ? "idle" : "failed";
+                if (!ok) st_.last_error = result;
                 pending_task_ = 0;
             }
         }
@@ -2152,6 +2160,9 @@ private:
                 ev.details.set("_raw", mj::Value(raw));
             }
         }
+        if (message == "Node.Action.Starting" && ev.details.get_str("name", "") == "StartUpGameFailed") {
+            startup_game_failed_.store(true, std::memory_order_release);
+        }
         // Terminal state for the posted id comes from MaaTaskerStatus or from the
         // task-scoped Tasker.Task.Succeeded/Failed event (applied in status(), ISS-106).
         if ((message == "Tasker.Task.Succeeded" || message == "Tasker.Task.Failed")
@@ -2182,6 +2193,9 @@ private:
     // 最近一次 Tasker.Task.Succeeded/Failed 事件（task_id + 结果），由 status() 消费。
     mutable std::atomic<int64_t> event_terminal_task_{0};
     mutable std::atomic<int> event_terminal_ok_{0};
+    // OpenGame 走到 StartUpGameFailed 节点时 MaaFramework 仍会发 Tasker.Task.Succeeded，
+    // 这里记下该节点以便 status() 判为失败，避免误判成功并继续空跑后续任务。
+    mutable std::atomic<bool> startup_game_failed_{false};
     void* res_ = nullptr;
     void* ctrl_ = nullptr;
     SinkT sink_ = nullptr;

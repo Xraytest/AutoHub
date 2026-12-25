@@ -3451,7 +3451,7 @@ private:
                 if (tid <= 0) {
                     step_err = step.task + ": 启动失败";
                     if (step.task == "StartUp" && attempt + 1 < max_attempts) continue;
-                    if (step.task == "StartUp") fatal = true;
+                    if (step.task == "StartUp" || step.task == "AndroidOpenGame" || step.task == "OpenGame") fatal = true;
                     break;
                 }
                 // 轮询任务完成；stopping_ 时立即退出，避免 Hub 析构后仍访问成员
@@ -3530,7 +3530,7 @@ private:
                     step_err = step.task + ": " + (run_error.empty() ? run_state : run_error);
                     if (step.task == "StartUp" && attempt + 1 < max_attempts) continue;
                     if (!fight_chain.empty() && attempt + 1 < max_attempts) continue;
-                    if (step.task == "StartUp") fatal = true;
+                    if (step.task == "StartUp" || step.task == "AndroidOpenGame" || step.task == "OpenGame") fatal = true;
                     break;
                 }
                 ExecutorEntry e;
