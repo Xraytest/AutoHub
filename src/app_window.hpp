@@ -648,12 +648,16 @@ private:
     std::string prts_attr_sel_;
     std::string prts_attr_buf_id_;
     std::string prts_attr_label_, prts_attr_identifier_, prts_attr_notes_;
+    std::string prts_attr_login_phone_, prts_attr_login_password_;
+    bool prts_attr_auto_login_ = false;
     int prts_attr_game_ = 0;      // 0=MAA 1=MaaEnd
     int prts_attr_server_ = 0;
     int prts_attr_match_ = 0;
     bool prts_attr_enabled_ = true;
     bool prts_attr_new_ = false;
     std::string prts_new_label_, prts_new_identifier_, prts_new_notes_;
+    std::string prts_new_login_phone_, prts_new_login_password_;
+    bool prts_new_auto_login_ = false;
     int prts_new_game_ = 0, prts_new_server_ = 0, prts_new_match_ = 0;
     std::string prts_stage_input_;
     int prts_stage_kind_ = 0;

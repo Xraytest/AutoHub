@@ -30,6 +30,7 @@
 #include "util.hpp"
 #include "worker_client.hpp"
 #include "maa_login.hpp"
+#include "account_login.hpp"
 
 namespace hub {
 
@@ -3368,6 +3369,25 @@ private:
                     }
                 }
                 if (cur_exec.kind == "maa") need_connect = true;
+                // 账号自动检查/登录：仅对绑定了账号且开启自动登录的 MAA 执行器生效（终末地需短信验证码，不启用）。
+                if (cur_exec.kind == "maa" && !cur_exec.account_id.empty() && accounts_) {
+                    Account acc;
+                    if (accounts_->get(cur_exec.account_id, acc) && acc.auto_login) {
+                        std::string detail;
+                        int r = account_login::ensure_account_login(cur_exec.config, acc, detail);
+                        if (r == 2) {
+                            AdapterEvent ev;
+                            ev.app = cur_exec.kind;
+                            ev.source = "hub";
+                            ev.category = "info";
+                            ev.what = "账号自动登录：" + detail;
+                            ev.raw = ev.what;
+                            on_worker_event(step.exec_id, ev);
+                        } else if (!detail.empty()) {
+                            util::trace("[account-login] " + step.exec_id + " " + detail);
+                        }
+                    }
+                }
             }
             if (need_connect) {
                 // 连不上就停在这里：后续任务同样依赖这个连接，跳过只会整串空跑

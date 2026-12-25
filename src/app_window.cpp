@@ -3872,7 +3872,40 @@ void AutoHubWindow::page_executor(RECT content) {
     int c0x = col0.left + 10 + (COL_W - 20 - LEFT_CARD_W) / 2;
     if (c0x < col0.left + 10) c0x = col0.left + 10;
     // 执行器切换在左侧栏，这里回到官方单实例布局
-    RECT left_card{ c0x, col0.top + 10, c0x + LEFT_CARD_W,
+    // 执行器页直接绑定账号（与账号页“执行器账号绑定”同一数据）
+    RECT ab_row{ col0.left + 10, col0.top + 6, col0.left + COL_W - 10, col0.top + 34 };
+    {
+        std::vector<Account> accs = hub_->accounts().list();
+        gui_.text(ab_row.left + 2, ab_row.top + 5, L"账号", gui_.theme.dim, gui_.font_small);
+        std::vector<std::wstring> opts;
+        opts.push_back(L"未绑定");
+        for (const auto& a : accs) {
+            std::wstring al = gui::widen(a.label.empty() ? a.id : a.label);
+            if (!a.enabled) al += L"（停用）";
+            opts.push_back(al);
+        }
+        int cur = 0;
+        for (int i = 0; i < (int)accs.size(); ++i) {
+            if (accs[i].id == ex.get_str("account_id", "")) { cur = i + 1; break; }
+        }
+        int c = gui_.option_strip("exec-account-bind", { ab_row.left + 40, ab_row.top, ab_row.right, ab_row.top + 26 },
+                                  opts, cur, false, false);
+        if (c >= 0 && c != cur) {
+            std::string aid = c == 0 ? "" : accs[c - 1].id;
+            std::string eid = id;
+            post_action([this, eid, aid] {
+                mj::Value patch = mj::Value::object();
+                patch.set("account_id", aid);
+                std::string err;
+                if (!hub_->update_executor(eid, patch, mj::Value::object(), err)) {
+                    set_notice("绑定失败：" + err);
+                } else {
+                    set_notice(aid.empty() ? "已解除执行器账号绑定" : "已绑定账号，将自动调整参数");
+                }
+            }, "更新账号绑定");
+        }
+    }
+    RECT left_card{ c0x, col0.top + 40, c0x + LEFT_CARD_W,
                     col0.bottom - 10 - POST_H - START_H - (show_reload ? RELOAD_H : 0) };
     if (left_card.bottom - left_card.top < 160) left_card.bottom = left_card.top + 160;
     gui_.round_rect(left_card, gui_.theme.card_bg, gui_.theme.border, 4);
@@ -11287,6 +11320,9 @@ void AutoHubWindow::draw_prts_attrs(RECT content) {
             }
             prts_attr_match_ = a.match_mode == "Email" ? 1 : 0;
             prts_attr_enabled_ = a.enabled;
+            prts_attr_login_phone_ = a.login_phone;
+            prts_attr_login_password_ = a.login_password;
+            prts_attr_auto_login_ = a.auto_login;
             prts_attr_buf_id_ = prts_attr_sel_;
             break;
         }
@@ -11328,10 +11364,13 @@ void AutoHubWindow::draw_prts_attrs(RECT content) {
         prts_new_game_ = 0;
         prts_new_server_ = 0;
         prts_new_match_ = 0;
+        prts_new_login_phone_.clear();
+        prts_new_login_password_.clear();
+        prts_new_auto_login_ = false;
     }
 
     int x0 = lp.right + 12;
-    RECT ap{ x0, content.top, content.right, content.top + 330 };
+    RECT ap{ x0, content.top, content.right, content.top + 452 };
     gui_.panel(ap, L"📝 账号属性");
     const int fx = ap.left + 78;
     bool has_acc = false;
@@ -11405,6 +11444,31 @@ void AutoHubWindow::draw_prts_attrs(RECT content) {
                            L"启用该账号", st);
             prts_attr_enabled_ = st == CheckState::On;
         }
+        y += 32;
+        if (game_idx == 0) {
+            std::string& phone_buf = is_new ? prts_new_login_phone_ : prts_attr_login_phone_;
+            std::string& pwd_buf = is_new ? prts_new_login_password_ : prts_attr_login_password_;
+            bool& auto_login = is_new ? prts_new_auto_login_ : prts_attr_auto_login_;
+            gui_.text(ap.left + 18, y + 7, L"手机号", gui_.theme.text, gui_.font_small);
+            gui_.text_input(is_new ? "prts-new-phone" : "prts-attr-phone",
+                            { fx, y, ap.right - 18, y + 30 }, phone_buf, L"自动登录手机号（可选）");
+            y += 36;
+            gui_.text(ap.left + 18, y + 7, L"密码", gui_.theme.text, gui_.font_small);
+            gui_.text_input(is_new ? "prts-new-pwd" : "prts-attr-pwd",
+                            { fx, y, ap.right - 18, y + 30 }, pwd_buf, L"自动登录密码（可选）", 0, true);
+            y += 36;
+            CheckState st = auto_login ? CheckState::On : CheckState::Off;
+            gui_.checkbox3(is_new ? "prts-new-auto-login" : "prts-attr-auto-login",
+                           { ap.left + 18, y, ap.left + 360, y + 26 },
+                           L"启动游戏时自动检查并登录该账号（仅明日方舟，不触发短信验证码）", st);
+            auto_login = st == CheckState::On;
+            y += 30;
+        } else {
+            gui_.text(ap.left + 18, y + 6,
+                      L"自动账密登录仅支持明日方舟（终末地需手机验证码，不启用）。",
+                      gui_.theme.dim, gui_.font_small);
+            y += 28;
+        }
         if (is_new) {
             RECT cb{ ap.right - 230, ap.bottom - 40, ap.right - 122, ap.bottom - 10 };
             RECT xb{ ap.right - 112, ap.bottom - 40, ap.right - 16, ap.bottom - 10 };
@@ -11418,6 +11482,13 @@ void AutoHubWindow::draw_prts_attrs(RECT content) {
                                                      prts_new_match_ == 1 ? "Email" : "LastFourDigits",
                                                      kServers[(std::min)((int)kServers.size() - 1, prts_new_server_)],
                                                      prts_new_notes_);
+                    if (game == "maa" && (!prts_new_login_phone_.empty() || !prts_new_login_password_.empty())) {
+                        mj::Value lp = mj::Value::object();
+                        lp.set("login_phone", prts_new_login_phone_);
+                        lp.set("login_password", prts_new_login_password_);
+                        lp.set("auto_login", prts_new_auto_login_);
+                        hub_->accounts().update(a.id, lp);
+                    }
                     prts_attr_sel_ = a.id;
                     prts_attr_new_ = false;
                     prts_attr_buf_id_.clear();
@@ -11436,6 +11507,11 @@ void AutoHubWindow::draw_prts_attrs(RECT content) {
                 patch.set("server", kServers[(std::min)((int)kServers.size() - 1, prts_attr_server_)]);
                 patch.set("match_mode", prts_attr_match_ == 1 ? "Email" : "LastFourDigits");
                 patch.set("enabled", prts_attr_enabled_);
+                if (prts_attr_game_ == 0) {
+                    patch.set("login_phone", prts_attr_login_phone_);
+                    patch.set("login_password", prts_attr_login_password_);
+                    patch.set("auto_login", prts_attr_auto_login_);
+                }
                 if (hub_->accounts().update(prts_attr_sel_, patch)) {
                     set_notice("账号已保存，自动应用执行器参数");
                 } else {

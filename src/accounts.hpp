@@ -16,6 +16,9 @@ struct Account {
     std::string label;
     std::string game;          // maa | maaend
     std::string identifier;    // MAA 登录名片段 / MaaEnd 邮箱或后四位
+    std::string login_phone;   // 预留：自动登录手机号（MAA 官服）
+    std::string login_password; // 预留：自动登录密码（MAA 官服）
+    bool auto_login = false;   // 启动游戏时自动检查并登录（非终末地）
     std::string match_mode = "LastFourDigits";
     std::string server = "Official";
     bool enabled = true;
@@ -32,6 +35,9 @@ struct Account {
         v.set("label", label);
         v.set("game", game);
         v.set("identifier", identifier);
+        v.set("login_phone", login_phone);
+        v.set("login_password", login_password);
+        v.set("auto_login", auto_login);
         v.set("match_mode", match_mode);
         v.set("server", server);
         v.set("enabled", enabled);
@@ -52,6 +58,9 @@ struct Account {
         a.label = v.get_str("label", "");
         a.game = v.get_str("game", "");
         a.identifier = v.get_str("identifier", "");
+        a.login_phone = v.get_str("login_phone", "");
+        a.login_password = v.get_str("login_password", "");
+        a.auto_login = v.get_bool("auto_login", false);
         a.match_mode = v.get_str("match_mode", "LastFourDigits");
         a.server = v.get_str("server", "Official");
         a.enabled = v.get_bool("enabled", true);
@@ -119,6 +128,9 @@ public:
         Account& a = *it;
         if (patch.has("label")) a.label = patch.get_str("label", a.label);
         if (patch.has("identifier")) a.identifier = patch.get_str("identifier", a.identifier);
+        if (patch.has("login_phone")) a.login_phone = patch.get_str("login_phone", a.login_phone);
+        if (patch.has("login_password")) a.login_password = patch.get_str("login_password", a.login_password);
+        if (patch.has("auto_login")) a.auto_login = patch.get_bool("auto_login", a.auto_login);
         if (patch.has("match_mode")) a.match_mode = patch.get_str("match_mode", a.match_mode);
         if (patch.has("server")) a.server = patch.get_str("server", a.server);
         if (patch.has("enabled")) a.enabled = patch.get_bool("enabled", a.enabled);
