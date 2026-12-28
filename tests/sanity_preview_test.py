@@ -49,6 +49,12 @@ def main():
         assert preview() == {}
         preview("nonexistent", rc=1)
         preview("a", "b", rc=2)
+        for prefix in [("--config", "absent.json"), ("--offscreen",), ("--config", "--cli"),
+                       ("--import-core", "maa", "absent")]:
+            before = contents(root)
+            result = run(exe, *prefix, "--cli", "sched-sanity-preview")
+            assert result.returncode == 2 and "without preceding options" in result.stderr, result
+            assert contents(root) == before, "rejected preview fell through to normal startup"
         legacy_loose = root / "state"
         legacy_loose.mkdir()
         write(legacy_loose / "schedules.json", {"entries": []})
@@ -76,6 +82,7 @@ def main():
                    dict(base, id="src", exec_id="star", kind="src"),
                    dict(base, id="missing", exec_id="gone", kind="maa"),
                    dict(base, id="disabled", exec_id="ark", kind="maa", enabled=False)]
+        entries[0].update(sanity_preview={"stale": True}, smart_due=False)
         write(state / "schedules.json", {"entries": entries})
         lists = {"ark": ["Award", "Fight#second", "StartUp", "Fight#first", "Fight#unchecked", "Fight#second"],
                  "end": ["AndroidOpenGame", "DailyRewards", "ProtocolSpace#first", "AutoEssence#second", "CloseGame#last"],
@@ -170,6 +177,11 @@ def main():
                 assert output.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
                 assert f"schedule detail opened exec={render['exec_id']}" in result.stderr
                 print(f"PASS: {key} native offscreen schedule detail {size}")
+
+        for command in [("--cli", "help", "--cli", "sched-sanity-preview"),
+                        ("--config", "--cli", "sched-sanity-preview", "--cli", "help")]:
+            result = run(exe, *command)
+            assert result.returncode == 0 and "usage:" in result.stdout, result
 
 
 if __name__ == "__main__":
