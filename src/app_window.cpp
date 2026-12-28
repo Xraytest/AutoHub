@@ -243,7 +243,7 @@ static uint32_t crc32_calc(const uint8_t* d, size_t n) {
 
 AutoHubWindow::AutoHubWindow(HINSTANCE hInst, mj::Value config, bool offscreen, bool no_backend)
     : hInst_(hInst), config_(std::move(config)), offscreen_(offscreen), no_backend_(no_backend) {
-    hub_ = std::make_unique<Hub>(config_);
+    hub_ = std::make_unique<Hub>(config_, /*full_runtime=*/true, !no_backend_);
     load_task_list();
     load_task_checks();
     load_post_action();
@@ -362,7 +362,6 @@ bool AutoHubWindow::create() {
         // 移到屏幕外并保持隐藏：窗口始终不可见，仅供离屏渲染
         SetWindowPos(hwnd_, nullptr, -32000, -32000, 0, 0,
                      SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        ShowWindow(hwnd_, SW_HIDE);
     } else {
         // r25：窗口图标 + 托盘注册先于 ShowWindow，支持「启动后直接最小化」静默进托盘。
         // offscreen_（--dump-render / 离屏基线）不碰，免得无人值守渲染在托盘多挂图标。
@@ -8696,7 +8695,57 @@ void AutoHubWindow::page_schedule_detail(RECT content, const mj::Value& snap) {
     const int x_last = x_wd + w_wd;
     const int x_act = x_last + w_last;
 
+    std::vector<std::vector<std::wstring>> previews;
+    const int preview_line_h = 17;
+    auto preview_height = [&](const auto& lines) {
+        return lines.empty() ? 0 : static_cast<int>(lines.size()) * preview_line_h + 10;
+    };
     int total = 6 + colhead_h + 2 + (int)rows.size() * row_h + 10;
+    for (const auto& r : rows) {
+        auto& lines = previews.emplace_back();
+        const auto* preview = r.find("sanity_preview");
+        if (!preview || !r.get_bool("smart_agent", false)) continue;
+        auto add = [&](const std::wstring& text) {
+            auto wrapped = gui_.wrap_text(text, cr - cx - 20, gui_.font_small);
+            lines.insert(lines.end(), wrapped.begin(), wrapped.end());
+        };
+        auto rule_line = [&](const mj::Value& rule, const std::wstring& name) {
+            std::wstring text = name + (rule.get_bool("due", false) ? L" · 到点：" : L" · 不触发：") +
+                gui::widen(rule.get_str("reason", ""));
+            if (const auto* queue = rule.find("queue"); queue && !queue->items().empty()) {
+                text += L"  ｜  候选队列：";
+                bool first = true;
+                for (const auto& item : queue->items()) {
+                    const auto& key = item.as_string();
+                    auto base = hub::smart::base_task(key);
+                    if (!first) text += L" → ";
+                    text += display_name(r.get_str("kind", kind), base) + gui::widen(key.substr(base.size()));
+                    first = false;
+                }
+            }
+            add(text);
+        };
+        std::wstring title = L"理智预演 · 仅对照，不派发";
+        const auto blocker = preview->get_str("blocked_by", "");
+        if (!blocker.empty()) title += L"  ｜  " + gui::widen(blocker);
+        add(title);
+        if (const auto* old = preview->find("legacy")) rule_line(*old, L"现行规则");
+        if (const auto* proposed = preview->find("proposed")) {
+            rule_line(*proposed, L"只看理智");
+            const auto* reading = proposed->find("reading");
+            if (reading && reading->has("observed_current")) {
+                std::wstring text = L"最近实测 " + std::to_wstring(reading->get_int("observed_current"));
+                if (reading->has("observed_max")) {
+                    text += L"/" + std::to_wstring(reading->get_int("observed_max"));
+                    text += L"  ｜  当前估算 " + std::to_wstring(reading->get_int("projected_current"));
+                }
+                const double full_at = hub::smart::num_of(*reading, "estimated_full_at");
+                if (full_at > 0) text += L"  ｜  预计回满 " + gui::widen(util::fmt_time(full_at));
+                add(text);
+            }
+        }
+        total += preview_height(lines);
+    }
     if (rows.empty()) total = 68;
     RECT view{ card.left, card.top, card.right, card.bottom };
     gui_.begin_scroll(view, total, scroll_["sched-detail"]);
@@ -8717,8 +8766,12 @@ void AutoHubWindow::page_schedule_detail(RECT content, const mj::Value& snap) {
         gui_.fill({ cx, hy + 17, cr, hy + 18 }, gui_.theme.border);
 
         int ry = hy + colhead_h + 2;
+        size_t index = 0;
         for (const auto& r : rows) {
-            if (ry + row_h < view.top || ry > view.bottom) { ry += row_h; continue; }
+            const auto& lines = previews[index++];
+            const int extra = preview_height(lines);
+            const int h = row_h + extra;
+            if (ry + h < view.top || ry > view.bottom) { ry += h; continue; }
             const std::string sid = r.get_str("id", "");
             const bool selected = sched_selected_.count(sid) > 0;
             CheckState sst = selected ? CheckState::On : CheckState::Off;
@@ -8820,8 +8873,18 @@ void AutoHubWindow::page_schedule_detail(RECT content, const mj::Value& snap) {
                 }, "删除定时");
             }
 
-            gui_.fill({ cx, ry + row_h - 2, cr, ry + row_h - 1 }, gui_.theme.row_alt);
-            ry += row_h;
+            if (!lines.empty()) {
+                gui_.round_rect({ cx, ry + row_h - 2, cr, ry + h - 4 },
+                                gui_.theme.row_alt, gui_.theme.border, 4);
+                int py = ry + row_h + 2;
+                for (size_t i = 0; i < lines.size(); ++i) {
+                    gui_.text_clipped({ cx + 10, py, cr - 10, py + preview_line_h }, lines[i],
+                                      i == 0 ? gui_.theme.primary : gui_.theme.text, gui_.font_small);
+                    py += preview_line_h;
+                }
+            }
+            gui_.fill({ cx, ry + h - 2, cr, ry + h - 1 }, gui_.theme.row_alt);
+            ry += h;
         }
     }
     gui_.end_scroll();
@@ -12235,11 +12298,11 @@ void AutoHubWindow::poll_wait_and_stop() {
 
 void AutoHubWindow::refresh_snapshot() {
     double now = util::now_sec();
-    if (now - last_emu_refresh_ >= 3.0) {
+    if (!no_backend_ && now - last_emu_refresh_ >= 3.0) {
         hub_->emulators().refresh_status();
         last_emu_refresh_ = now;
     }
-    hub_->emulators().poll_launches();
+    if (!no_backend_) hub_->emulators().poll_launches();
     mj::Value s = hub_->snapshot();
     // 日志显示量对齐原生 Core：按单调事件序号把上次刷新后的全部事件并入历史，
     // 不再只取 recent_events(500) 的尾窗口（突发 >500 条/500ms 时会静默丢行）。

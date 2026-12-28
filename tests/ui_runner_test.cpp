@@ -211,7 +211,7 @@ int main() {
 
     // 9. Hub unified schedule CRUD
     {
-        hub::Hub h(mj::Value::object());
+        hub::Hub h(mj::Value::object(), true, false);
         mj::Value s = mj::Value::object();
         s.set("id", mj::Value("__test_sched_1"));
         s.set("exec_id", mj::Value("__test_exec_1"));
@@ -494,6 +494,17 @@ int main() {
         assert(apply_event(st, "maaend", "Node.Recognition.Succeeded", e2, 3000.0));
         assert(st.get_int("sanity_current", -1) == 360);
         assert(st.get_int("sanity_max", -1) == 360);
+        assert(st.get_bool("sanity_cap_measured", false));
+        auto single_read = e2;
+        single_read["reco_details"]["detail"].set("text", "359");
+        auto single_state = st;
+        assert(apply_event(single_state, "maaend", "Node.Recognition.Succeeded", single_read, 3010.0));
+        assert(single_state.get_int("sanity_max", -1) == 360);
+        assert(!single_state.get_bool("sanity_cap_measured", true));
+        auto ambiguous = e2;
+        ambiguous["reco_details"]["other"]["text"] = "359/360";
+        assert(apply_event(single_state, "maaend", "Node.Recognition.Succeeded", ambiguous, 3020.0));
+        assert(!single_state.get_bool("sanity_cap_measured", true));
         // MapMind 图标节点上的无关数字不得改写理智
         mj::Value em = mj::Value::object();
         em.set("name", std::string("SharedZiplineDeleteDismissNoMapMind"));
@@ -528,7 +539,7 @@ int main() {
 
     // 10d. Hub 智能代理计划：禁用手动触发、基线初始化、展示评估字段
     {
-        hub::Hub h(mj::Value::object());
+        hub::Hub h(mj::Value::object(), true, false);
         mj::Value s = mj::Value::object();
         s.set("id", std::string("__test_smart_1"));
         s.set("exec_id", std::string("__test_exec_smart"));
