@@ -1174,11 +1174,108 @@ static void attach_parent_console_if_needed() {
     setvbuf(stdout, nullptr, _IONBF, 0);
 }
 
+static bool read_preview_json(const std::string& dir, const char* name, mj::Value& out) {
+    const auto path = util::utf8_to_wide(dir + "\\" + name);
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        const auto err = GetLastError();
+        return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND;
+    }
+    BY_HANDLE_FILE_INFORMATION info{};
+    bool ok = GetFileInformationByHandle(file, &info) && !info.nFileSizeHigh &&
+        info.nFileSizeLow <= 16 * 1024 * 1024 &&
+        !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
+    std::string bytes;
+    char buffer[4096];
+    while (ok) {
+        DWORD n = 0;
+        ok = ReadFile(file, buffer, sizeof(buffer), &n, nullptr) && bytes.size() + n <= info.nFileSizeLow;
+        if (!ok || n == 0) break;
+        bytes.append(buffer, n);
+    }
+    CloseHandle(file);
+    return ok && mj::try_parse(bytes, out) && out.is_object();
+}
+
+static int run_sanity_preview_cli(const std::vector<std::string>& args) {
+    if (args.size() > 2) {
+        fprintf(stderr, "usage: MaaHub --cli sched-sanity-preview [schedule_id]\n");
+        return 2;
+    }
+    const auto base = util::exe_dir();
+    if (base.empty()) return 2;
+    const auto root = util::data_root_path(base);
+    const auto dir = root + "\\state";
+    util::check_data_dir(util::utf8_to_wide(root), true);
+    if (util::ordinary_dir(util::utf8_to_wide(root))) util::check_data_dir(util::utf8_to_wide(dir), true);
+    mj::Value schedules, executors, lists, checks, state, emulators;
+    const std::pair<const char*, mj::Value*> files[] = {
+        {"schedules.json", &schedules}, {"executors.json", &executors},
+        {"task-lists.json", &lists}, {"task-checks.json", &checks}, {"smart-agent.json", &state},
+        {"emulators.json", &emulators},
+    };
+    for (const auto& file : files) {
+        if (!read_preview_json(dir, file.first, *file.second)) {
+            fprintf(stderr, "sched-sanity-preview: cannot read %s\n", file.first);
+            return 2;
+        }
+    }
+    const auto* entries = schedules.find("entries");
+    const auto* execs = executors.find("executors");
+    const auto* instances = emulators.find("emulators");
+    if ((!schedules.is_null() && (!entries || !entries->is_array())) ||
+        (!executors.is_null() && (!execs || !execs->is_array()))) {
+        fprintf(stderr, "sched-sanity-preview: invalid schedule or executor registry\n");
+        return 2;
+    }
+
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
+    const double now_ts = util::now_sec();
+    auto rows = mj::Value::array();
+    if (entries) for (const auto& entry : entries->items()) {
+        if (!entry.get_bool("smart_agent", false)) continue;
+        const auto id = entry.get_str("id", "");
+        if (args.size() == 2 && args[1] != id) continue;
+        const auto exec_id = entry.get_str("exec_id", "");
+        ExecutorEntry ex;
+        if (execs && !exec_id.empty()) for (const auto& row : execs->items()) {
+            if (row.get_str("id", "") != exec_id) continue;
+            ex = ExecutorEntry::from_json(row);
+            break;
+        }
+        if (!ex.id.empty() && ex.kind == "maaend") {
+            const bool managed = instances && instances->is_array() && !ex.emulator_id.empty() &&
+                std::any_of(instances->items().begin(), instances->items().end(), [&](const auto& instance) {
+                    return instance.get_str("id", "") == ex.emulator_id;
+                });
+            Hub::set_saved_maaend_close_mode(ex, managed);
+        }
+        const auto tasks = Hub::resolve_schedule_queue(exec_id, ex.kind, &lists, checks);
+        auto result = Hub::smart_snapshot_fields(entry, ex.id.empty() ? nullptr : &ex,
+            tasks, state, now, now_ts, false, false);
+        if (const auto* preview = result.find("sanity_preview")) {
+            auto row = *preview;
+            row.set("id", id);
+            row.set("exec_id", exec_id);
+            row.set("kind", result.get_str("kind", ""));
+            rows.push(std::move(row));
+        }
+    }
+    if (args.size() == 2 && rows.items().empty()) {
+        fprintf(stderr, "sched-sanity-preview: no matching MAA or MaaEnd smart schedule\n");
+        return 1;
+    }
+    auto out = mj::Value::object();
+    out.set("read_only", true);
+    out.set("evaluated_at", now_ts);
+    out.set("entries", std::move(rows));
+    printf("%s\n", mj::Value::dump(out).c_str());
+    return 0;
+}
+
 int main() {
-    std::set_terminate([] {
-        crash_log("std::terminate (uncaught exception)");
-        abort();
-    });
     // Keep mainCRTStartup, but do not use the CRT’s ANSI argv. Decode the
     // original Windows arguments once, then own the UTF-8 strings until exit.
     int argc = 0;
@@ -1193,6 +1290,19 @@ int main() {
         argv.reserve(argc);
         for (int i = 0; i < argc; ++i) argv.push_back(util::wide_to_utf8(wide.get()[i]));
     }
+    if (argc >= 3 && argv[1] == "--cli" && argv[2] == "sched-sanity-preview") {
+        attach_parent_console_if_needed();
+        try {
+            return run_sanity_preview_cli({argv.begin() + 2, argv.end()});
+        } catch (...) {
+            fprintf(stderr, "sched-sanity-preview: could not evaluate saved state\n");
+            return 2;
+        }
+    }
+    std::set_terminate([] {
+        crash_log("std::terminate (uncaught exception)");
+        abort();
+    });
     if (argc >= 2 && argv[1] == "--mumu-display") {
         if (argc != 6) return 2;
         const std::string idx = argv[3], parent = argv[4];
@@ -1386,16 +1496,18 @@ std::string open_preview_id; // --emu-preview <id>：启动后直接打开该实
         // 进程内直接构造窗口对象但不创建 HWND：调用其页面绘制到内存 DC。
         // 需要 app_window 暴露一个纯渲染入口，这里通过 offscreen 窗口 + 内存 DC 完成。
         HINSTANCE hInst = GetModuleHandleW(nullptr);
-        MaaHubWindow win(hInst, config, /*offscreen=*/true);
+        const std::string page_arg = dump_page.empty() ? "executor" : dump_page;
+        const bool schedule_only = page_arg == "schedules" && apply_preset.empty() && open_preview_id.empty();
+        MaaHubWindow win(hInst, config, /*offscreen=*/true, /*no_backend=*/schedule_only);
         if (dump_w > 0 && dump_h > 0) win.debug_set_client_size(dump_w, dump_h);
         if (!win.create()) {
             Gdiplus::GdiplusShutdown(gdiplus_token);   // r24：早退路径也配对关闭
             printf("DUMP FAILED: create\n");
             return 1;
         }
-        std::string page = dump_page.empty() ? "executor" : dump_page;
+        std::string page = page_arg;
         // 等待**所有**执行器的核心加载与目录刷新完成（否则任务列表为空）
-        for (int i = 0; i < 120; ++i) {
+        for (int i = 0; !schedule_only && i < 120; ++i) {
             Sleep(100);
             bool all_ready = true;
             for (auto& e : win.debug_executors()) {

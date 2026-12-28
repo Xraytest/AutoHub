@@ -628,11 +628,15 @@ inline void check_data_dir(const std::wstring& path, bool allow_missing = false)
     fail_data_dir(path);
 }
 
+inline std::string data_root_path(const std::string& base) {
+    return base + "\\MaaHubData";
+}
+
 inline std::string data_dir() {
     static const std::string dir = [] {
         const std::string base = exe_dir();
         if (base.empty()) fail_data_dir(L"<executable directory unavailable>");
-        const std::string root = base + "\\MaaHubData";
+        const auto root = data_root_path(base);
         const auto wbase = utf8_to_wide(base);
         const auto wroot = utf8_to_wide(root);
         CreateDirectoryW(wroot.c_str(), nullptr);

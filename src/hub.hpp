@@ -26,7 +26,7 @@
 #include "json.hpp"
 #include "planner.hpp"
 #include "settings.hpp"
-#include "smart_agent.hpp"
+#include "sanity_preview.hpp"
 #include "util.hpp"
 #include "worker_client.hpp"
 #include "maa_login.hpp"
@@ -285,7 +285,7 @@ struct ExecutorEntry {
 
 class Hub {
 public:
-    explicit Hub(mj::Value config, bool full_runtime = true)
+    explicit Hub(mj::Value config, bool full_runtime = true, bool background = true)
         : config_(std::move(config)), full_runtime_(full_runtime) {
         std::string state_dir = util::data_sub("state");
         util::ensure_dir(state_dir);
@@ -300,12 +300,12 @@ public:
         cores_ = std::make_unique<CoreManager>(state_dir,
                                                CoreManager::default_cores_root());
         settings_ = std::make_unique<SettingsStore>(state_dir);
-        load_executors();
+        load_executors(background);
         load_task_params();
         load_schedules();
         load_smart_state();
         load_llm_config();
-        sched_thread_ = std::thread([this] { scheduler_loop(); });
+        if (background) sched_thread_ = std::thread([this] { scheduler_loop(); });
     }
 
     ~Hub() {
@@ -1651,6 +1651,10 @@ public:
         return "CloseGamePC";
     }
 
+    static void set_saved_maaend_close_mode(ExecutorEntry& e, bool managed) {
+        e.config["connect"]["mode"] = managed ? "adb" : e.connect.get_str("mode", "win32");
+    }
+
     std::string run_task_sequence(const std::string& exec_id,
                                   std::vector<std::string> tasks) {
         struct SeqGuard {
@@ -2094,22 +2098,19 @@ public:
         return lists;
     }
 
-    mj::Value smart_eval_fields(const mj::Value& entry, const mj::Value& lists,
-                                const mj::Value& smart_root, const SYSTEMTIME& now,
-                                double now_ts) const {
+    static mj::Value smart_snapshot_fields(const mj::Value& entry, const ExecutorEntry* ex,
+                                           const std::vector<std::string>& tasks,
+                                           const mj::Value& smart_root, const SYSTEMTIME& now,
+                                           double now_ts, bool busy_known, bool busy) {
         const std::string exec_id = entry.get_str("exec_id", "");
         std::string kind = entry.get_str("kind", "");
-        if (kind.empty()) {
-            ExecutorEntry ex;
-            if (get_executor(exec_id, ex)) kind = ex.kind;
-        }
-        std::vector<std::string> tasks = schedule_task_list_for(exec_id, &lists);
-        mj::Value empty_state = mj::Value::object();
+        if (kind.empty() && ex) kind = ex->kind;
+        const mj::Value empty_state = mj::Value::object();
         const mj::Value* st = &empty_state;
         if (auto* exs = smart_root.find("executors"); exs && exs->is_object()) {
             if (auto* p = exs->find(exec_id); p && p->is_object()) st = p;
         }
-        smart::Decision d = smart::evaluate(kind, tasks, *st, now, now_ts);
+        const smart::Decision d = smart::evaluate(kind, tasks, *st, now, now_ts);
         mj::Value v = mj::Value::object();
         v.set("kind", kind);
         v.set("smart_due", d.due);
@@ -2123,7 +2124,24 @@ public:
         v.set("smart_sanity_max", (int64_t)d.sanity_max);
         v.set("smart_full_at", d.sanity_full_at);
         v.set("smart_tasks_empty", tasks.empty());
+        if (kind == "maa" || kind == "maaend") {
+            const auto close = ex && entry.get_bool("close_game_after", false)
+                ? close_game_task_for(*ex) : std::string();
+            const smart::PreviewGate gate{entry.get_bool("enabled", false), ex != nullptr,
+                ex && ex->enabled, ex && ex->kind == kind, busy_known && ex != nullptr, busy};
+            v.set("sanity_preview", smart::sanity_preview(kind, tasks, *st, d, now_ts, close, gate));
+        }
         return v;
+    }
+
+    mj::Value smart_eval_fields(const mj::Value& entry, const mj::Value& lists,
+                                const mj::Value& smart_root, const SYSTEMTIME& now,
+                                double now_ts) const {
+        const auto id = entry.get_str("exec_id", "");
+        ExecutorEntry ex;
+        const bool found = get_executor(id, ex);
+        return smart_snapshot_fields(entry, found ? &ex : nullptr, schedule_task_list_for(id, &lists),
+            smart_root, now, now_ts, true, found && (!running_task_of(id).empty() || is_seq_running(id)));
     }
 
     // GUI 快照：为智能代理条目附上当前评估（不打乱/不落盘原条目）
@@ -3576,22 +3594,17 @@ private:
         return changed;
     }
 
+public:
     // 调度派发用的任务序列：以 GUI 一键长草的勾选（task-checks.json）为权威，
     // 与「Link Start!」的口径一致；任务先后沿用 task-lists.json 的队列顺序。
     //   有队列条目：按队列顺序只保留已勾选项（移出队列的任务不会再被定时跑）。
     //   无队列条目（旧版导入的执行器/未建队列）：用勾选列表本身。
     //   无勾选记录（旧执行器）：原样使用 task-lists.json 队列。
     //   结果按规范任务序排列；全空时返回空，由调度器记录跳过原因。
-    std::vector<std::string> schedule_task_list_for(const std::string& exec_id,
-                                                    const mj::Value* lists_cache = nullptr) const {
-        mj::Value lists_local;
-        const mj::Value* lists = lists_cache;
-        if (!lists) {
-            std::string content;
-            if (util::read_file(util::data_sub("state") + "\\task-lists.json", content)
-                && mj::try_parse(content, lists_local) && lists_local.is_object())
-                lists = &lists_local;
-        }
+    static std::vector<std::string> resolve_schedule_queue(const std::string& exec_id,
+                                                          const std::string& kind,
+                                                          const mj::Value* lists,
+                                                          const mj::Value& checks) {
         bool has_queue = false;
         std::vector<std::string> queue;
         if (lists && lists->is_object()) {
@@ -3600,12 +3613,6 @@ private:
                 for (auto& t : lst->items())
                     if (t.is_string() && !t.as_string().empty()) queue.push_back(t.as_string());
             }
-        }
-        std::string content;
-        mj::Value checks;
-        if (!util::read_file(util::data_sub("state") + "\\task-checks.json", content)
-            || !mj::try_parse(content, checks) || !checks.is_object()) {
-            return queue;
         }
         auto* arr = checks.find(exec_id);
         if (!arr || !arr->is_array()) return queue;
@@ -3624,10 +3631,26 @@ private:
         } else {
             tasks = checked;
         }
-        if (tasks.empty()) return tasks;
+        return canonical_task_order(kind, std::move(tasks));
+    }
+
+private:
+    std::vector<std::string> schedule_task_list_for(const std::string& exec_id,
+                                                    const mj::Value* lists_cache = nullptr) const {
+        mj::Value lists_local;
+        if (!lists_cache) {
+            std::string content;
+            if (util::read_file(util::data_sub("state") + "\\task-lists.json", content)
+                && mj::try_parse(content, lists_local) && lists_local.is_object())
+                lists_cache = &lists_local;
+        }
+        std::string content;
+        mj::Value checks;
+        if (!util::read_file(util::data_sub("state") + "\\task-checks.json", content)
+            || !mj::try_parse(content, checks) || !checks.is_object()) checks = mj::Value();
         ExecutorEntry e;
         const std::string kind = get_executor(exec_id, e) ? e.kind : "";
-        return canonical_task_order(kind, std::move(tasks));
+        return resolve_schedule_queue(exec_id, kind, lists_cache, checks);
     }
 
     void load_schedules() {
@@ -3811,18 +3834,22 @@ private:
         return true;
     }
 
-    void load_executors() {
+    void load_executors(bool prepare_workers = true) {
         ExecutorFileLock disk_lock;
         mj::Value entries;
         if (!disk_lock || !read_executor_file(executor_disk_bytes_, executor_disk_exists_, entries)) return;
         executor_disk_loaded_ = true;
         for (const auto& e : entries.items()) {
             ExecutorEntry entry = ExecutorEntry::from_json(e);
-            if (full_runtime_) {
-                entry.label = util::fix_mojibake(entry.label);
+            if (full_runtime_) entry.label = util::fix_mojibake(entry.label);
+            if (full_runtime_ && prepare_workers) {
                 CoreInfo latest = cores_->default_core(entry.kind);
                 if (!latest.id.empty()) entry.core_id = latest.id;
                 entry.config = build_worker_config(entry);
+            } else if (full_runtime_ && entry.kind == "maaend") {
+                EmulatorInstance instance;
+                set_saved_maaend_close_mode(entry, !entry.emulator_id.empty() &&
+                    emulators_->get(entry.emulator_id, instance));
             }
             executors_[entry.id] = entry;
         }
