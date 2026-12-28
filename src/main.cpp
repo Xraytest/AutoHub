@@ -1290,15 +1290,6 @@ int main() {
         argv.reserve(argc);
         for (int i = 0; i < argc; ++i) argv.push_back(util::wide_to_utf8(wide.get()[i]));
     }
-    if (argc >= 3 && argv[1] == "--cli" && argv[2] == "sched-sanity-preview") {
-        attach_parent_console_if_needed();
-        try {
-            return run_sanity_preview_cli({argv.begin() + 2, argv.end()});
-        } catch (...) {
-            fprintf(stderr, "sched-sanity-preview: could not evaluate saved state\n");
-            return 2;
-        }
-    }
     std::set_terminate([] {
         crash_log("std::terminate (uncaught exception)");
         abort();
@@ -1346,6 +1337,7 @@ std::string open_preview_id; // --emu-preview <id>：启动后直接打开该实
     int dump_w = 0, dump_h = 0;   // --dump-size WxH：覆盖离屏画布客户区尺寸
     bool dump_update_demo = false; // --dump-update-demo：注入假更新结果核对面板排版
     bool cli_mode = false;
+    int terminal_mode = 0;
     std::vector<std::string> cli_args;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -1397,16 +1389,38 @@ std::string open_preview_id; // --emu-preview <id>：启动后直接打开该实
             resize_logs = atoi(argv[++i].c_str());
         }
         else if (a == "--cli") {
+            if (i + 1 < argc && argv[i + 1] == "sched-sanity-preview") {
+                attach_parent_console_if_needed();
+                if (i != 1) {
+                    fprintf(stderr, "sched-sanity-preview: use --cli sched-sanity-preview [schedule_id] without preceding options\n");
+                    return 2;
+                }
+                try {
+                    return run_sanity_preview_cli({argv.begin() + i + 1, argv.end()});
+                } catch (...) {
+                    fprintf(stderr, "sched-sanity-preview: could not evaluate saved state\n");
+                    return 2;
+                }
+            }
             for (int j = i + 1; j < argc; ++j) cli_args.emplace_back(argv[j]);
             cli_mode = true;
             i = argc;
         }
         else if (a == "--config" && i + 1 < argc) config_path = argv[++i];
         else if (a == "--port" && i + 1 < argc) ++i;   // 兼容旧参数：仅吞掉端口值（GUI 模式忽略）
-        else if (a == "--core-version" && i + 2 < argc) {
+        else if ((a == "--core-version" || a == "--import-core" || a == "--worker") && i + 2 < argc) {
+            // Defer side effects until a trailing top-level preview command has been ruled out.
+            if (!terminal_mode) terminal_mode = i;
+            i += 2;
+        }
+    }
+    if (terminal_mode) {
+        int i = terminal_mode;
+        const auto& a = argv[i];
+        if (a == "--core-version") {
             attach_parent_console_if_needed();
             return core_version_mode(argv[i + 1], argv[i + 2]);
-        } else if (a == "--import-core" && i + 2 < argc) {
+        } else if (a == "--import-core") {
             attach_parent_console_if_needed();
             // 一次性迁移：把系统已有安装复制进 MaaHub 内部 cores 目录
             std::string kind = argv[++i];
@@ -1425,7 +1439,7 @@ std::string open_preview_id; // --emu-preview <id>：启动后直接打开该实
             printf("IMPORTED %s -> %s (version=%s)\n",
                    path.c_str(), info.path.c_str(), info.version.c_str());
             return 0;
-        } else if (a == "--worker" && i + 2 < argc) {
+        } else {
             std::string kind = argv[++i];
             std::string cfg_arg = argv[++i];
             std::string cfg;

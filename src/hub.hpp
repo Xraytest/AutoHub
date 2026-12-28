@@ -3463,6 +3463,12 @@ private:
     static bool normalize_schedule_entry(mj::Value& e, const std::vector<ExecutorEntry>& execs) {
         if (!e.is_object()) return false;
         bool changed = false;
+        // Batch edits can round-trip a display snapshot; these fields are never configuration.
+        for (const auto* key : {"sanity_preview", "smart_due", "smart_reason", "smart_trigger",
+                               "smart_next_at", "smart_next_reason", "smart_summary", "smart_sanity_current",
+                               "smart_sanity_projected", "smart_sanity_max", "smart_full_at", "smart_tasks_empty"}) {
+            if (e.members().erase(key) != 0) changed = true;
+        }
         if (e.get_str("id", "").empty()) {
             e.set("id", "sched-" + util::random_hex(6));
             changed = true;
