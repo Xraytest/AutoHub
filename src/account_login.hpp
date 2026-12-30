@@ -86,12 +86,48 @@ inline bool at_login_screen(const mj::Value& cfg) {
     return maa_login::at_login(cfg);
 }
 
+// 校验目标配置是否明确绑定到预期托管模拟器（防止未绑定/错配执行器对其他模拟器盲填账密）。
+inline bool binding_matches(const mj::Value& cfg, const std::string& expected_emu_id,
+                            const std::string& expected_serial, std::string& reason) {
+    reason.clear();
+    if (expected_emu_id.empty() || expected_serial.empty()) {
+        reason = "未绑定托管模拟器，已拒绝自动登录";
+        return false;
+    }
+    if (cfg.get_str("package_name", "") != "com.hypergryph.arknights") {
+        reason = "目标包名不是明日方舟，已拒绝自动登录";
+        return false;
+    }
+    if (cfg.get_path_str("connect.mode", "") != "adb") {
+        reason = "非 ADB 模式，已拒绝自动登录";
+        return false;
+    }
+    const std::string managed = cfg.get_path_str("connect.managed_emulator_id", "");
+    if (managed != expected_emu_id) {
+        reason = "托管模拟器归属不一致（配置=" + managed + "，预期=" + expected_emu_id + "），已拒绝自动登录";
+        return false;
+    }
+    const std::string addr = cfg.get_path_str("adb.address", "");
+    if (addr != expected_serial) {
+        reason = "ADB 地址与绑定模拟器不一致（配置=" + addr + "，预期=" + expected_serial + "），已拒绝自动登录";
+        return false;
+    }
+    return true;
+}
+
 // 执行器启动游戏后的自动账号检查/登录。
-// 返回值：0=未配置/不适用，1=已处于登录态或不需要处理，2=已执行账号密码登录。
-inline int ensure_account_login(const mj::Value& cfg, const Account& acc, std::string& detail) {
+// 返回值：0=未配置/不适用/归属校验未通过，1=已处于登录态或不需要处理，2=已执行账号密码登录。
+inline int ensure_account_login(const mj::Value& cfg, const Account& acc,
+                                const std::string& expected_emu_id,
+                                const std::string& expected_serial,
+                                std::string& detail) {
     detail.clear();
     if (!acc.auto_login || acc.login_phone.empty() || acc.login_password.empty()) return 0;
     if (cfg.get_str("package_name", "") != "com.hypergryph.arknights") return 0;
+    if (!binding_matches(cfg, expected_emu_id, expected_serial, detail)) {
+        util::trace("[account-login] refused: " + detail);
+        return 0;
+    }
     AdbCtx c = resolve_adb(cfg);
     if (!c.ok) { detail = "未配置 ADB，跳过自动登录"; return 0; }
     // 只有在登录界面才执行账密登录；已在游戏内则由 MAA StartUp account_name 负责切换已保存账号。
@@ -103,7 +139,9 @@ inline int ensure_account_login(const mj::Value& cfg, const Account& acc, std::s
         return 1;
     }
     detail = "已在登录界面使用预设账号密码登录";
-    util::trace("[account-login] password login submitted for " + acc.label);
+    util::trace("[account-login] password login submitted for " + acc.label +
+                " emu=" + expected_emu_id + " addr=" + expected_serial +
+                " id=" + acc.identifier);
     return 2;
 }
 

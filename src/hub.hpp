@@ -367,6 +367,43 @@ public:
         util::trace("hub dtor end");
     }
 
+    static std::string expected_game_for_kind(const std::string& kind) {
+        if (kind == "maa") return "arknights";
+        if (kind == "maaend") return "endfield";
+        if (kind == "src") return "starrail";
+        return "";
+    }
+
+    static std::string device_key_from(const ExecutorEntry& e, const std::string& managed_serial = "") {
+        if (!managed_serial.empty()) return "adb:" + managed_serial;
+        if ((e.kind == "maa" || e.kind == "maaend" || e.kind == "src") &&
+            e.config.get_path_str("connect.mode", "win32") == "adb") {
+            const std::string addr = e.config.get_path_str("adb.address", "");
+            if (!addr.empty()) return "adb:" + addr;
+            return "exec:" + e.id;
+        }
+        return "win32:" + e.kind;
+    }
+
+    // 各 kind 的默认连接方式：
+    //   MAA / StarRailCopilot —— 默认 ADB，但地址留空，避免新建/未绑定执行器
+    //                            静态缓存并误连其他执行器正在使用的模拟器。
+    //   MaaEnd —— 官方 Win32-Front：ScreenDC 截图 + Seize 前台输入（取自官方运行日志）
+    static mj::Value default_connect(const std::string& kind) {
+        mj::Value conn = mj::Value::object();
+        if (kind == "maa" || kind == "src") {
+            conn.set("mode", "adb");
+            conn.set("config", "General");
+            if (kind == "maa") conn.set("touch_mode", "maatouch");
+            return conn;
+        }
+        conn.set("mode", "win32");
+        conn.set("screencap_method", 32);   // ScreenDC
+        conn.set("mouse_method", 1);        // Seize
+        conn.set("keyboard_method", 1);     // Seize
+        return conn;
+    }
+
     // ================================================================ 执行器
     std::vector<ExecutorEntry> executors() const {
         std::lock_guard<std::mutex> lk(mtx_);
@@ -496,7 +533,9 @@ public:
                     if (entry.emulator_id == emu_id) continue;
                     changes.emplace(kv.first, entry).first->second.emulator_id = emu_id;
                 } else if (entry.emulator_id == emu_id) {
-                    changes.emplace(kv.first, entry).first->second.emulator_id.clear();
+                    auto& unbound = changes.emplace(kv.first, entry).first->second;
+                    clear_stale_managed_connect_locked(unbound, emu_id);
+                    unbound.emulator_id.clear();
                 }
             }
             if (!commit_executor_edits_locked(changes, restart, err)) return false;
@@ -557,6 +596,8 @@ public:
                                 return false;
                             }
                         }
+                    } else if (!next.emulator_id.empty()) {
+                        clear_stale_managed_connect_locked(next, next.emulator_id, &connect_patch);
                     }
                     next.emulator_id = emu_id;
                 }
@@ -679,7 +720,8 @@ public:
                 if (cur.config.get_path_str("connect.managed_emulator_id", "") != cur.emulator_id ||
                     cur.config.get_path_str("connect.mode", "") != "adb" ||
                     cur.config.get_path_str("adb.address", "") != inst.adb_serial() ||
-                    cur.config.get_path_str("adb.adb_path", "") != emulators_->adb_path()) {
+                    cur.config.get_path_str("adb.adb_path", "") != emulators_->adb_path() ||
+                    bound_executor_for_emulator(cur.emulator_id) != id) {
                     util::trace("[emu] " + id + " binding config stale: emu=" + cur.emulator_id
                                 + " mode=" + cur.config.get_path_str("connect.mode", "")
                                 + " addr=" + cur.config.get_path_str("adb.address", "")
@@ -709,10 +751,37 @@ public:
             }
             std::string mode = cur.config.get_path_str("connect.mode", "win32");
             std::string addr = cur.config.get_path_str("adb.address", "");
+            auto log_conn_err = [&](const std::string& msg) {
+                AdapterEvent ev;
+                ev.app = cur.kind;
+                ev.source = "hub";
+                ev.category = "error";
+                ev.what = msg;
+                ev.raw = msg;
+                on_worker_event(id, ev);
+            };
+            if (cur.emulator_id.empty() && mode == "adb") {
+                if (addr.empty()) {
+                    const std::string msg = "未绑定托管模拟器且未填写 ADB 地址，已拒绝连接";
+                    util::trace("[exec] connect refused " + id + ": empty adb address");
+                    log_conn_err(msg);
+                    return false;
+                }
+                std::string owner_label, emu_name;
+                if (adb_owned_by_other_executor(id, addr, owner_label, emu_name)) {
+                    const std::string msg = "ADB 地址 " + addr + " 属于已绑定给 " + owner_label +
+                                            " 的托管模拟器（" + emu_name + "），已拒绝跨执行器连接";
+                    util::trace("[exec] connect refused " + id + ": addr=" + addr +
+                                " owned_by=" + owner_label + " emu=" + emu_name);
+                    log_conn_err(msg);
+                    return false;
+                }
+            }
             if (mode == "adb" && !addr.empty()) {
                 for (const auto& other : executors()) {
                     if (other.id == id) continue;
                     if (other.kind != "maa" && other.kind != "maaend" && other.kind != "src") continue;
+                    if (!other.emulator_id.empty()) continue;
                     if (other.config.get_path_str("connect.mode", "win32") != "adb") continue;
                     if (other.config.get_path_str("adb.address", "") != addr) continue;
                     if (!running_task_of(other.id).empty()) continue;
@@ -3210,10 +3279,12 @@ private:
     std::string device_key_for(const std::string& exec_id) const {
         ExecutorEntry e;
         if (!get_executor(exec_id, e)) return "unknown:" + exec_id;
-        if ((e.kind == "maa" || e.kind == "src") && e.config.get_path_str("connect.mode", "win32") == "adb") {
-            return "adb:" + e.config.get_path_str("adb.address", "default");
+        std::string managed_serial;
+        if (!e.emulator_id.empty() && emulators_) {
+            EmulatorInstance inst;
+            if (emulators_->get(e.emulator_id, inst)) managed_serial = inst.adb_serial();
         }
-        return "win32:" + e.kind;
+        return device_key_from(e, managed_serial);
     }
 
     std::shared_ptr<std::mutex> device_mutex_for(const std::string& exec_id) {
@@ -3433,22 +3504,43 @@ private:
                     }
                 }
                 if (cur_exec.kind == "maa") need_connect = true;
-                // 账号自动检查/登录：仅对绑定了账号且开启自动登录的 MAA 执行器生效（终末地需短信验证码，不启用）。
+                // 账号自动检查/登录：仅对绑定了账号、开启自动登录且严格核对过托管模拟器归属的 MAA 执行器生效。
                 if (cur_exec.kind == "maa" && !cur_exec.account_id.empty() && accounts_) {
+                    get_executor(step.exec_id, cur_exec);
                     Account acc;
                     if (accounts_->get(cur_exec.account_id, acc) && acc.auto_login) {
                         std::string detail;
-                        int r = account_login::ensure_account_login(cur_exec.config, acc, detail);
-                        if (r == 2) {
+                        EmulatorInstance bound_inst;
+                        const bool has_bound = !cur_exec.emulator_id.empty() && emulators_ &&
+                                               emulators_->get(cur_exec.emulator_id, bound_inst) &&
+                                               !bound_inst.is_base && !bound_inst.frozen &&
+                                               bound_inst.game == "arknights" &&
+                                               bound_executor_for_emulator(cur_exec.emulator_id) == cur_exec.id;
+                        if (!has_bound) {
+                            detail = "执行器未独占绑定明日方舟托管模拟器，已拒绝自动登录";
+                            util::trace("[account-login] refused " + step.exec_id + " emu=" + cur_exec.emulator_id +
+                                        " acc=" + acc.id + ": " + detail);
                             AdapterEvent ev;
                             ev.app = cur_exec.kind;
                             ev.source = "hub";
-                            ev.category = "info";
-                            ev.what = "账号自动登录：" + detail;
+                            ev.category = "warning";
+                            ev.what = "账号自动登录已拦截：" + detail;
                             ev.raw = ev.what;
                             on_worker_event(step.exec_id, ev);
-                        } else if (!detail.empty()) {
-                            util::trace("[account-login] " + step.exec_id + " " + detail);
+                        } else {
+                            int r = account_login::ensure_account_login(
+                                cur_exec.config, acc, cur_exec.emulator_id, bound_inst.adb_serial(), detail);
+                            if (r == 2) {
+                                AdapterEvent ev;
+                                ev.app = cur_exec.kind;
+                                ev.source = "hub";
+                                ev.category = "info";
+                                ev.what = "账号自动登录：" + detail;
+                                ev.raw = ev.what;
+                                on_worker_event(step.exec_id, ev);
+                            } else if (!detail.empty()) {
+                                util::trace("[account-login] " + step.exec_id + " " + detail);
+                            }
                         }
                     }
                 }
@@ -3465,9 +3557,17 @@ private:
             // 失效会话会在成功步骤之后掉回唤醒页。只重跑用户已选的 StartUp，
             // 不重放已完成的消费类步骤；再次掉线时停止队列，避免整串误操作。
             if (cur_exec.kind=="maa" && !cur_exec.emulator_id.empty() && step.task!="StartUp" && step.task!="CloseDown") {
+                get_executor(step.exec_id, cur_exec);
+                EmulatorInstance bound_inst;
+                std::string login_check_err;
+                const bool login_bound_ok = !cur_exec.emulator_id.empty() && emulators_ &&
+                                            emulators_->get(cur_exec.emulator_id, bound_inst) &&
+                                            bound_executor_for_emulator(cur_exec.emulator_id) == cur_exec.id &&
+                                            account_login::binding_matches(cur_exec.config, cur_exec.emulator_id,
+                                                                           bound_inst.adb_serial(), login_check_err);
                 auto before=plan.steps.begin()+index;
                 auto startup=std::find_if(plan.steps.begin(),before,[&](const auto& s){return s.exec_id==step.exec_id && s.task=="StartUp";});
-                if (startup!=before && maa_login::at_login(cur_exec.config)) {
+                if (login_bound_ok && startup!=before && maa_login::at_login(cur_exec.config)) {
                     if (!recovered_login.insert(step.exec_id).second) {
                         fail_reason="会话再次退回开始唤醒，已停止剩余任务";
                         util::trace("[exec] " + fail_reason);
@@ -3707,44 +3807,6 @@ private:
             out.push_back(std::move(j));
         }
         return out;
-    }
-
-    // 各 kind 的默认连接方式：
-    //   MAA  —— 明日方舟常跑在模拟器里，优先探测 adb 并用 MaaTouch（仿真触控）；
-    //           探测不到再退回 win32 挂窗。
-    //   MaaEnd —— 官方 Win32-Front：ScreenDC 截图 + Seize 前台输入（取自官方运行日志）
-    static mj::Value default_connect(const std::string& kind) {
-        mj::Value conn = mj::Value::object();
-        if (kind == "maa" || kind == "src") {
-            // adb devices 是秒级开销，只在首次调用时探测一次
-            static const util::AdbDevice dev = [] {
-                util::AdbDevice d;
-                util::detect_adb(d);
-                return d;
-            }();
-            if (!dev.address.empty()) {
-                conn.set("mode", "adb");
-                conn.set("adb_path", dev.adb_path);
-                conn.set("address", dev.address);
-                conn.set("config", dev.config);
-                if (kind == "maa") conn.set("touch_mode", "maatouch");
-                return conn;
-            }
-            if (kind == "src") {
-                conn.set("mode", "adb");
-                return conn;
-            }
-            conn.set("mode", "win32");
-            conn.set("screencap_method", 32);
-            conn.set("mouse_method", 1);
-            conn.set("keyboard_method", 1);
-            return conn;
-        }
-        conn.set("mode", "win32");
-        conn.set("screencap_method", 32);   // ScreenDC
-        conn.set("mouse_method", 1);        // Seize
-        conn.set("keyboard_method", 1);     // Seize
-        return conn;
     }
 
     mj::Value build_worker_config(const ExecutorEntry& e) const {
@@ -4451,10 +4513,48 @@ private:
         if (!executor_disk_loaded_) load_executors();
     }
 
-    // 绑定前置：只有 MAA / MaaEnd 能挂托管模拟器，实例必须真实存在。
+    bool adb_owned_by_other_executor(const std::string& exec_id, const std::string& addr,
+                                     std::string& owner_label, std::string& emu_name) const {
+        owner_label.clear();
+        emu_name.clear();
+        if (addr.empty() || !emulators_) return false;
+        const auto emus = emulators_->list();
+        for (const auto& other : executors()) {
+            if (other.id == exec_id || other.emulator_id.empty()) continue;
+            for (const auto& inst : emus) {
+                if (inst.id == other.emulator_id && inst.adb_serial() == addr) {
+                    owner_label = other.label.empty() ? other.id : other.label;
+                    emu_name = inst.name.empty() ? inst.id : inst.name;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // 解绑托管模拟器时清理残留的托管连接字段，避免回退继续连到原模拟器。
+    void clear_stale_managed_connect_locked(ExecutorEntry& e, const std::string& old_emu_id,
+                                            const mj::Value* new_connect_patch = nullptr) const {
+        if (e.connect.is_object()) {
+            if (e.connect.get_str("managed_emulator_id", "") == old_emu_id) {
+                e.connect.members().erase("managed_emulator_id");
+            }
+            std::string old_serial;
+            EmulatorInstance old_inst;
+            if (emulators_ && emulators_->get(old_emu_id, old_inst)) old_serial = old_inst.adb_serial();
+            const bool explicit_addr = new_connect_patch && new_connect_patch->has("address");
+            if (!explicit_addr && !old_serial.empty() && e.connect.get_str("address", "") == old_serial) {
+                e.connect.members().erase("address");
+                e.connect.members().erase("adb_path");
+            }
+        }
+    }
+
+    // 绑定前置：只有 MAA / MaaEnd / SRC 能挂托管模拟器，实例必须真实存在且游戏类型匹配。
     bool validate_emulator_binding_locked(const ExecutorEntry& e, const std::string& emu_id,
                                           std::string& err) const {
-        if (e.kind != "maa" && e.kind != "maaend" && e.kind != "src") {
+        const std::string want_game = expected_game_for_kind(e.kind);
+        if (want_game.empty()) {
             err = "只有 MAA / MaaEnd / StarRailCopilot 执行器可绑定托管模拟器";
             return false;
         }
@@ -4462,6 +4562,10 @@ private:
         if (!emulators_->get_current(emu_id, inst, err)) return false;
         if (inst.is_base || inst.frozen) {
             err = "基础镜像已冻结，不能被绑定或调用；请从基础镜像创建副本后再绑定";
+            return false;
+        }
+        if (!inst.game.empty() && inst.game != want_game) {
+            err = "模拟器游戏类型（" + inst.game + "）与执行器（" + e.kind + "）不匹配";
             return false;
         }
         const std::string base_id = emulators_->default_base_id(inst.game);

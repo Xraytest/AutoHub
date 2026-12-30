@@ -1482,6 +1482,7 @@ void AutoHubWindow::open_edit_executor(const std::string& id) {
         edit_save_err_.clear();
     }
     {
+        const std::string want_game = Hub::expected_game_for_kind(e.kind);
         std::lock_guard<std::mutex> lk(snap_mtx_);
         int eidx = 1;
         if (auto* ems = snap_.find("emulators"); ems && ems->is_array()) {
@@ -1489,10 +1490,15 @@ void AutoHubWindow::open_edit_executor(const std::string& id) {
                 if (x.get_bool("is_base", false) || x.get_bool("frozen", false)) continue;
                 std::string eid = x.get_str("id", "");
                 if (eid.empty()) continue;
+                const std::string game = x.get_str("game", "");
+                const bool same_game = want_game.empty() || game.empty() || game == want_game;
+                const bool is_cur = (eid == e.emulator_id);
+                if (!same_game && !is_cur) continue;
                 edit_emu_ids_.push_back(eid);
-                edit_emu_labels_.push_back(gui::widen(
-                    x.get_str("name", eid) + " (" + x.get_str("adb_serial", "") + ")"));
-                if (eid == e.emulator_id) edit_emu_idx_ = eidx;
+                std::string lb = x.get_str("name", eid) + " (" + x.get_str("adb_serial", "") + ")";
+                if (!same_game) lb += " [类型不匹配]";
+                edit_emu_labels_.push_back(gui::widen(lb));
+                if (is_cur) edit_emu_idx_ = eidx;
                 ++eidx;
             }
         }
@@ -7848,20 +7854,25 @@ void AutoHubWindow::draw_edit_schedule_overlay() {
     const int lx = card.left + 16, rx = card.left + 96, rw = card.right - 16;
 
     std::vector<std::wstring> exec_labels;
+    std::vector<std::string> exec_keys;
     auto execs = hub_->executors();
     edit_sched_exec_ids_.clear();
     for (const auto& e : execs) {
         edit_sched_exec_ids_.push_back(e.id);
+        exec_keys.push_back("exec:" + e.id);
         exec_labels.push_back(gui::widen((e.kind == "maa" ? "[MAA] " :
                                           (e.kind == "maaend" ? "[End] " : "[SRC] ")) + e.label));
     }
-    if (exec_labels.empty()) exec_labels.push_back(L"（无可用执行器）");
+    if (exec_labels.empty()) {
+        exec_labels.push_back(L"（无可用执行器）");
+        exec_keys.push_back("none");
+    }
     if (edit_sched_exec_idx_ >= (int)exec_labels.size()) edit_sched_exec_idx_ = 0;
 
     gui_.text(lx, y + 4, L"\u6267\u884c\u5668", gui_.theme.dim, gui_.font_small);
     int ep = gui_.combo("edsch-exec", { rx, y, rw, y + 24 }, exec_labels, edit_sched_exec_idx_,
-                        L"请选择执行器");
-    if (ep >= 0 && ep != edit_sched_exec_idx_) {
+                        L"请选择执行器", false, false, &exec_keys);
+    if (ep >= 0 && ep < (int)edit_sched_exec_ids_.size() && ep != edit_sched_exec_idx_) {
         edit_sched_exec_idx_ = ep;
         edit_sched_exec_touched_ = true;
     }
@@ -10158,31 +10169,35 @@ void AutoHubWindow::page_emulators(RECT content) {
         gui_.text_clipped({ card.left + 28, card.top + 40, card.right - 14, card.top + 60 },
                           spec, last_err.empty() ? gui_.theme.dim : gui_.theme.err, gui_.font_small);
 
-        // 模拟器 ↔ 执行器绑定：单选，选择即替换本模拟器的绑定集。
-        // 提交走 Hub 的事务接口（校验 + 原子落盘 + 只重启受影响的 worker），
-        // 界面只显示真实结果；失败时把后端给的原因原样告诉用户。
+        // 模拟器 ↔ 执行器绑定：单选，使用稳定 ID 且仅列出同游戏执行器（已错绑项保留便于解绑）。
+        static constexpr char exec_key_prefix[] = "exec:";
         std::vector<std::wstring> bopts{ L"未绑定" };
-        std::vector<std::string> bexec_ids;
+        std::vector<std::string> bkeys{ "unbind" };
         std::wstring bound_names;
         int bidx = 0;
         for (const auto& ex : execs) {
             const std::string kind = ex.get_str("kind", "");
-            if (kind != "maa" && kind != "maaend" && kind != "src") continue;
+            const std::string want_game = Hub::expected_game_for_kind(kind);
+            if (want_game.empty()) continue;
             const std::string xid = ex.get_str("id", "");
             if (xid.empty()) continue;
-            bexec_ids.push_back(xid);
-            // 两种执行器都走 adb；MaaEnd 只是换 pipeline，界面上不再区分
-            bopts.push_back(gui::widen(ex.get_str("label", xid)));
-            if (ex.get_str("emulator_id", "") == id) {
+            const bool is_bound = (ex.get_str("emulator_id", "") == id);
+            const bool same_game = game_key.empty() || want_game == game_key;
+            if (!same_game && !is_bound) continue;
+            std::wstring label_w = gui::widen(ex.get_str("label", xid));
+            if (!same_game) label_w += L"·类型不匹配";
+            bopts.push_back(std::move(label_w));
+            bkeys.push_back(exec_key_prefix + xid);
+            if (is_bound) {
                 bound_names += (bound_names.empty() ? L"" : L"、") + gui::widen(ex.get_str("label", xid));
-                if (bidx == 0) bidx = (int)bexec_ids.size();
+                if (bidx == 0) bidx = (int)bkeys.size() - 1;
             }
         }
         if (bidx >= (int)bopts.size()) bidx = 0;
         gui_.text(card.left + 28, card.top + 62, L"绑定执行器", gui_.theme.dim, gui_.font_small);
         int bsel = gui_.combo(("emu-bind-" + id).c_str(),
                               { card.left + 96, card.top + 58, card.left + 296, card.top + 82 },
-                              bopts, bidx);
+                              bopts, bidx, L"", false, false, &bkeys);
         if (emu_busy) bsel = -1;   // 进行中不接受再次改绑，避免连点排两条相反的绑定
         const bool follow_on = em.get_bool("follow_executor", false);
         gui_.text_clipped({ card.left + 304, card.top + 62, card.right - 144, card.top + 82 },
@@ -10215,9 +10230,11 @@ void AutoHubWindow::page_emulators(RECT content) {
                     refresh_snapshot();
                 }, "设置随执行器启停");
         }
-        if (bsel >= 0 && bsel != bidx) {
+        if (bsel >= 0 && bsel < (int)bkeys.size() && bsel != bidx) {
             const bool do_bind = bsel > 0;
-            const std::string target = do_bind ? bexec_ids[(size_t)(bsel - 1)] : std::string();
+            const std::string target = do_bind
+                ? bkeys[(size_t)bsel].substr(sizeof(exec_key_prefix) - 1)
+                : std::string();
             post_emu_action(id, do_bind ? "已受理：绑定执行器…" : "已受理：解除绑定…",
                 [this, id, target, name, do_bind] {
                     std::string err;
@@ -12792,8 +12809,11 @@ void AutoHubWindow::action_save_edit_executor() {
             }
             patch.set("emulator_id", emu_id);
         }
-        cpatch.set("adb_path", edit_conn_adb_);
-        cpatch.set("address", edit_conn_addr_);
+        const bool unbinding = edit_emu_changed_ && patch.get_str("emulator_id", "").empty();
+        if (!unbinding) {
+            cpatch.set("adb_path", edit_conn_adb_);
+            cpatch.set("address", edit_conn_addr_);
+        }
         cpatch.set("config", edit_conn_cfg_.empty() ? "General" : edit_conn_cfg_);
         if (kind == "maa") {
             static const char* kTouch[] = { "maatouch", "minitouch", "adb" };
