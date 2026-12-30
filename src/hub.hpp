@@ -22,6 +22,7 @@
 #include "adapters/adapter.hpp"
 #include "core_manager.hpp"
 #include "emulator_manager.hpp"
+#include "follow_connect_guard.hpp"
 #include "startup_retry.hpp"
 #include "json.hpp"
 #include "planner.hpp"
@@ -294,6 +295,7 @@ public:
                                                        EmulatorManager::default_emulators_root());
         emulators_->load();
         if (!full_runtime_) {
+            settings_ = std::make_unique<SettingsStore>(state_dir);
             load_executors(); // Binding and deletion need metadata only, not worker/core setup.
             return;
         }
@@ -307,6 +309,7 @@ public:
         load_smart_state();
         load_llm_config();
         sched_thread_ = std::thread([this] { scheduler_loop(); });
+        resource_thread_ = std::thread([this] { game_resources_loop(); });
     }
 
     ~Hub() {
@@ -316,6 +319,7 @@ public:
         stopping_ = true;
         sched_cv_.notify_all();
         stop_execution();
+        if (resource_thread_.joinable()) resource_thread_.join();
         std::vector<std::thread> stops;
         {
             std::lock_guard<std::mutex> lk(mtx_);
@@ -520,7 +524,21 @@ public:
             }
             auto next = it->second;
             if (patch.has("label")) next.label = patch.get_str("label", next.label);
-            if (patch.has("account_id")) next.account_id = patch.get_str("account_id", "");
+            if (patch.has("account_id")) {
+                const std::string aid = patch.get_str("account_id", "");
+                if (!aid.empty()) {
+                    Account bind_acc;
+                    if (!accounts_ || !accounts_->get(aid, bind_acc)) {
+                        err = "账号不存在: " + aid;
+                        return false;
+                    }
+                    if (bind_acc.game != next.kind) {
+                        err = "账号游戏类型与执行器不匹配（仅可绑定同游戏账号）";
+                        return false;
+                    }
+                }
+                next.account_id = aid;
+            }
             if (patch.has("enabled")) next.enabled = patch.get_bool("enabled", true);
             if (auto* binding = patch.find("emulator_id")) {
                 if (!binding->is_string()) {
@@ -637,6 +655,7 @@ public:
     bool connect_executor(const std::string& id) {
         ExecutorEntry cur;
         if (!get_executor(id, cur)) return false;
+        FollowGate::Connection connection(cur.emulator_id.empty() ? nullptr : follow_gate_for(cur.emulator_id));
         // MAA / MaaEnd / StarRailCopilot 都走 adb 控制器；MaaEnd 多挂 resource_adb，SRC 由桥接脚本执行
         if (cur.kind == "maa" || cur.kind == "maaend" || cur.kind == "src") {
             if (!cur.emulator_id.empty()) {
@@ -741,6 +760,7 @@ public:
             mj::Value r;
             const bool connected = w->call("connect", mj::Value::object(), (int)call_timeout, r);
             if (connected) {
+                connection.connected();
                 if (attempt > 1)
                     util::trace("[exec] connect retry succeeded " + id + " attempt="
                                 + std::to_string(attempt) + "/" + std::to_string(policy.max_attempts));
@@ -1743,6 +1763,18 @@ public:
         if (stopping_ || exec_id.empty() || steps.empty()) return false;
         ExecutorEntry e;
         if (!get_executor(exec_id, e)) return false;
+        // MAA 目录默认把关游排在作战前。每次唤醒开启新段，关游只移到本段末尾。
+        if (e.kind == "maa" && steps.size() > 1) {
+            auto first = steps.begin();
+            for (auto it = first; ; ++it) {
+                if (it != steps.end() && task_base_name(it->first) != "StartUp") continue;
+                std::stable_partition(first, it, [](const auto& step) {
+                    return task_base_name(step.first) != "CloseDown";
+                });
+                if (it == steps.end()) break;
+                first = it + 1;
+            }
+        }
         {
             std::lock_guard<std::mutex> lk(tp_mtx_);
             if (!seq_running_.insert(exec_id).second) return false;
@@ -2875,6 +2907,11 @@ public:
         return schedule_task_list_for(exec_id);
     }
 
+    bool build_clean_game_base(const std::string& game, std::string& err, std::atomic<int>* progress = nullptr) {
+        emulators_->refresh_status();
+        return build_clean_game_base_impl(game, false, err, progress);
+    }
+
     // 供界面在打开游戏前调用：检测并完成官方游戏更新，必要时重建基础镜像。
     bool ensure_emulator_game_latest(const std::string& emu_id, std::string& err,
                                      const std::string& exec_hint = std::string()) {
@@ -2938,6 +2975,12 @@ public:
             if (exec_id.empty()) continue;
             const int action = follow_sync_action(follow_executor_busy_for(exec_id), em.state);
             if (action == 0) continue;
+            {
+                // 周期线程不等正在执行的启停；派发后仍须在同一把锁下复核。
+                auto gate = follow_gate_for(em.id);
+                std::unique_lock<std::mutex> lock(gate->operation, std::try_to_lock);
+                if (!lock || gate->protected_locked()) continue;
+            }
             {
                 std::lock_guard<std::mutex> lk(follow_sync_mtx_);
                 if (follow_sync_inflight_.count(em.id) > 0) continue;
@@ -3011,10 +3054,10 @@ private:
     }
 
     // 同一模拟器的随执行器启停操作串行化（任务预检、勾选同步、后台对账可能同时触发）。
-    std::shared_ptr<std::mutex> follow_op_mutex_for(const std::string& emu_id) {
+    std::shared_ptr<FollowGate> follow_gate_for(const std::string& emu_id) {
         std::lock_guard<std::mutex> lk(follow_op_map_mtx_);
-        auto& p = follow_op_mutexes_[emu_id];
-        if (!p) p = std::make_shared<std::mutex>();
+        auto& p = follow_gates_[emu_id];
+        if (!p) p = std::make_shared<FollowGate>();
         return p;
     }
 
@@ -3023,8 +3066,9 @@ private:
     bool sync_follow_emulator(const std::string& emu_id, std::string* err_out, bool refresh_first = false) {
         if (err_out) err_out->clear();
         if (!emulators_) return true;
-        auto op = follow_op_mutex_for(emu_id);
-        std::lock_guard<std::mutex> oplk(*op);
+        auto gate = follow_gate_for(emu_id);
+        std::lock_guard<std::mutex> oplk(gate->operation);
+        if (gate->protected_locked()) return true;
         if (refresh_first) emulators_->refresh_status();
         EmulatorInstance inst;
         if (!emulators_->get(emu_id, inst)) return true;
@@ -3255,8 +3299,8 @@ private:
                         const double st0 = util::now_sec();
                         bool follow_started = false;
                         {
-                            auto op = follow_op_mutex_for(fe.emulator_id);
-                            std::lock_guard<std::mutex> oplk(*op);
+                            auto gate = follow_gate_for(fe.emulator_id);
+                            std::lock_guard<std::mutex> oplk(gate->operation);
                             bool owns = false;
                             {
                                 std::lock_guard<std::mutex> lk(follow_sync_mtx_);
@@ -3612,11 +3656,15 @@ private:
                 if (step.exec_id.empty() || !get_executor(step.exec_id, fe) || fe.emulator_id.empty()) continue;
                 const std::string& emu_id = fe.emulator_id;
                 if (!stopped_emus.insert(emu_id).second) continue;
+                auto gate = follow_gate_for(emu_id);
+                std::unique_lock<std::mutex> oplk(gate->operation);
+                if (gate->protected_locked() || bound_executor_for_emulator(emu_id) != step.exec_id) continue;
                 EmulatorInstance ei;
                 if (!emulators_ || !emulators_->get(emu_id, ei) || !ei.follow_executor) continue;
                 std::string serr;
                 const bool ok = emulators_->stop(emu_id, serr);
                 if (ok) note_follow_stopped(emu_id);
+                oplk.unlock();
                 AdapterEvent ev;
                 ev.app = fe.kind;
                 ev.source = "hub";
@@ -3733,126 +3781,159 @@ private:
         }
         return {};
     }
+    bool package_for_base(const EmulatorGamePreset& preset, const CoreManager::RemoteFileInfo& remote,
+                                 const AppSettings& st, std::string& apk, std::string& err,
+                                 std::atomic<int>* progress = nullptr) {
+        const auto folder = util::data_sub("emulators") + "\\packages";
+        util::ensure_dir(folder);
+        apk = folder + "\\" + preset.key + ".apk";
+        std::string saved;
+        if (remote.ok && remote.size > 0 && local_file_size(apk) == remote.size &&
+            util::read_file(apk + ".signature", saved) && saved == remote.signature()) return true;
+        const auto part = apk + "." + util::random_hex(8) + ".part";
+        if (!CoreManager::download_file(preset.apk_url, part, progress, &st, &stopping_) ||
+            (remote.ok && remote.size > 0 && local_file_size(part) != remote.size)) {
+            DeleteFileW(util::utf8_to_wide(part).c_str());
+            err = "下载完整游戏安装包失败";
+            return false;
+        }
+        DeleteFileW(util::utf8_to_wide(apk + ".signature").c_str());
+        if (!MoveFileExW(util::utf8_to_wide(part).c_str(), util::utf8_to_wide(apk).c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DeleteFileW(util::utf8_to_wide(part).c_str());
+            err = "保存游戏安装包失败";
+            return false;
+        }
+        if (remote.ok) util::write_file(apk + ".signature", remote.signature());
+        return true;
+    }
 
-    // 检测官方游戏包是否更新；有新包时自动下载、安装到当前实例，并重建该游戏的基础镜像。
-    // 仅在未记录签名时写入基准，避免老数据第一次启动被无故重装。
+    bool build_clean_game_base_impl(const std::string& game, bool require_hot, std::string& err,
+                                    std::atomic<int>* progress = nullptr) {
+        const auto* preset = EmulatorManager::find_game_preset(game);
+        if (!preset) { err = "未知游戏类型"; return false; }
+        MumuCore::VmLock operation("game-package-" + game);
+        if (!operation.acquired) { err = "此游戏有更新操作正在进行"; return false; }
+        emulators_->load();
+        const AppSettings st = app_settings();
+        const auto active = emulators_->default_base_id(game);
+        if (!require_hot && !active.empty()) return true;
+        CoreManager::RemoteFileInfo remote;
+        bool probed_apk = false;
+        arknights_resources::Version version;
+        arknights_resources::Files files;
+        std::string hot, local;
+        EmulatorInstance source;
+        if (game == "arknights" && arknights_resources::parse_version(
+                CoreManager::fetch_url(arknights_resources::version_url, 6000, &st), version)) {
+            EmulatorInstance row;
+            if (!active.empty() && emulators_->get(active, row) && row.resource_revision == version.resources) {
+                remote = CoreManager::probe_remote_file(preset->apk_url, 10000, &st);
+                probed_apk = true;
+                if (!remote.ok || remote.size <= 1) { err = "暂时无法确认官方 APK 版本"; return false; }
+                if (row.game_sig == remote.signature()) return true;
+            }
+            for (const auto& row : emulators_->list()) {
+                if (stopping_) return true;
+                if (row.game != game || row.is_base || row.frozen || !row.adb_online) continue;
+                if (emulators_->arknights_snapshot(row, version, files, hot, local)) { source = row; break; }
+            }
+        }
+        if (!source.id.empty()) {
+            const auto trusted = CoreManager::fetch_url(
+                std::string(arknights_resources::catalog_root) + version.resources + "/" + arknights_resources::hot_list,
+                15000, &st);
+            if (trusted != hot) {
+                if (require_hot) { err = "方舟热更清单尚未与官网一致"; return false; }
+                source = EmulatorInstance{}; // Manual repair can still publish an APK-only clean base.
+            }
+        }
+        if (require_hot && source.id.empty()) return true; // Wait for a completed update on an online instance.
+        if (!probed_apk) remote = CoreManager::probe_remote_file(preset->apk_url, 10000, &st);
+        if (require_hot && (!remote.ok || remote.size <= 1)) { err = "暂时无法确认官方 APK 版本"; return false; }
+        std::string apk;
+        if (!package_for_base(*preset, remote, st, apk, err, progress)) return false;
+        if (progress) *progress = -1;
+        if (stopping_) return true;
+        EmulatorInstance built;
+        if (source.id.empty())
+            return emulators_->rebuild_base_from_apk(game, apk, remote.ok ? remote.signature() : "", built, err);
+        return emulators_->rebuild_base_from_apk(game, apk, remote.ok ? remote.signature() : "", built, err,
+            version.resources, [&](const EmulatorInstance& candidate, std::string& why) {
+                return emulators_->seed_arknights(source, candidate, version, files, hot, local, why, &stopping_);
+            });
+    }
+    void game_resources_loop() {
+        while (!stopping_) {
+            {
+                std::unique_lock<std::mutex> lock(sched_wait_mtx_);
+                if (sched_cv_.wait_for(lock, std::chrono::minutes(2), [this] { return stopping_.load(); })) break;
+            }
+            try {
+                const auto rows = emulators_->list();
+                if (std::none_of(rows.begin(), rows.end(), [](const auto& row) {
+                        return row.game == "arknights" && !row.is_base && !row.frozen && row.adb_online;
+                    })) continue;
+                std::string err;
+                if (!build_clean_game_base_impl("arknights", true, err)) util::trace("[emu-base] hot update: " + err);
+            } catch (const std::exception& e) { util::trace(std::string("[emu-base] hot update: ") + e.what()); }
+        }
+    }
+
     bool ensure_emulator_game_latest_impl(const std::string& emu_id, std::string& err,
                                           const std::string& exec_hint = std::string()) {
         err.clear();
         if (!emulators_ || emu_id.empty()) return true;
         EmulatorInstance row;
-        if (!emulators_->get(emu_id, row)) { err = "模拟器实例不存在"; return false; }
+        if (!emulators_->get_current(emu_id, row, err)) return false;
         if (row.frozen || row.is_base || row.game.empty()) return true;
         const auto* preset = EmulatorManager::find_game_preset(row.game);
         if (!preset || preset->apk_url.empty()) return true;
-        std::lock_guard<std::mutex> run_lock(game_upd_run_mtx_);
         const double now = util::now_sec();
         {
             std::lock_guard<std::mutex> lk(game_upd_mtx_);
             auto it = game_upd_checked_.find(emu_id);
             if (it != game_upd_checked_.end() && now - it->second < 60.0) return true;
-            game_upd_checked_[emu_id] = now;
         }
-        AppSettings st = settings_ ? settings_->get() : AppSettings();
-        auto emit = [&](const std::string& text, const char* cat = "emulator") {
-            std::string id = exec_hint;
-            ExecutorEntry ee;
-            if (id.empty() || !get_executor(id, ee)) id = bound_executor_for_emulator(emu_id);
-            AdapterEvent ev;
-            ev.app = "hub";
-            ev.source = "hub";
-            ev.category = cat;
-            ev.what = text;
-            ev.raw = text;
-            on_worker_event(id, ev);
-            util::trace("[game-update] " + emu_id + " " + text);
+        auto done = [&]() {
+            std::lock_guard<std::mutex> lk(game_upd_mtx_);
+            game_upd_checked_[emu_id] = util::now_sec();
+            return true;
         };
-        const CoreManager::RemoteFileInfo remote =
-            CoreManager::probe_remote_file(preset->apk_url, 10000, &st);
-        if (!remote.ok) {
-            util::trace("[game-update] probe failed emu=" + emu_id + " game=" + row.game);
-            return true;
+        const AppSettings st = app_settings();
+        const auto remote = CoreManager::probe_remote_file(preset->apk_url, 10000, &st);
+        if (!remote.ok) return done();
+        const auto signature = remote.signature();
+        EmulatorInstance parent, active;
+        const bool has_parent = !row.base_image_id.empty() && emulators_->get(row.base_image_id, parent);
+        const auto active_id = emulators_->default_base_id(row.game);
+        const bool has_active = !active_id.empty() && emulators_->get(active_id, active);
+        const auto current = row.game_sig.empty() && has_parent ? parent.game_sig : row.game_sig;
+        const bool install = !current.empty() && current != signature;
+        // Arknights swaps the base only after the matching public resources are ready.
+        const bool rebuild = row.game != "arknights" &&
+                             ((has_active && active.game_sig != signature) ||
+                              (install && !has_active));
+        if (!install && !rebuild) {
+            if (row.game_sig != signature && !emulators_->set_game_signature(row.id, signature, err)) return false;
+            return done();
         }
-        const std::string remote_sig = remote.signature();
-        if (remote_sig.empty()) return true;
-        EmulatorInstance base;
-        bool has_base = false;
-        if (!row.base_image_id.empty()) has_base = emulators_->get(row.base_image_id, base);
-        if (!has_base) {
-            const std::string bid = emulators_->default_base_id(row.game);
-            if (!bid.empty()) has_base = emulators_->get(bid, base);
-        }
-        std::string current_sig = row.game_sig;
-        if (current_sig.empty() && has_base) current_sig = base.game_sig;
-        if (current_sig.empty()) {
-            std::string serr;
-            if (has_base) emulators_->set_game_signature(base.id, remote_sig, serr);
-            emulators_->set_game_signature(row.id, remote_sig, serr);
-            util::trace("[game-update] baseline " + emu_id + " game=" + row.game + " sig=" + remote_sig);
-            return true;
-        }
-        if (current_sig == remote_sig) {
-            std::string serr;
-            if (row.game_sig != remote_sig) emulators_->set_game_signature(row.id, remote_sig, serr);
-            if (has_base && base.game_sig.empty())
-                emulators_->set_game_signature(base.id, remote_sig, serr);
-            return true;
-        }
-        emit("检测到游戏更新：" + preset->label + "，正在准备更新");
-        const std::string packages = util::data_sub("emulators") + "\\packages";
-        util::ensure_dir(packages);
-        const std::string apk = packages + "\\" + row.game + ".apk";
-        const bool cached = remote.size > 0 && local_file_size(apk) == (long long)remote.size;
-        if (!cached) {
-            const std::string part = apk + ".part";
-            if (!CoreManager::download_file(preset->apk_url, part, nullptr, &st)) {
-                DeleteFileW(util::utf8_to_wide(part).c_str());
-                err = "下载游戏更新失败";
-                emit("游戏更新失败：" + err, "error");
-                return false;
-            }
-            if (!MoveFileExW(util::utf8_to_wide(part).c_str(), util::utf8_to_wide(apk).c_str(),
-                             MOVEFILE_REPLACE_EXISTING) || !util::file_exists(apk)) {
-                DeleteFileW(util::utf8_to_wide(part).c_str());
-                err = "保存游戏更新包失败";
-                emit("游戏更新失败：" + err, "error");
-                return false;
-            }
-        }
-        emit("游戏包已下载，正在安装更新");
-        std::string start_err;
-        if (!emulators_->start(row.id, start_err, 180)) {
-            err = "启动模拟器失败：" + start_err;
-            emit("游戏更新失败：" + err, "error");
+        MumuCore::VmLock operation("game-package-" + row.game);
+        if (!operation.acquired) {
+            if (!install) return true; // A base-only build never blocks an up-to-date instance.
+            err = "此游戏有更新操作正在进行";
             return false;
         }
-        if (!emulators_->install_apk(row.id, apk, err)) {
-            err = "安装游戏更新失败：" + err;
-            emit("游戏更新失败：" + err, "error");
-            return false;
-        }
-        std::string serr;
-        emulators_->set_game_signature(row.id, remote_sig, serr);
-        std::string active_base = emulators_->default_base_id(row.game);
-        EmulatorInstance active_row;
-        bool base_ready = false;
-        if (!active_base.empty() && emulators_->get(active_base, active_row))
-            base_ready = active_row.game_sig == remote_sig;
-        if (!base_ready) {
-            emit("正在更新基础镜像：" + preset->label);
+        util::trace("[game-update] APK " + row.game + " executor=" + exec_hint);
+        std::string apk;
+        if (!package_for_base(*preset, remote, st, apk, err)) return false;
+        if (install && (!emulators_->start(row.id, err, 180) || !emulators_->install_apk(row.id, apk, err))) return false;
+        if (install && !emulators_->set_game_signature(row.id, signature, err)) return false;
+        if (rebuild) {
             EmulatorInstance rebuilt;
-            std::string berr;
-            if (!emulators_->rebuild_base_from_apk(row.game, apk, remote_sig, rebuilt, berr)) {
-                err = "更新基础镜像失败：" + berr;
-                emit(err, "error");
-                return false;
-            }
-            util::trace("[game-update] base rebuilt emu=" + emu_id + " game=" + row.game +
-                        " base=" + rebuilt.id + " sig=" + remote_sig);
-            emit("基础镜像已更新：" + preset->label);
+            if (!emulators_->rebuild_base_from_apk(row.game, apk, signature, rebuilt, err)) return false;
         }
-        emit("游戏更新完成：" + preset->label);
-        return true;
+        return done();
     }
 
     // 绑定的托管模拟器上若游戏进程未打开，自动拉起模拟器并发起游戏启动。
@@ -4559,6 +4640,7 @@ private:
 
     // 调度器（构造起线程，析构 stopping_ + 有界等待回收）
     std::thread sched_thread_;
+    std::thread resource_thread_;
     std::atomic<bool> sched_done_{ false };
     mj::Value schedules_ = mj::Value::object();   // schedules.json 镜像
     mutable std::mutex sched_mtx_;
@@ -4568,7 +4650,6 @@ private:
     mutable std::mutex dev_mtx_map_lk_;
     std::map<std::string, std::shared_ptr<std::mutex>> dev_mtx_map_;
     std::mutex game_upd_mtx_;
-    std::mutex game_upd_run_mtx_;
     // 随执行器启停：同步在途集合、失败冷却、刚停止后的宽限（follow_sync_mtx_ 保护）
     mutable std::mutex follow_sync_mtx_;
     std::condition_variable follow_sync_cv_;
@@ -4579,7 +4660,7 @@ private:
     std::map<std::string, double> follow_sync_retry_after_;
     std::map<std::string, double> follow_stop_grace_;
     std::mutex follow_op_map_mtx_;
-    std::map<std::string, std::shared_ptr<std::mutex>> follow_op_mutexes_;
+    std::map<std::string, std::shared_ptr<FollowGate>> follow_gates_;
     std::map<std::string, double> game_upd_checked_;
 };
 

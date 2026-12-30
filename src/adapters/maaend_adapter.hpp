@@ -59,11 +59,12 @@ public:
         const mj::Value* refs = task.find("option");
         if (!refs || !refs->is_array()) return arr;
         const std::string tn = task.get_str("name", "");
-        // 递归展开：option 的 cases[].option 引用了子选项（如 AutoEssenceMenu 下的地点/获取方式/词条规则），
-        // 官方界面按选中 case 动态显示；Hub 面板是静态列表，所以把整棵 option 树的子项也列出，
-        // 否则像「基质刷取」只能看到 4 个顶层开关、看不到选择地点/获取方式等设置。
+        // 递归展开：option 的 cases[].option 引用了子选项（如 AutoEssenceMenu 下的地点/获取方式/词条规则）。
+        // params 仍是扁平数组（兼容旧消费者与 --cli tasks），同时附带树形元数据：
+        // root / option_type / help / case_meta / default_cases，供面板只渲染当前选中分支（MAA-REQ-009）。
         std::vector<std::string> keys;
         std::set<std::string> seen;
+        std::set<std::string> roots;
         std::function<void(const std::string&, int)> collect = [&](const std::string& key, int depth) {
             if (depth > 8 || key.empty() || !seen.insert(key).second) return;
             auto it = all_opts.members().find(key);
@@ -80,7 +81,10 @@ public:
             }
         };
         for (auto& r : refs->items())
-            if (r.is_string()) collect(r.as_string(), 0);
+            if (r.is_string()) {
+                roots.insert(r.as_string());
+                collect(r.as_string(), 0);
+            }
         for (const auto& key : keys) {
             auto it = all_opts.members().find(key);
             if (it == all_opts.members().end()) continue;
@@ -89,12 +93,18 @@ public:
             mj::Value item = mj::Value::object();
             item.set("name", mj::Value(key));
             item.set("type", mj::Value(option_ui_type(spec.get_str("type", ""))));
+            item.set("option_type", mj::Value(spec.get_str("type", "")));
+            if (roots.count(key)) item.set("root", mj::Value(true));
             // 参数名：官方 "$..." 引用 > 语言包直查 > 键名兜底
             std::string lbl = zh_ref(spec.get_str("label", ""));
             if (lbl.empty()) lbl = option_label(tn, key);
             item.set("description", mj::Value(lbl.empty() ? key : lbl));
+            std::string help = zh_ref(spec.get_str("description", ""));
+            if (!help.empty()) item.set("help", mj::Value(help));
             if (auto* cases = spec.find("cases"); cases && cases->is_array()) {
                 mj::Value names = mj::Value::array();
+                mj::Value metas = mj::Value::array();
+                mj::Value defs = mj::Value::array();
                 const mj::Value* def_value = spec.find("default_case");
                 std::string def_case = def_value && def_value->is_string()
                     ? def_value->as_string() : "";
@@ -109,8 +119,34 @@ public:
                     if (cl.empty()) cl = cn;
                     if (cn == def_case) def_label = cl;
                     names.push(cl);
+                    // 该 case 的文案、说明与子选项（按官方声明顺序），面板据此显示/隐藏
+                    mj::Value meta = mj::Value::object();
+                    meta.set("name", mj::Value(cn));
+                    meta.set("label", mj::Value(cl));
+                    if (cs.is_object()) {
+                        std::string ch = zh_ref(cs.get_str("description", ""));
+                        if (!ch.empty()) meta.set("help", mj::Value(ch));
+                    }
+                    mj::Value sub_keys = mj::Value::array();
+                    if (cs.is_object()) {
+                        if (auto* so = cs.find("option"); so && so->is_array())
+                            for (auto& sk : so->items())
+                                if (sk.is_string()) sub_keys.push(mj::Value(sk.as_string()));
+                    }
+                    meta.set("options", std::move(sub_keys));
+                    metas.push(std::move(meta));
+                    if (def_value) {
+                        if (def_value->is_string()) {
+                            if (cn == def_value->as_string()) defs.push(mj::Value(cn));
+                        } else if (def_value->is_array()) {
+                            for (auto& d : def_value->items())
+                                if (d.is_string() && d.as_string() == cn) defs.push(mj::Value(cn));
+                        }
+                    }
                 }
                 if (!names.items().empty()) item.set("cases", std::move(names));
+                if (!metas.items().empty()) item.set("case_meta", std::move(metas));
+                if (!defs.items().empty()) item.set("default_cases", std::move(defs));
                 // 默认值要和 cases 的展示文案对齐，否则面板打开时选不中默认项；
                 // switch/checkbox 落成 bool，勾选框才能显示官方默认态
                 if (!def_case.empty()) {

@@ -896,8 +896,8 @@ public:
 
     static bool download_file(const std::string& url, const std::string& dest,
                               std::atomic<int>* progress = nullptr,
-                              const AppSettings* settings = nullptr) {
-        return http_download(url, dest, progress, settings);
+                              const AppSettings* settings = nullptr, const std::atomic<bool>* cancel = nullptr) {
+        return http_download(url, dest, progress, settings, cancel);
     }
 
     // StarRailCopilot 官方完整包（full/fullcn.7z）只带 bootstrap、工具链与 .git 对象库，
@@ -1486,7 +1486,7 @@ private:
 
     static bool http_download(const std::string& url, const std::string& dest,
                               std::atomic<int>* progress,
-                              const AppSettings* settings = nullptr) {
+                              const AppSettings* settings = nullptr, const std::atomic<bool>* cancel = nullptr) {
         std::wstring host, path;
         INTERNET_PORT port;
         bool https;
@@ -1533,16 +1533,18 @@ private:
         uint64_t got = 0;
         char buf[16384];
         DWORD n = 0;
-        while (WinHttpReadData(req, buf, sizeof(buf), &n) && n > 0) {
+        bool complete = false;
+        while (!(cancel && cancel->load()) && WinHttpReadData(req, buf, sizeof(buf), &n)) {
+            if (n == 0) { complete = true; break; }
             DWORD w = 0;
-            if (!WriteFile(f, buf, n, &w, nullptr)) break;
+            if (!WriteFile(f, buf, n, &w, nullptr) || w != n) break;
             got += w;
             if (progress && total) *progress = (int)(got * 100 / total);
         }
         CloseHandle(f);
         WinHttpCloseHandle(req); WinHttpCloseHandle(conn); WinHttpCloseHandle(session);
         if (progress) *progress = 100;
-        return got > 0 && (total == 0 || got == total);
+        return complete && got > 0 && (total == 0 || got == total);
     }
 
     std::string dir_;

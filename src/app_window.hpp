@@ -372,6 +372,8 @@ private:
     void start_emu_preview(const std::string& id);
     void stop_emu_preview();
     bool emu_preview_active() const { return !emu_preview_id_.empty(); }
+    void set_account_binding_notice(const std::string& notice);
+    void refresh_account_profiles();
     void page_prts(RECT content);
     void draw_prts_planner(RECT content);
     void draw_prts_attrs(RECT content);
@@ -643,6 +645,7 @@ private:
     std::string last_plan_json_;
     // PRTS 子页面 / 全属性配置
     int prts_sub_ = 0;
+    std::atomic<bool> account_binding_changed_{false}; // 后台绑定成功，通知绘制线程刷新参数
     std::string prts_attr_sig_;
     std::string prts_attr_report_;
     std::string prts_attr_sel_;
@@ -662,9 +665,19 @@ private:
     std::string prts_stage_input_;
     int prts_stage_kind_ = 0;
     std::wstring prts_stage_notice_;
+    std::string prts_stage_ops_;
+    int prts_stage_exec_idx_ = 0;
+    std::vector<std::string> prts_stage_exec_ids_;
+    bool prts_stage_running_ = false;
+    bool prts_stage_loaded_ = false;
+    std::string prts_stage_report_;
+    std::string prts_stage_error_;
+    std::string prts_stage_saved_path_;
+    std::mutex prts_stage_mtx_;
     // 核心
     std::string core_msg_;
-    std::mutex msg_mtx_;   // 保护 core_msg_：backend/post_action 线程写，UI 绘制线程读
+    std::string account_binding_notice_;
+    std::mutex msg_mtx_;   // 保护后台写入、界面读取的提示状态
     UpdateInfo update_info_;
     std::map<std::string, UpdateInfo> update_infos_;
     std::mutex upd_mtx_;   // 保护 update_info_ / has_update_info_（backend 写、UI 读）

@@ -15,6 +15,9 @@
 #include "mumu_display.hpp"
 #include "gpu_info.hpp"
 #include "startup_retry.hpp"
+#include <atomic>
+#include <optional>
+#include <functional>
 
 namespace hub {
 namespace mumu_detail {
@@ -25,7 +28,8 @@ struct ProcResult {
     std::string out;
 };
 
-inline ProcResult run_ex(const std::wstring& cmdline, DWORD timeout_ms) {
+inline ProcResult run_ex(const std::wstring& cmdline, DWORD timeout_ms,
+                         size_t output_limit = 1024 * 1024, const std::atomic<bool>* cancel = nullptr) {
     ProcResult r;
     SECURITY_ATTRIBUTES sa{ sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE };
     HANDLE out_r = nullptr, out_w = nullptr;
@@ -69,7 +73,7 @@ inline ProcResult run_ex(const std::wstring& cmdline, DWORD timeout_ms) {
     // Bound both the streaming and final drain paths, even if a child inherits the writer.
     bool exited = false;
     for (;;) {
-        if (GetTickCount64() >= deadline || r.out.size() >= 1024 * 1024) {
+        if ((cancel && cancel->load()) || GetTickCount64() >= deadline || r.out.size() >= output_limit) {
             r.timed_out = true;
             if (!exited) {
                 TerminateProcess(pi.hProcess, 1);
@@ -324,6 +328,63 @@ public:
         const auto a = log.find("Process ID: ");
         return a != std::string::npos && strtoul(log.c_str() + a + 12, nullptr, 10) == pid;
     }
+    // A boot record is valid only while the same VMM process owns this VM's ADB port.
+    // PID plus creation time prevents an old record matching a reused PID.
+    static std::string gpu_boot_identity(DWORD pid) {
+        if (!pid || pid == MAXDWORD) return {};
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!process) return {};
+        FILETIME birth{}, exit{}, kernel{}, user{};
+        const bool ok = GetProcessTimes(process, &birth, &exit, &kernel, &user) != FALSE;
+        CloseHandle(process);
+        if (!ok) return {};
+        return std::to_string(pid) + ":" + std::to_string((uint64_t(birth.dwHighDateTime) << 32) | birth.dwLowDateTime);
+    }
+    static std::optional<std::string> parse_gpu_boot(const std::string& bytes, const std::string& uuid,
+                                                     const std::string& boot, bool* estimated = nullptr) {
+        if (estimated) *estimated = false;
+        mj::Value doc;
+        if (boot.empty() || !mj::try_parse(bytes, doc) || doc.get_str("vm", "") != uuid ||
+            doc.get_str("boot", "") != boot) return std::nullopt;
+        const auto* gpu = doc.find("gpu");
+        if (!gpu || !gpu->is_string()) return std::nullopt;
+        auto preference = gpu->as_string();
+        if (!preference.empty() && !gpu_info::safe_device_name(preference)) return std::nullopt;
+        if (estimated) *estimated = doc.get_bool("estimated", false);
+        return preference;
+    }
+    std::string gpu_boot_path() const {
+        const auto dir = util::runtime_dir();
+        if (dir.empty() || vm_index < 0 || !valid_mumu_vm_id(uuid)) return {};
+        return dir + "\\mumu-gpu-" + std::to_string(vm_index) + ".json";
+    }
+    std::optional<std::string> gpu_for_boot(const std::string& boot, bool* estimated) const {
+        if (estimated) *estimated = false;
+        if (boot.empty()) return std::nullopt;
+        const auto path = gpu_boot_path();
+        if (path.empty()) return std::nullopt;
+        HANDLE file = CreateFileW(util::utf8_to_wide(path).c_str(), GENERIC_READ,
+                                  FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                  FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return std::nullopt;
+        char bytes[1025];
+        DWORD n = 0;
+        const bool ok = util::ordinary_file_handle(file) && ReadFile(file, bytes, sizeof(bytes), &n, nullptr);
+        CloseHandle(file);
+        if (!ok || !n || n == sizeof(bytes)) return std::nullopt;
+        return parse_gpu_boot(std::string(bytes, n), uuid, boot, estimated);
+    }
+    // Call only under VmLock. This is advisory runtime data, not VM configuration.
+    bool remember_gpu_for_boot(const std::string& boot, const std::string& gpu, bool estimated = false) const {
+        if (boot.empty()) return false;
+        const auto path = gpu_boot_path();
+        if (path.empty()) return false;
+        auto doc = mj::Value::object();
+        doc.set("vm", uuid); doc.set("boot", boot); doc.set("gpu", gpu);
+        if (estimated) doc.set("estimated", true);
+        return util::write_file(path, mj::Value::dump(doc));
+    }
+
     // Cross-process guard: a CLI and a scheduled connection must not start/rollback the same VM concurrently.
     // wait_ms == 0 keeps the non-blocking try-lock used by best-effort refresh paths.
     struct VmLock {
@@ -371,7 +432,8 @@ public:
     }
     // 启动失败自动重试：对瞬态失败（VM 启动中断/ADB 未就绪等）在有界时间预算内
     // 最多尝试 3 次，不等待不退避（失败后立即重试）；配置/身份/GPU 不存在等永久错误立即返回。
-    bool start(int seconds, std::string& err, bool allow_start = true) {
+    using BeforeRegister = std::function<bool(std::string&)>;
+    bool start(int seconds, std::string& err, bool allow_start = true, const BeforeRegister& check = {}) {
         const StartupRetryPolicy policy;
         const ULONGLONG total_ms = (ULONGLONG)(std::max)(seconds, 1) * 1000ULL;
         const ULONGLONG deadline = GetTickCount64() + total_ms;
@@ -383,7 +445,7 @@ public:
                 : (int)(std::max<int64_t>)(1, left_ms / 1000);
             std::string e;
             const ULONGLONG t0 = GetTickCount64();
-            if (start_once(attempt_seconds, e, allow_start)) {
+            if (start_once(attempt_seconds, e, allow_start, check)) {
                 if (attempt > 1)
                     util::trace("[emu] start retry succeeded attempt=" + std::to_string(attempt)
                                 + "/" + std::to_string(policy.max_attempts)
@@ -403,7 +465,7 @@ public:
         return false;
     }
 
-    bool start_once(int seconds, std::string& err, bool allow_start = true) {
+    bool start_once(int seconds, std::string& err, bool allow_start = true, const BeforeRegister& check = {}) {
         VmLock lock(uuid, 15000);
         if (!lock.acquired) { err = "VM operation in progress"; return false; }
         MumuCore current;
@@ -452,6 +514,7 @@ public:
             return false;
         };
         if (added) {
+            if (check && !check(err)) return false;
             if (!run(manage, "registervm \"" + config + "\"", err))
                 return err.rfind("timeout: ", 0) == 0 ? rollback() : false;
             if (!state(s, err)) return rollback();
@@ -500,8 +563,11 @@ public:
             if (run(adb, device + "getprop sys.boot_completed", out, 2500) && out == "1" &&
                 run(adb, device + "service check SurfaceFlinger", out, 2500) && out == "Service SurfaceFlinger: found" &&
                 run(adb, device + "service check activity", out, 2500) && out == "Service activity: found" &&
-                (!started || display.delivered()) && listener() == pid && state(s, err) && s == "running")
+                (!started || display.delivered()) && listener() == pid && state(s, err) && s == "running") {
+                if (started && !remember_gpu_for_boot(gpu_boot_identity(pid), gpu_preference))
+                    util::trace("[emu] GPU boot record unavailable for " + name);
                 return true;
+            }
             Sleep(800);
         }
         err = started && !display.delivered() ? "Renderer did not obtain local display configuration" :

@@ -239,9 +239,15 @@ public:
         return p;
     }
 
+    // 关卡策略研究等自定义提示词入口：system 为空时沿用内置规划系统提示词
+    std::string complete(const std::string& system_text, const std::string& user_text) {
+        return chat(user_text, system_text);
+    }
+    const std::string& last_error() const { return last_error_; }
+
 private:
     // ---------------------------------------------------------------- HTTP
-    std::string chat(const std::string& user_prompt) {
+    std::string chat(const std::string& user_prompt, const std::string& system_override = std::string()) {
         // r24：以前硬编码 AUTOMATIC_PROXY，设置里的 HTTP/SOCKS5 代理与账密
         // 完全不生效；这里复刻 CoreManager::open_session 的代理逻辑。
         std::wstring proxy, bypass;
@@ -299,7 +305,7 @@ private:
         mj::Value msgs = mj::Value::array();
         mj::Value sys = mj::Value::object();
         sys.set("role", "system");
-        sys.set("content", system_prompt());
+        sys.set("content", system_override.empty() ? system_prompt() : system_override);
         msgs.push(std::move(sys));
         mj::Value usr = mj::Value::object();
         usr.set("role", "user");
@@ -308,9 +314,13 @@ private:
         body.set("messages", std::move(msgs));
         body.set("temperature", cfg_.temperature);
         body.set("max_tokens", (int64_t)cfg_.max_tokens);
-        mj::Value rf = mj::Value::object();
-        rf.set("type", "json_object");
-        body.set("response_format", std::move(rf));
+        const bool is_qwen_bridge = cfg_.base_url.find("47.114.118.194") != std::string::npos
+            || cfg_.model.find("qwen-advisor") != std::string::npos;
+        if (!is_qwen_bridge) {
+            mj::Value rf = mj::Value::object();
+            rf.set("type", "json_object");
+            body.set("response_format", std::move(rf));
+        }
         std::string body_str = mj::Value::dump(body);
 
         std::wstring headers = L"Content-Type: application/json\r\nAuthorization: Bearer "

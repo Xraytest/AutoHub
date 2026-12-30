@@ -29,6 +29,7 @@
 #include "json.hpp"
 #include "util.hpp"
 #include "worker_main.hpp"
+#include "stage_research.hpp"
 
 using namespace hub;
 
@@ -227,13 +228,17 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
     if (cmd == "emulators") {
         const auto sub = cli_arg(args, 1, "status");
         if (sub == "help" || sub == "--help" || sub == "-h") {
-            printf("usage: AutoHub --cli emulators status|list|deploy|create|start|stop|restart|open|delete|install-apk|bind|gpu|gpus|perf|freeze|unfreeze|migrate\n"
-                   "  deploy\n  create <endfield|arknights|starrail> <name>\n  delete <id> --confirm\n  bind <executor> <emulator|none|->\n"
+            printf("usage: AutoHub --cli emulators status|list|deploy|build-base|create|start|stop|restart|open|delete|install-apk|bind|gpu|gpus|perf|freeze|unfreeze|migrate\n"
+                   "  deploy\n  build-base <endfield|arknights|starrail>\n  create <endfield|arknights|starrail> <name>\n  delete <id> --confirm\n  bind <executor> <emulator|none|->\n"
                    "  gpu <emulator> <auto|integrated|dedicated|<GPU名称>>\n  gpus [--json]\n"
                    "  perf <emulator> <cpu_cores> <ram_mb>\n"
                    "  open <emulator> [--wait 90]\n  freeze <emulator>（冻结为基础镜像并隐藏/解绑）\n  unfreeze <emulator>\n"
                    "  status/list [--all] [--json]\n  migrate <emulator|--all>（旧全量磁盘迁移为基础镜像+差分盘）\n");
             return 0;
+        }
+        if (sub == "build-base" && (args.size() != 3 || !EmulatorManager::find_game_preset(args[2]))) {
+            fprintf(stderr, "usage: AutoHub --cli emulators build-base <endfield|arknights|starrail>\n");
+            return 2;
         }
         if (sub == "deploy" && args.size() != 2) {
             fprintf(stderr, "usage: AutoHub --cli emulators deploy\n");
@@ -435,6 +440,15 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
         };
         auto& em = hub.emulators();
 
+        if (sub == "build-base") {
+            std::string err;
+            if (!hub.build_clean_game_base(args[2], err)) {
+                fprintf(stderr, "BUILD_BASE_FAILED %s\n", err.c_str());
+                return 1;
+            }
+            printf("BASE_READY id=%s\n", em.default_base_id(args[2]).c_str());
+            return 0;
+        }
         if (sub == "deploy") {
             std::string err;
             if (!em.deploy(err)) { fprintf(stderr, "DEPLOY_FAILED %s\n", err.c_str()); return 1; }
@@ -854,6 +868,34 @@ static int run_cli(const std::vector<std::string>& args, const mj::Value& config
         patch.set("account_id", cli_arg(args, 2, ""));
         if (id.empty() || !hub.update_executor(id, patch)) { printf("link failed\n"); return 1; }
         printf("linked %s\n", id.c_str());
+        return 0;
+    }
+
+    if (cmd == "research") {
+        std::string stage = cli_arg(args, 1, "");
+        std::string ops = cli_arg(args, 2, "");
+        if (stage.empty()) {
+            printf("usage: AutoHub --cli research <stage> [operators_csv]\n");
+            return 1;
+        }
+        AppSettings st = hub.settings().get();
+        stage_research::ResearchOutput out = stage_research::run(stage, ops, st, "{}");
+        mj::Value saved = mj::Value::object();
+        saved.set("stage", out.stage);
+        saved.set("mode", out.mode);
+        saved.set("ok", out.ok);
+        saved.set("error", out.error);
+        saved.set("model", out.model);
+        saved.set("operators_csv", ops);
+        saved.set("fetched_at", out.fetched_at);
+        saved.set("report", out.report);
+        if (!out.ok && !out.llm_raw.empty()) saved.set("raw", out.llm_raw);
+        util::write_file(util::data_sub("state") + "\\stage-research.json", mj::Value::dump_pretty(saved));
+        if (!out.ok) {
+            printf("RESEARCH_FAILED %s\n", out.error.c_str());
+            return 1;
+        }
+        printf("%s\n", mj::Value::dump_pretty(out.report).c_str());
         return 0;
     }
 

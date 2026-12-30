@@ -278,6 +278,21 @@ def run_suite(sandbox, exe):
                  f"实例名称重复: {name}")
     check("中文重复检查不改写登记", emulators.read_bytes() == before)
 
+    # An old image containing the original instance is a parent only, not a clone source.
+    rejected("拒绝非法基础镜像构建调用", ("build-base", "unknown"), 2, "emulators build-base")
+    original = json.loads(emulators.read_bytes())["emulators"]
+    contaminated = dict(original[0], index=0, port=16484, game="arknights", is_base=True, frozen=True)
+    child = dict(contaminated, id="existing-child", index=9, port=16493, name="existing-child",
+                 vm_uuid="32cf5453-8918-4dd2-8a61-0a1c6de0cf79", is_base=False, frozen=False,
+                 base_image_id=contaminated["id"])
+    emulators.write_text(json.dumps({"emulators": [contaminated, child]}), encoding="utf-8")
+    before = emulators.read_bytes()
+    rejected("旧方舟基础镜像不可用于新克隆", ("create", "arknights", "new-clone"), 1, "无账号")
+    rejected("仍有子实例的旧父盘不可解冻", ("unfreeze", contaminated["id"]), 1, "副本")
+    rejected("仍有子实例的旧父盘不可删除", ("delete", contaminated["id"], "--confirm"), 1, "冻结")
+    check("旧父盘和子实例引用未变", emulators.read_bytes() == before and witness.read_bytes() == sentinel)
+    emulators.write_text(json.dumps({"emulators": original}), encoding="utf-8")
+
     # The intentionally missing DLL causes the probe to echo the full CLI path.
     missing_core = sandbox / "不存在的 核心目录"
     rc_c, _, err_c = run(exe, ["--core-version", "maa", str(missing_core)])

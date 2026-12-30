@@ -3,6 +3,7 @@
 #pragma once
 #include <functional>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -1639,6 +1640,381 @@ inline bool panel_generic(PanelCtx& c, const std::vector<mj::Value>* specs) {
     return true;
 }
 
+// ---- MaaEnd 嵌套 option 树面板（基质刷取 AutoEssence 等，MAA-REQ-009）----
+// catalog 的 params 每项带 option_type / root / help / case_meta / default_cases 时启用：
+//   switch   → 三态勾选；仅当选中 Yes 时展开该 case 的子项
+//   checkbox → 多选勾选组（按可用宽度自动 1/2/3/4 列）；选中项决定展开哪些子项
+//   select   → 单选条；只展开当前选中 case 的子项
+//   input    → 文本输入
+// 写回的仍是扁平参数值（select 写中文 label，checkbox 写官方 case name），
+// 与 MaaEndAdapter::apply_option 的读取语义一致；隐藏分支的旧值原样保留。
+
+inline bool pc_opt_match(const std::string& name, const std::string& label, const std::string& want) {
+    if (want.empty()) return false;
+    const std::string nw = pc_choice_key(name);
+    const std::string ww = pc_choice_key(want);
+    if (!nw.empty() && nw == ww) return true;
+    if (!label.empty() && (label == want || pc_choice_key(label) == ww)) return true;
+    static const char* ON[] = { "YES", "TRUE", "ON", "1", "ENABLE", "ENABLED" };
+    static const char* OFF[] = { "NO", "FALSE", "OFF", "0", "DISABLE", "DISABLED" };
+    auto in = [](const char* const* lst, size_t cnt, const std::string& v) {
+        for (size_t i = 0; i < cnt; ++i) if (v == lst[i]) return true;
+        return false;
+    };
+    if (in(ON, 6, ww)) return in(ON, 6, nw);
+    if (in(OFF, 6, ww)) return in(OFF, 6, nw);
+    return false;
+}
+
+struct PcOptCase {
+    std::string name;
+    std::string label;
+    std::string help;
+    std::vector<std::string> options;
+};
+
+inline std::vector<PcOptCase> pc_opt_cases(const mj::Value& p) {
+    std::vector<PcOptCase> out;
+    const mj::Value* cm = p.find("case_meta");
+    if (!cm || !cm->is_array()) return out;
+    for (auto& c : cm->items()) {
+        if (!c.is_object()) continue;
+        PcOptCase ci;
+        ci.name = c.get_str("name", "");
+        ci.label = c.get_str("label", ci.name);
+        if (ci.label.empty()) ci.label = ci.name;
+        ci.help = c.get_str("help", "");
+        if (auto* o = c.find("options"); o && o->is_array())
+            for (auto& x : o->items()) if (x.is_string()) ci.options.push_back(x.as_string());
+        out.push_back(std::move(ci));
+    }
+    return out;
+}
+
+inline std::vector<std::wstring> pc_opt_wrap(gui::Gui& g, const std::wstring& text, int width) {
+    std::vector<std::wstring> lines;
+    if (width < 12) width = 12;
+    HFONT f = g.font_small;
+    std::wstring cur;
+    int used = 0;
+    for (size_t i = 0; i < text.size(); ++i) {
+        wchar_t ch = text[i];
+        if (ch == L'\r') continue;
+        if (ch == L'\n') { lines.push_back(cur); cur.clear(); used = 0; continue; }
+        int cw = g.text_size(std::wstring(1, ch), f).cx;
+        if (used + cw > width && !cur.empty()) {
+            lines.push_back(cur);
+            cur.clear();
+            used = 0;
+        }
+        cur += ch;
+        used += cw;
+    }
+    if (!cur.empty() || lines.empty()) lines.push_back(cur);
+    return lines;
+}
+
+inline void pc_opt_help(PanelCtx& c, const std::wstring& text, int indent = 0, int max_lines = 6) {
+    if (text.empty()) return;
+    int left = c.x + indent;
+    int width = c.right - left;
+    if (width < 24) return;
+    std::vector<std::wstring> lines = pc_opt_wrap(c.g, text, width);
+    int n = (int)lines.size();
+    bool cut = n > max_lines;
+    if (cut) n = max_lines;
+    for (int i = 0; i < n; ++i) {
+        std::wstring ln = lines[(size_t)i];
+        if (cut && i == n - 1) ln = c.g.ellipsize(ln + L"\u2026", width, c.g.font_small);
+        c.g.text_clipped({ left, c.y, c.right, c.y + 16 }, ln, c.g.theme.faint, c.g.font_small);
+        c.note_bottom(c.y + 16);
+        c.y += 16;
+    }
+}
+
+inline void pc_opt_checkbox_read(PanelCtx& c, const mj::Value& p, const std::string& key,
+                                 const std::vector<PcOptCase>& cases, std::vector<bool>& on) {
+    const size_t n = cases.size();
+    on.assign(n, false);
+    const mj::Value* v = nullptr;
+    auto it = c.params.find(key);
+    if (it != c.params.end()) v = &it->second;
+    if (!v && p.has("default")) v = p.find("default");
+    if (!v) return;
+    if (v->is_array()) {
+        for (auto& e : v->items())
+            if (e.is_string())
+                for (size_t i = 0; i < n; ++i)
+                    if (pc_opt_match(cases[i].name, cases[i].label, e.as_string())) on[i] = true;
+    } else if (v->is_string()) {
+        for (size_t i = 0; i < n; ++i)
+            if (pc_opt_match(cases[i].name, cases[i].label, v->as_string())) on[i] = true;
+    } else if (v->is_bool() && v->as_bool()) {
+        const mj::Value* defs = p.find("default_cases");
+        if (defs && defs->is_array())
+            for (auto& d : defs->items())
+                if (d.is_string())
+                    for (size_t i = 0; i < n; ++i)
+                        if (pc_opt_match(cases[i].name, cases[i].label, d.as_string())) on[i] = true;
+    }
+}
+
+inline void pc_opt_draw_checkbox(PanelCtx& c, const std::string& key, const mj::Value& p,
+                                 const std::vector<PcOptCase>& cases, std::vector<int>& active) {
+    std::wstring label = gui::widen(p.get_str("description", key));
+    c.g.text_clipped({ c.x, c.y, c.right, c.y + 16 }, label, c.g.theme.dim, c.g.font_small);
+    c.note_bottom(c.y + 16);
+    c.y += 18;
+    std::wstring help = gui::widen(p.get_str("help", ""));
+    if (!help.empty()) { pc_opt_help(c, help, 0, 12); c.y += 6; }
+    const int n = (int)cases.size();
+    if (n <= 0) return;
+    std::vector<bool> on;
+    pc_opt_checkbox_read(c, p, key, cases, on);
+    int W = c.right - c.x;
+    if (W < 40) W = 40;
+    int maxw = 0;
+    std::vector<std::wstring> labels;
+    labels.reserve((size_t)n);
+    for (auto& ci : cases) {
+        std::wstring lab = gui::widen(ci.label);
+        labels.push_back(lab);
+        int w = c.g.text_size(lab, c.g.font).cx + 16 + 8 + 2;
+        if (w > maxw) maxw = w;
+    }
+    auto choose_cols = [&](int mw) {
+        int k = 1;
+        for (int cand : { 4, 3, 2 }) {
+            if (mw <= W / cand) { k = cand; break; }
+        }
+        return k;
+    };
+    HFONT grid_font = c.g.font;
+    int cols = choose_cols(maxw);
+    if (cols < 2 && n >= 4) {
+        int maxw_small = 0;
+        for (auto& lab : labels) {
+            int w = c.g.text_size(lab, c.g.font_small).cx + 16 + 4;
+            if (w > maxw_small) maxw_small = w;
+        }
+        int cols_small = choose_cols(maxw_small);
+        if (cols_small >= 2) {
+            grid_font = c.g.font_small;
+            cols = cols_small;
+        } else if (n >= 8 && W >= 180) {
+            // 密列表（武器清单等）在窄列里强制双列，个别超长项允许折成两行
+            grid_font = c.g.font_small;
+            cols = 2;
+        }
+    }
+    if (cols > n) cols = n;
+    const int gap = (grid_font == c.g.font_small) ? 20 : 24;   // 16px 方框 + 标签间距
+    std::vector<int> col_x((size_t)cols + 1, c.x);
+    if (cols == 2) {
+        // 双列按奇偶列内容分配列宽，避免某个长武器名只差几像素就折行
+        int need[2] = { 0, 0 };
+        for (int i = 0; i < n; ++i) {
+            int w = c.g.text_size(labels[(size_t)i], grid_font).cx + gap + 1;
+            if (w > need[i % 2]) need[i % 2] = w;
+        }
+        if (need[0] + need[1] <= W) {
+            int extra = W - need[0] - need[1];
+            col_x[1] = c.x + need[0] + extra / 2;
+        } else {
+            col_x[1] = c.x + W / 2;
+        }
+        col_x[2] = c.x + W;
+    } else {
+        int colw = W / cols;
+        for (int k = 1; k < cols; ++k) col_x[(size_t)k] = c.x + k * colw;
+        col_x[(size_t)cols] = c.x + W;
+    }
+    bool changed = false;
+    int rows = (n + cols - 1) / cols;
+    for (int r = 0; r < rows; ++r) {
+        int row_lines = 1;
+        for (int col = 0; col < cols; ++col) {
+            int idx = r * cols + col;
+            if (idx >= n) continue;
+            int left = col_x[(size_t)col], right = col_x[(size_t)col + 1];
+            int avail = right - (left + gap);
+            if (c.g.text_size(labels[(size_t)idx], grid_font).cx > avail) row_lines = 2;
+        }
+        for (int col = 0; col < cols; ++col) {
+            int idx = r * cols + col;
+            if (idx >= n) continue;
+            RECT rr{ col_x[(size_t)col], c.y, col_x[(size_t)col + 1], c.y + 24 };
+            CheckState st = on[(size_t)idx] ? CheckState::On : CheckState::Off;
+            int lines = 1;
+            std::string id = c.exec_id + ":" + c.task + ":" + key + ":" + cases[(size_t)idx].name;
+            bool chg = c.g.checkbox3(id.c_str(), rr, labels[(size_t)idx], st, &lines, true, true, grid_font);
+            if (chg) {
+                changed = true;
+                on[(size_t)idx] = (st != CheckState::Off);
+            }
+            if (lines > row_lines) row_lines = lines;
+        }
+        int step = row_lines > 1 ? 42 : 27;
+        c.note_bottom(c.y + (row_lines > 1 ? 38 : 24));
+        c.y += step;
+    }
+    if (changed) {
+        mj::Value arr = mj::Value::array();
+        for (int i = 0; i < n; ++i)
+            if (on[(size_t)i]) arr.push(mj::Value(cases[(size_t)i].name));
+        c.params[key] = std::move(arr);
+    }
+    c.y += 4;
+    for (int i = 0; i < n; ++i)
+        if (on[(size_t)i]) active.push_back(i);
+}
+
+inline int pc_opt_switch_case(const mj::Value& p, const std::vector<PcOptCase>& cases, bool on) {
+    const std::string want = on ? "true" : "false";
+    for (int i = 0; i < (int)cases.size(); ++i)
+        if (pc_opt_match(cases[(size_t)i].name, cases[(size_t)i].label, want)) return i;
+    if (on) {
+        if (auto* defs = p.find("default_cases"); defs && defs->is_array())
+            for (auto& d : defs->items())
+                if (d.is_string())
+                    for (int i = 0; i < (int)cases.size(); ++i)
+                        if (pc_opt_match(cases[(size_t)i].name, cases[(size_t)i].label, d.as_string())) return i;
+    }
+    return -1;
+}
+
+inline void pc_opt_draw_switch(PanelCtx& c, const std::string& key, const mj::Value& p,
+                               const std::vector<PcOptCase>& cases, std::vector<int>& active) {
+    std::wstring label = gui::widen(p.get_str("description", key));
+    pc_check(c, key, label);
+    bool def = p.has("default") ? p.find("default")->as_bool(false) : false;
+    bool on = c.get_bool(key, def) || c.get_once(key);
+    int idx = pc_opt_switch_case(p, cases, on);
+    std::wstring help = gui::widen(p.get_str("help", ""));
+    if (help.empty() && idx >= 0 && idx < (int)cases.size()) help = gui::widen(cases[(size_t)idx].help);
+    if (!help.empty()) { pc_opt_help(c, help, 24, 12); c.y += 6; }
+    if (idx >= 0) active.push_back(idx);
+}
+
+inline void pc_opt_draw_select(PanelCtx& c, const std::string& key, const mj::Value& p,
+                               const std::vector<PcOptCase>& cases, std::vector<int>& active) {
+    std::wstring label = gui::widen(p.get_str("description", key));
+    c.g.text_clipped({ c.x, c.y, c.right, c.y + 16 }, label, c.g.theme.dim, c.g.font_small);
+    c.note_bottom(c.y + 16);
+    c.y += 18;
+    const int n = (int)cases.size();
+    if (n <= 0) return;
+    std::vector<std::wstring> opts;
+    opts.reserve((size_t)n);
+    for (auto& ci : cases) opts.push_back(gui::widen(ci.label));
+    std::string stored = c.get_str(key);
+    int cur = 0;
+    bool matched = false;
+    for (int i = 0; i < n; ++i)
+        if (pc_opt_match(cases[(size_t)i].name, cases[(size_t)i].label, stored)) { cur = i; matched = true; break; }
+    if (!matched) {
+        std::string def = p.get_str("default", "");
+        for (int i = 0; i < n; ++i)
+            if (pc_opt_match(cases[(size_t)i].name, cases[(size_t)i].label, def)) { cur = i; break; }
+    }
+    RECT r{ c.x, c.y, c.right, c.y + 28 };
+    std::string id = c.exec_id + ":" + c.task + ":" + key;
+    int hit = c.g.combo(id.c_str(), r, opts, cur);
+    int sel = (hit >= 0 && hit < n) ? hit : cur;
+    if (hit >= 0 || !matched) {
+        const std::string canon = cases[(size_t)sel].label;
+        if (c.get_str(key) != canon) c.set_str(key, canon);
+    }
+    c.y += 36;
+    c.note_bottom(r.top + 28);
+    std::wstring help;
+    if (!cases[(size_t)sel].help.empty()) help = gui::widen(cases[(size_t)sel].help);
+    else help = gui::widen(p.get_str("help", ""));
+    if (!help.empty()) { pc_opt_help(c, help, 0, 12); c.y += 6; }
+    active.push_back(sel);
+}
+
+inline void pc_opt_draw_input(PanelCtx& c, const std::string& key, const mj::Value& p) {
+    std::wstring label = gui::widen(p.get_str("description", key));
+    std::string v;
+    auto it = c.params.find(key);
+    if (it != c.params.end()) {
+        const mj::Value& pv = it->second;
+        if (pv.is_string()) v = pv.as_string();
+        else if (pv.is_number()) v = mj::Value::dump(pv);
+        else if (pv.is_bool()) v = pv.as_bool() ? "true" : "false";
+    }
+    // 标签按文字宽度让位给输入框：循环执行/排轴数据这类短标签不再挤占输入区域
+    int LBL = (int)c.g.text_size(label, c.g.font).cx + 10;
+    if (LBL < 64) LBL = 64;
+    if (LBL > 140) LBL = 140;
+    int y0 = c.y;
+    pc_label(c, { c.x, c.y, c.x + LBL - 8, c.y + 24 }, label);
+    RECT r{ c.x + LBL, c.y, c.right, c.y + 24 };
+    std::string before = v;
+    c.g.text_input((c.exec_id + ":" + c.task + ":" + key).c_str(), r, v, nullptr);
+    c.set_str(key, v, v != before);
+    c.y += 36;
+    c.note_bottom(y0 + 24);
+    std::wstring help = gui::widen(p.get_str("help", ""));
+    if (!help.empty()) { pc_opt_help(c, help, 0, 24); c.y += 6; }
+}
+
+inline void pc_opt_draw_node(PanelCtx& c, const std::map<std::string, const mj::Value*>& by_name,
+                             const mj::Value& p, int depth, int base_x, std::set<std::string>& drawn) {
+    const std::string key = p.get_str("name", "");
+    if (key.empty() || !drawn.insert(key).second) return;
+    const int saved_x = c.x;
+    int ind = depth > 3 ? 3 : depth;
+    c.x = base_x + ind * 8;   // 8px/级：保留层级感，也给双列武器清单留足宽度
+    const std::string type = p.get_str("option_type", p.get_str("type", "string"));
+    std::vector<PcOptCase> cases = pc_opt_cases(p);
+    std::vector<int> active;
+    if (type == "switch" || (type == "bool" && !cases.empty())) {
+        pc_opt_draw_switch(c, key, p, cases, active);
+    } else if (type == "checkbox") {
+        pc_opt_draw_checkbox(c, key, p, cases, active);
+    } else if (type == "select" && !cases.empty()) {
+        pc_opt_draw_select(c, key, p, cases, active);
+    } else {
+        pc_opt_draw_input(c, key, p);
+    }
+    c.x = saved_x;
+    for (int idx : active) {
+        if (idx < 0 || idx >= (int)cases.size()) continue;
+        for (const auto& ck : cases[(size_t)idx].options) {
+            auto it = by_name.find(ck);
+            if (it != by_name.end() && it->second) {
+                pc_opt_draw_node(c, by_name, *it->second, depth + 1, base_x, drawn);
+            }
+        }
+    }
+}
+
+inline bool panel_end_essence(PanelCtx& c, const std::vector<mj::Value>* specs) {
+    if (!specs || specs->empty()) return panel_generic(c, specs);
+    std::map<std::string, const mj::Value*> by_name;
+    bool has_tree = false;
+    for (auto& p : *specs) {
+        const std::string key = p.get_str("name", "");
+        if (!key.empty()) by_name[key] = &p;
+        if (p.has("case_meta") || p.get_bool("root", false)) has_tree = true;
+    }
+    if (!has_tree) return panel_generic(c, specs);   // 旧 worker 目录缺树形元数据时回退
+    std::set<std::string> drawn;
+    const int base_x = c.x;
+    bool any_root = false;
+    for (auto& p : *specs) {
+        if (!p.get_bool("root", false)) continue;
+        any_root = true;
+        const int before = c.y;
+        pc_opt_draw_node(c, by_name, p, 0, base_x, drawn);
+        if (c.y > before) c.y += 6;
+    }
+    if (!any_root) return panel_generic(c, specs);
+    return true;
+}
+
 inline bool draw_task_panel(PanelCtx& c, const std::vector<mj::Value>* specs = nullptr) {
     // 先用官方 default 预填充，保证面板打开即显示默认值
     c.apply_defaults(specs);
@@ -1662,6 +2038,7 @@ inline bool draw_task_panel(PanelCtx& c, const std::vector<mj::Value>* specs = n
     if (c.task == "CloseDown") return panel_closedown(c);
     if (c.task == "DailyRewards") return panel_end_daily(c);
     if (c.task == "AutoCollect") return panel_end_collect(c);
+    if (c.task == "AutoEssence") return panel_end_essence(c, specs);
     if (c.task == "ProtocolSpace") return panel_end_protocol(c);
     if (c.task == "GiftOperator") return panel_end_gift(c);
     if (c.task == "VisitFriends") return panel_end_friends(c);

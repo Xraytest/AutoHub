@@ -4,6 +4,7 @@
 #include "app_window.hpp"
 #include "minigame_l10n.hpp"
 #include "task_panels.hpp"
+#include "stage_research.hpp"
 
 #include <windowsx.h>
 #include <commdlg.h>
@@ -1102,6 +1103,8 @@ void AutoHubWindow::on_paint(HDC dc, RECT client) {
     if (!welcome_page) draw_top_tabs(tabbar);
 
     try {
+        if (account_binding_changed_.exchange(false) || page_ == "planner")
+            refresh_account_profiles();
         // 离开定时页时收起详情/批量选择，避免下次进入仍停留在旧二级页
         if (page_ != "schedules" && (sched_detail_open_ || show_batch_sched_)) {
             sched_detail_open_ = false;
@@ -3872,40 +3875,7 @@ void AutoHubWindow::page_executor(RECT content) {
     int c0x = col0.left + 10 + (COL_W - 20 - LEFT_CARD_W) / 2;
     if (c0x < col0.left + 10) c0x = col0.left + 10;
     // 执行器切换在左侧栏，这里回到官方单实例布局
-    // 执行器页直接绑定账号（与账号页“执行器账号绑定”同一数据）
-    RECT ab_row{ col0.left + 10, col0.top + 6, col0.left + COL_W - 10, col0.top + 34 };
-    {
-        std::vector<Account> accs = hub_->accounts().list();
-        gui_.text(ab_row.left + 2, ab_row.top + 5, L"账号", gui_.theme.dim, gui_.font_small);
-        std::vector<std::wstring> opts;
-        opts.push_back(L"未绑定");
-        for (const auto& a : accs) {
-            std::wstring al = gui::widen(a.label.empty() ? a.id : a.label);
-            if (!a.enabled) al += L"（停用）";
-            opts.push_back(al);
-        }
-        int cur = 0;
-        for (int i = 0; i < (int)accs.size(); ++i) {
-            if (accs[i].id == ex.get_str("account_id", "")) { cur = i + 1; break; }
-        }
-        int c = gui_.option_strip("exec-account-bind", { ab_row.left + 40, ab_row.top, ab_row.right, ab_row.top + 26 },
-                                  opts, cur, false, false);
-        if (c >= 0 && c != cur) {
-            std::string aid = c == 0 ? "" : accs[c - 1].id;
-            std::string eid = id;
-            post_action([this, eid, aid] {
-                mj::Value patch = mj::Value::object();
-                patch.set("account_id", aid);
-                std::string err;
-                if (!hub_->update_executor(eid, patch, mj::Value::object(), err)) {
-                    set_notice("绑定失败：" + err);
-                } else {
-                    set_notice(aid.empty() ? "已解除执行器账号绑定" : "已绑定账号，将自动调整参数");
-                }
-            }, "更新账号绑定");
-        }
-    }
-    RECT left_card{ c0x, col0.top + 40, c0x + LEFT_CARD_W,
+    RECT left_card{ c0x, col0.top + 10, c0x + LEFT_CARD_W,
                     col0.bottom - 10 - POST_H - START_H - (show_reload ? RELOAD_H : 0) };
     if (left_card.bottom - left_card.top < 160) left_card.bottom = left_card.top + 160;
     gui_.round_rect(left_card, gui_.theme.card_bg, gui_.theme.border, 4);
@@ -4602,6 +4572,13 @@ void AutoHubWindow::page_executor(RECT content) {
 
 
 // ================================================================ 执行器管理
+static std::wstring kind_game_cn(const std::string& kind) {
+    if (kind == "maa") return L"明日方舟";
+    if (kind == "maaend") return L"终末地";
+    if (kind == "src") return L"星穹铁道";
+    return gui::widen(kind.empty() ? "-" : kind);
+}
+
 void AutoHubWindow::page_executors(RECT content) {
     mj::Value snap = snapshot_fields({ "emulators", "executors" });
 
@@ -4646,13 +4623,20 @@ void AutoHubWindow::page_executors(RECT content) {
 
     RECT panel{ content.left, content.top + 64, content.right, content.bottom };
     gui_.panel(panel, L"⚙ 执行器列表");
+    std::string binding_notice;
+    {
+        std::lock_guard<std::mutex> lk(msg_mtx_);
+        binding_notice = action_now_ == "更新账号绑定" ? "正在更新账号绑定…" : account_binding_notice_;
+    }
+    gui_.text_clipped({ panel.left + 150, panel.top + 10, panel.right - 14, panel.top + 31 },
+                      gui::widen(binding_notice), gui_.theme.dim, gui_.font_small);
     int ty = panel.top + 38;
     int pw = panel.right - panel.left;
-    int cols[] = { panel.left + pw * 2 / 100,  panel.left + pw * 24 / 100,
-                   panel.left + pw * 35 / 100, panel.left + pw * 60 / 100,
-                   panel.left + pw * 72 / 100 };
-    const wchar_t* heads[] = { L"名称", L"类型", L"连接 / 托管模拟器", L"状态", L"操作" };
-    for (int i = 0; i < 5; ++i) gui_.text(cols[i], ty, heads[i], gui_.theme.dim, gui_.font_small);
+    int cols[] = { panel.left + pw * 2 / 100,  panel.left + pw * 15 / 100,
+                   panel.left + pw * 24 / 100, panel.left + pw * 47 / 100,
+                   panel.left + pw * 62 / 100, panel.left + pw * 70 / 100 };
+    const wchar_t* heads[] = { L"名称", L"类型", L"账号绑定", L"连接 / 托管模拟器", L"状态", L"操作" };
+    for (int i = 0; i < 6; ++i) gui_.text(cols[i], ty, heads[i], gui_.theme.dim, gui_.font_small);
     ty += 22;
     gui_.fill({ panel.left + 12, ty - 4, panel.right - 12, ty - 3 }, gui_.theme.border);
 
@@ -4664,6 +4648,7 @@ void AutoHubWindow::page_executors(RECT content) {
             emu_names[em.get_str("id", "")] = em.get_str("name", "") + " (" + em.get_str("adb_serial", "") + ")";
         }
     }
+    const std::vector<Account> all_accounts = hub_->accounts().list();
 
     int row_h = 36;
     gui_.begin_scroll({ panel.left + 10, ty, panel.right - 10, panel.bottom - 10 },
@@ -4701,17 +4686,52 @@ void AutoHubWindow::page_executors(RECT content) {
 
         gui_.text_clipped({ cols[0], ry + 4, cols[1] - 8, ry + 24 },
                           gui::widen(label), gui_.theme.text, gui_.font_small);
-        gui_.text(cols[1], ry + 6, gui::widen(kind == "maa" ? "明日方舟" :
-                                               (kind == "maaend" ? "终末地" : "星穹铁道")),
-                  gui_.theme.dim, gui_.font_small);
-        gui_.text_clipped({ cols[2], ry + 4, cols[3] - 8, ry + 24 },
-                          gui::widen(target), gui_.theme.dim, gui_.font_small);
-        gui_.text(cols[3], ry + 6, st_txt, st_col, gui_.font_small);
+        gui_.text(cols[1], ry + 6, kind_game_cn(kind), gui_.theme.dim, gui_.font_small);
 
-        RECT b1{ cols[4], ry + 2, cols[4] + 48, ry + 26 };
-        RECT b2{ cols[4] + 54, ry + 2, cols[4] + 102, ry + 26 };
+        // 仅列出同游戏账号。选项用稳定 ID，弹层打开期间列表变化也不会错绑。
+        static constexpr char account_prefix[] = "account:";
+        std::vector<std::wstring> aopts{ L"未绑定" };
+        std::vector<std::string> akeys{ "unbind" };
+        const std::string cur_aid = ex.get_str("account_id", "");
+        int acur = cur_aid.empty() ? 0 : -1;
+        for (const auto& a : all_accounts) {
+            if (a.game != kind || a.id.empty()) continue;
+            if (a.id == cur_aid) acur = (int)aopts.size();
+            std::wstring al = gui::widen(a.label.empty() ? a.id : a.label);
+            al += L"（" + kind_game_cn(a.game) + L"）";
+            if (!a.enabled) al += L"·停用";
+            aopts.push_back(std::move(al));
+            akeys.push_back(account_prefix + a.id);
+        }
+        int apick = gui_.combo(("exm-acc-" + id).c_str(),
+                               { cols[2], ry + 3, cols[3] - 8, ry + 29 },
+                               aopts, acur, L"绑定失效", false, false, &akeys);
+        if (apick >= 0 && apick != acur) {
+            std::string aid = apick == 0 ? "" : akeys[(size_t)apick].substr(sizeof(account_prefix) - 1);
+            if (!post_action([this, id, aid] {
+                mj::Value patch = mj::Value::object();
+                patch.set("account_id", aid);
+                std::string err;
+                if (!hub_->update_executor(id, patch, mj::Value::object(), err)) {
+                    set_account_binding_notice("绑定失败：" + err);
+                } else {
+                    account_binding_changed_ = true;
+                    set_account_binding_notice(aid.empty() ? "已解除账号绑定" : "已绑定账号，将自动调整参数");
+                }
+                refresh_snapshot();
+            }, "更新账号绑定")) {
+                set_account_binding_notice("更新账号绑定失败：操作队列已满，请稍后重试");
+            }
+        }
+
+        gui_.text_clipped({ cols[3], ry + 4, cols[4] - 8, ry + 24 },
+                          gui::widen(target), gui_.theme.dim, gui_.font_small);
+        gui_.text(cols[4], ry + 6, st_txt, st_col, gui_.font_small);
+
+        RECT b1{ cols[5], ry + 2, cols[5] + 48, ry + 26 };
+        RECT b2{ cols[5] + 54, ry + 2, cols[5] + 102, ry + 26 };
         bool del_cfm = (exec_del_confirm_ == id);
-        RECT b3{ cols[4] + 108, ry + 2, cols[4] + (del_cfm ? 180 : 156), ry + 26 };
+        RECT b3{ cols[5] + 108, ry + 2, cols[5] + (del_cfm ? 180 : 156), ry + 26 };
 
         if (gui_.button(("exm-open-" + id).c_str(), b1, L"打开", 0)) {
             selected_exec_ = id;
@@ -4733,6 +4753,7 @@ void AutoHubWindow::page_executors(RECT content) {
         gui_.fill({ panel.left + 12, ry - 4, panel.right - 12, ry - 3 }, gui_.theme.border);
     }
     gui_.end_scroll();
+    gui_.flush_combo_popup();
 }
 
 void AutoHubWindow::refresh_system_theme() {
@@ -9631,6 +9652,7 @@ void AutoHubWindow::draw_emulator_config_overlay() {
                                        false, false, base_busy ? &locked_games : nullptr);
     if (game >= 0 && !base_busy) {
         const bool changed = game != new_emu_game_;
+        const bool retry = !base_error.empty();
         new_emu_game_ = game;
         emu_game_chosen_ = true;
         game_selected = true;
@@ -9641,7 +9663,7 @@ void AutoHubWindow::draw_emulator_config_overlay() {
             base_error.clear();
             if (!base_busy) base_stage.clear();
         }
-        if (changed) {
+        if (changed || retry) {
             const char* key = emu_config_game_key(game);
             if (!debug_emu_base_ready_ && hub_->emulators().default_base_id(key).empty()) {
                 if (start_emu_base_build(key)) {
@@ -9679,8 +9701,8 @@ void AutoHubWindow::draw_emulator_config_overlay() {
     if (has_selection) {
         if (auto* arr = snap.find("emulators"); arr && arr->is_array()) {
             for (auto& em : arr->items()) {
-                if (em.get_bool("is_base", false) && em.get_bool("frozen", false) &&
-                    em.get_str("game", "") == selected_key) { has_base = true; break; }
+                const auto row = EmulatorInstance::from_json(em);
+                if (row.game == selected_key && row.cloneable()) { has_base = true; break; }
             }
         }
         if (debug_emu_base_ready_) has_base = true;
@@ -10182,27 +10204,26 @@ void AutoHubWindow::page_emulators(RECT content) {
                               { card.left + 96, card.top + 86, card.left + 456, card.top + 110 },
                               gopts, gidx);
         if (emu_busy) gsel = -1;
-        const bool gpu_running = state == "running";
-        gui_.text_clipped({ card.left + 464, card.top + 90, card.right - 12, card.top + 110 },
-                          gpu_cur_blocked ? std::wstring(L"终末地不支持")
-                          : (gpu_cur.empty() ? std::wstring(L"自动选择")
-                                             : (gpu_running ? std::wstring(L"重启后生效")
-                                                            : std::wstring(L"下次启动生效"))),
-                          gpu_cur_blocked ? gui_.theme.warn
-                          : (gpu_cur.empty() ? gui_.theme.dim : gui_.theme.primary), gui_.font_small);
+        const bool gpu_restart_required = em.get_bool("gpu_restart_required", false);
+        const bool gpu_restart_suggested = em.get_bool("gpu_restart_suggested", false);
+        if (gpu_cur_blocked || gpu_restart_required || gpu_restart_suggested) {
+            gui_.text_clipped({ card.left + 464, card.top + 90, card.right - 12, card.top + 110 },
+                              gpu_cur_blocked ? L"终末地不支持"
+                                              : gpu_restart_required ? L"重启后生效" : L"可重启应用设置",
+                              gpu_cur_blocked ? gui_.theme.warn : gui_.theme.primary, gui_.font_small);
+        }
         if (gsel >= 0 && gsel != gidx) {
             const std::string target = gnames[(size_t)gsel];
             post_emu_action(id, "已受理：设置 GPU…",
-                [this, id, target, name, gpu_running] {
+                [this, id, target, name] {
                     std::string err;
                     const bool ok = hub_->emulators().set_gpu(id, target, err);
                     {
                         std::lock_guard<std::mutex> lk(msg_mtx_);
                         emu_pending_.erase(id);
                         if (ok) {
-                            emu_msg_ = "已把 " + name + " 的 GPU 设为 " +
-                                       (target.empty() ? std::string("自动") : target) +
-                                       (gpu_running ? "（重启后生效）" : "");
+                            emu_msg_ = "已保存 " + name + " 的 GPU 设置：" +
+                                       (target.empty() ? std::string("自动") : target);
                         } else {
                             emu_msg_ = "GPU 设置失败：" + err;
                         }
@@ -10238,7 +10259,7 @@ void AutoHubWindow::page_emulators(RECT content) {
         if (emu_busy) { cpusel = -1; ramsel = -1; }
         const bool perf_running = (state == "running");
         gui_.text_clipped({ card.left + 312, card.top + 118, card.right - 12, card.top + 138 },
-                          L"改动" + std::wstring(perf_running ? L"重启后生效" : L"下次启动生效"),
+                          L"改动" + std::wstring(perf_running ? L"后自动重启生效" : L"下次启动生效"),
                           gui_.theme.dim, gui_.font_small);
         if ((cpusel >= 0 && cpusel != cpu_idx) || (ramsel >= 0 && ramsel != ram_idx)) {
             const int next_cpu = (cpusel >= 0 && cpusel != cpu_idx) ? cpu_vals[(size_t)cpusel] : cpu;
@@ -10247,13 +10268,20 @@ void AutoHubWindow::page_emulators(RECT content) {
                 [this, id, next_cpu, next_ram, name, perf_running] {
                     std::string err;
                     const bool ok = hub_->emulators().set_performance(id, next_cpu, next_ram, err);
+                    bool restart_ok = true;
+                    std::string restart_err;
+                    if (ok && perf_running) {
+                        restart_ok = hub_->emulators().restart(id, restart_err);
+                    }
                     {
                         std::lock_guard<std::mutex> lk(msg_mtx_);
                         emu_pending_.erase(id);
                         if (ok) {
                             emu_msg_ = "已把 " + name + " 的性能设为 " + std::to_string(next_cpu)
                                      + " 核 / " + std::to_string(next_ram) + " MB"
-                                     + (perf_running ? "（重启后生效）" : "");
+                                     + (perf_running ? (restart_ok ? "（已重启应用）"
+                                                                    : "（已保存，自动重启失败：" + restart_err + "）")
+                                                     : "");
                         } else {
                             emu_msg_ = "性能设置失败：" + err;
                         }
@@ -10415,145 +10443,28 @@ bool AutoHubWindow::start_emu_base_build(const std::string& game) {
 }
 
 void AutoHubWindow::run_emu_base_build(const std::string& game) {
-    auto stage = [&](const char* text) {
-        std::lock_guard<std::mutex> lk(msg_mtx_);
-        emu_base_stage_ = text;
-    };
-    auto fail = [&](const std::string& message) {
-        std::lock_guard<std::mutex> lk(msg_mtx_);
-        emu_base_error_ = message;
-        emu_base_stage_.clear();
-        util::trace("[emu] base build failed: " + message);
-    };
-    auto finish = [&]() {
-        emu_base_progress_ = -1;
-        emu_base_busy_ = false;
-    };
-    const auto* preset = EmulatorManager::find_game_preset(game);
-    EmulatorInstance created;
-    bool has_created = false;
-    auto cleanup = [&]() {
-        if (!has_created) return;
-        std::string err;
-        hub_->emulators().stop(created.id, err);
-        hub_->emulators().remove(created.id, err);
-        has_created = false;
-    };
-    try {
-        if (!preset) { fail("未知游戏类型"); finish(); return; }
-        if (!hub_->emulators().default_base_id(game).empty()) {
-            {
-                std::lock_guard<std::mutex> lk(msg_mtx_);
-                emu_base_stage_ = "基础镜像已就绪";
-                emu_base_error_.clear();
-            }
-            emu_base_progress_ = 100;
-            refresh_snapshot();
-            finish();
-            return;
-        }
-
-        std::string err;
-        stage("准备运行环境");
-        emu_base_progress_ = -1;
-        if (!hub_->emulators().deploy(err)) {
-            fail("准备运行环境失败：" + err);
-            finish();
-            return;
-        }
-        if (preset->apk_url.empty()) {
-            fail("未配置该游戏的官方下载地址");
-            finish();
-            return;
-        }
-
-        stage("下载游戏包");
-        emu_base_progress_ = 0;
-        const std::string packages = util::data_sub("emulators") + "\\packages";
-        util::ensure_dir(packages);
-        const std::string apk = packages + "\\" + game + ".apk";
-        const std::string part = apk + ".part";
-        AppSettings st = hub_->app_settings();
-        if (!CoreManager::download_file(preset->apk_url, part, &emu_base_progress_, &st)) {
-            DeleteFileW(util::utf8_to_wide(part).c_str());
-            fail("下载游戏包失败，请检查网络后重试");
-            finish();
-            return;
-        }
-        if (!MoveFileExW(util::utf8_to_wide(part).c_str(), util::utf8_to_wide(apk).c_str(),
-                         MOVEFILE_REPLACE_EXISTING) || !util::file_exists(apk)) {
-            DeleteFileW(util::utf8_to_wide(part).c_str());
-            fail("保存游戏包失败");
-            finish();
-            return;
-        }
-
-        stage("创建基础实例");
-        emu_base_progress_ = -1;
-        std::string name = preset->label + "·基础镜像";
-        std::set<std::string> names;
-        for (const auto& item : hub_->emulators().list()) names.insert(item.name);
-        for (int n = 2; names.count(name); ++n) name = preset->label + "·基础镜像" + std::to_string(n);
-        if (!hub_->emulators().create(game, name, created, err, 4, 5120)) {
-            fail("创建基础实例失败：" + err);
-            finish();
-            return;
-        }
-        has_created = true;
-
-        stage("启动基础实例");
-        if (!hub_->emulators().start(created.id, err, 180)) {
-            cleanup();
-            fail("启动基础实例失败：" + err);
-            finish();
-            return;
-        }
-        stage("安装游戏");
-        if (!hub_->emulators().install_apk(created.id, apk, err)) {
-            cleanup();
-            fail("安装游戏失败：" + err);
-            finish();
-            return;
-        }
-        stage("冻结基础镜像");
-        std::string stop_err;
-        if (!hub_->emulators().stop(created.id, stop_err)) {
-            cleanup();
-            fail("停止基础实例失败：" + stop_err);
-            finish();
-            return;
-        }
-        if (!hub_->emulators().freeze(created.id, err)) {
-            cleanup();
-            fail("冻结基础镜像失败：" + err);
-            finish();
-            return;
-        }
-        {
-            const CoreManager::RemoteFileInfo ri = CoreManager::probe_remote_file(preset->apk_url, 10000, &st);
-            if (ri.ok) {
-                std::string serr;
-                hub_->emulators().set_game_signature(created.id, ri.signature(), serr);
-            }
-        }
-        refresh_snapshot();
-        {
-            std::lock_guard<std::mutex> lk(msg_mtx_);
-            emu_base_stage_ = "基础镜像已就绪";
-            emu_base_error_.clear();
-        }
-        emu_base_progress_ = 100;
-        finish();
-    } catch (const std::exception& e) {
-        cleanup();
-        fail(std::string("构建基础镜像异常：") + e.what());
-        finish();
-    } catch (...) {
-        cleanup();
-        fail("构建基础镜像异常");
-        finish();
+    {
+        std::lock_guard<std::mutex> lock(msg_mtx_);
+        emu_base_stage_ = "正在准备官方安装包与无账号基础镜像…";
+        emu_base_error_.clear();
     }
+    std::string err;
+    bool ready = false;
+    try {
+        ready = hub_->build_clean_game_base(game, err, &emu_base_progress_);
+        refresh_snapshot();
+    } catch (const std::exception& e) { err = e.what(); }
+    catch (...) { err = "构建基础镜像异常"; }
+    {
+        std::lock_guard<std::mutex> lock(msg_mtx_);
+        emu_base_stage_ = ready ? "基础镜像已就绪" : "";
+        emu_base_error_ = ready ? "" : err;
+    }
+    if (!ready) util::trace("[emu-base] build failed: " + err);
+    emu_base_progress_ = -1;
+    emu_base_busy_ = false;
 }
+
 
 bool AutoHubWindow::queue_emu_management(bool create, std::string game, std::string name,
                                         int cpu_cores, int ram_mb) {
@@ -10571,7 +10482,10 @@ bool AutoHubWindow::queue_emu_management(bool create, std::string game, std::str
             std::string err;
             if (create) {
                 EmulatorInstance instance;
-                if (manager.create(game, name, instance, err, cpu_cores, ram_mb)) {
+                manager.load();
+                const bool ready = game != "arknights" || !manager.default_base_id(game).empty() ||
+                                   hub_->build_clean_game_base(game, err);
+                if (ready && manager.create(game, name, instance, err, cpu_cores, ram_mb)) {
                     message = (!instance.base_image_id.empty()
                                ? "已基于基础镜像创建 " + instance.name + "，请自行安装/登录游戏。"
                                : "已创建 " + instance.name + "，请自行安装游戏。");
@@ -10639,8 +10553,8 @@ void AutoHubWindow::draw_emu_management_overlay(RECT client) {
             std::lock_guard<std::mutex> lk(snap_mtx_);
             if (const auto* entries = snap_.find("emulators"); entries && entries->is_array()) {
                 for (const auto& entry : entries->items()) {
-                    if (entry.get_bool("is_base", false) && entry.get_bool("frozen", false) &&
-                        entry.get_str("game", "") == key) { has_base = true; break; }
+                    const auto row = EmulatorInstance::from_json(entry);
+                    if (row.game == key && row.cloneable()) { has_base = true; break; }
                 }
             }
         }
@@ -10678,7 +10592,8 @@ void AutoHubWindow::draw_emu_management_overlay(RECT client) {
 
         gui_.text(x + 16, y + 162,
                   has_base ? L"基于已冻结的基础镜像克隆（独立副本，请自行安装/登录游戏）。"
-                           : L"创建纯净的独立 Android 实例，不含游戏，请自行安装。",
+                           : (std::string(key) == "arknights" ? L"先构建无账号的基础镜像，再创建独立实例。"
+                                                               : L"创建纯净的独立 Android 实例，不含游戏，请自行安装。"),
                   gui_.theme.text, gui_.font_small);
         gui_.text_clipped({ x + 16, y + 188, card.right - 16, y + 208 },
                   L"分辨率 " + std::to_wstring(preset->width) + L" × " +
@@ -11136,8 +11051,15 @@ void AutoHubWindow::emu_touch_end(int x, int y) {
     }
 }
 
-// ================================================================ 规划页
-void AutoHubWindow::page_prts(RECT content) {
+void AutoHubWindow::set_account_binding_notice(const std::string& notice) {
+    {
+        std::lock_guard<std::mutex> lk(msg_mtx_);
+        account_binding_notice_ = notice;
+    }
+    if (hwnd_) PostMessageW(hwnd_, WM_APP_SNAP, 0, 0);
+}
+
+void AutoHubWindow::refresh_account_profiles() {
     std::vector<Account> accounts = hub_->accounts().list();
     std::vector<ExecutorEntry> execs = hub_->executors();
     std::string sig;
@@ -11148,8 +11070,12 @@ void AutoHubWindow::page_prts(RECT content) {
         prts_attr_report_ = mj::Value::dump(hub_->apply_account_profiles());
         panel_params_stale_ = true;
     }
+}
+
+// ================================================================ 规划页
+void AutoHubWindow::page_prts(RECT content) {
     static const std::vector<std::wstring> subs = {
-        L"智能规划", L"全属性配置", L"关卡策略研究（预留）"
+        L"智能规划", L"全属性配置", L"关卡策略研究"
     };
     int clicked = gui_.option_strip("prts-sub",
                                     { content.left, content.top, content.left + 480, content.top + 30 },
@@ -11339,7 +11265,7 @@ void AutoHubWindow::draw_prts_attrs(RECT content) {
         if (sel) gui_.round_rect(rr, gui_.theme.primary_light, gui_.theme.primary, 4);
         else if (hov) gui_.round_rect(rr, gui_.theme.hover, gui_.theme.border, 4);
         std::wstring name = gui::widen(a.label.empty() ? a.id : a.label);
-        std::wstring sub = gui::widen(a.game.empty() ? "-" : a.game) + L" · " +
+        std::wstring sub = kind_game_cn(a.game) + L" · " +
                            gui::widen(a.identifier);
         if (!a.enabled) sub += L" · 已停用";
         gui_.text_clipped({ rr.left + 8, ry + 4, rr.right - 8, ry + 20 }, name,
@@ -11370,8 +11296,14 @@ void AutoHubWindow::draw_prts_attrs(RECT content) {
     }
 
     int x0 = lp.right + 12;
-    RECT ap{ x0, content.top, content.right, content.top + 452 };
+    RECT ap{ x0, content.top, content.right, content.top + 400 };
     gui_.panel(ap, L"📝 账号属性");
+    if (gui_.button("prts-open-executors",
+                    { ap.right - 164, ap.top + 6, ap.right - 12, ap.top + 32 },
+                    L"去执行器管理绑定")) {
+        page_ = "executors";
+        return;
+    }
     const int fx = ap.left + 78;
     bool has_acc = false;
     const Account* cur_acc = nullptr;
@@ -11492,7 +11424,7 @@ void AutoHubWindow::draw_prts_attrs(RECT content) {
                     prts_attr_sel_ = a.id;
                     prts_attr_new_ = false;
                     prts_attr_buf_id_.clear();
-                    set_notice("账号已创建，绑定执行器后自动应用参数");
+                    set_notice("账号已创建，请前往执行器管理绑定");
                 }
             }
             if (gui_.button("prts-new-cancel", xb, L"取消")) prts_attr_new_ = false;
@@ -11542,61 +11474,14 @@ void AutoHubWindow::draw_prts_attrs(RECT content) {
         (void)cur_acc;
     }
 
-    int bind_h = (std::max)(96, (std::min)(240, 54 + (int)execs.size() * 36));
-    RECT bp{ x0, ap.bottom + 12, content.right, ap.bottom + 12 + bind_h };
-    gui_.panel(bp, L"🔗 执行器账号绑定");
-    if (execs.empty()) {
-        gui_.text(bp.left + 18, bp.top + 44, L"暂无执行器", gui_.theme.dim, gui_.font_small);
-    } else {
-        const int brow_h = 34;
-        gui_.begin_scroll({ bp.left + 8, bp.top + 38, bp.right - 8, bp.bottom - 8 },
-                          (int)execs.size() * brow_h + 8, scroll_["prts-bind"]);
-        int by = bp.top + 42 - (int)scroll_["prts-bind"];
-        for (const auto& e : execs) {
-            if (by + brow_h <= bp.top + 38 || by >= bp.bottom - 8) { by += brow_h; continue; }
-            std::wstring elabel = gui::widen(e.label.empty() ? e.id : e.label);
-            gui_.text_clipped({ bp.left + 18, by + 7, bp.left + 200, by + 25 }, elabel,
-                              gui_.theme.text, gui_.font_small);
-            gui_.text(bp.left + 208, by + 7, gui::widen(e.kind), gui_.theme.dim, gui_.font_small);
-            std::vector<std::wstring> opts;
-            opts.push_back(L"未绑定");
-            for (const auto& a : accounts) {
-                std::wstring al = gui::widen(a.label.empty() ? a.id : a.label);
-                if (!a.enabled) al += L"（停用）";
-                opts.push_back(al);
-            }
-            int cur = 0;
-            for (int i = 0; i < (int)accounts.size(); ++i) {
-                if (accounts[i].id == e.account_id) { cur = i + 1; break; }
-            }
-            int c = gui_.option_strip("prts-bind-strip", { bp.left + 258, by, bp.right - 18, by + 28 },
-                                      opts, cur, false, false);
-            if (c >= 0 && c != cur) {
-                std::string aid = c == 0 ? "" : accounts[c - 1].id;
-                std::string eid = e.id;
-                post_action([this, eid, aid] {
-                    mj::Value patch = mj::Value::object();
-                    patch.set("account_id", aid);
-                    std::string err;
-                    if (!hub_->update_executor(eid, patch, mj::Value::object(), err)) {
-                        set_notice("绑定失败：" + err);
-                    } else {
-                        set_notice(aid.empty() ? "已解除执行器账号绑定" : "已绑定账号，将自动调整参数");
-                    }
-                }, "更新账号绑定");
-            }
-            by += brow_h;
-        }
-        gui_.end_scroll();
-    }
-
-    RECT rp{ x0, bp.bottom + 12, content.right, content.bottom };
+    RECT rp{ x0, ap.bottom + 12, content.right, content.bottom };
+    if (rp.bottom - rp.top < 70) return;
     gui_.panel(rp, L"⚙ 已自动应用的执行器参数");
     mj::Value rep;
     bool parsed = !prts_attr_report_.empty() && mj::try_parse(prts_attr_report_, rep) && rep.is_array();
     if (!parsed || rep.items().empty()) {
         gui_.text(rp.left + 18, rp.top + 46,
-                  L"暂无已绑定账号的执行器。绑定账号后，将按账号区服、标识、匹配模式、启用状态自动调整执行器参数。",
+                  L"暂无已绑定账号的执行器。请在执行器管理中绑定账号。",
                   gui_.theme.dim, gui_.font_small);
     } else {
         const int rrow_h = 30;
@@ -11633,54 +11518,201 @@ void AutoHubWindow::draw_prts_attrs(RECT content) {
 }
 
 void AutoHubWindow::draw_prts_stage_research(RECT content) {
+    if (!prts_stage_loaded_) {
+        prts_stage_loaded_ = true;
+        std::string sp = util::data_sub("state") + "\\stage-research.json";
+        std::string txt;
+        if (util::file_exists(sp) && util::read_file(sp, txt)) {
+            mj::Value j;
+            if (mj::try_parse(txt, j) && j.is_object()) {
+                if (prts_stage_input_.empty()) prts_stage_input_ = j.get_str("stage", "");
+                if (prts_stage_ops_.empty()) prts_stage_ops_ = j.get_str("operators_csv", "");
+                if (auto* r = j.find("report"); r && r->is_object()) prts_stage_report_ = mj::Value::dump_pretty(*r);
+                prts_stage_error_ = j.get_str("error", "");
+                prts_stage_saved_path_ = sp;
+            }
+        }
+    }
     RECT p{ content.left, content.top, content.right, content.bottom };
-    gui_.panel(p, L"🧪 LLM 关卡策略研究（预留）");
+    gui_.panel(p, L"🧪 LLM 关卡策略研究");
     const int x = p.left + 20;
-    int y = p.top + 48;
-    gui_.text(x, y, L"预留功能：面向任意关卡，结合账号属性与执行器全属性配置生成并验证 LLM 关卡策略。",
-              gui_.theme.dim, gui_.font);
-    y += 36;
+    int y = p.top + 46;
+    gui_.text(x, y, L"从 PRTS Wiki 获取关卡与干员参数，由 LLM 生成全息作战解法研究（目标 15 分镀层）。",
+              gui_.theme.dim, gui_.font_small);
+    y += 26;
     gui_.text(x, y + 7, L"关卡", gui_.theme.text, gui_.font_small);
-    gui_.text_input("prts-stage-input", { x + 70, y, x + 490, y + 30 }, prts_stage_input_,
-                    L"输入任意关卡名 / 关卡代码");
-    y += 44;
-    gui_.text(x, y + 6, L"核心", gui_.theme.text, gui_.font_small);
-    static const std::vector<std::wstring> kinds = { L"MAA", L"MaaEnd", L"SRC" };
-    int k = gui_.option_strip("prts-stage-kind", { x + 70, y, x + 330, y + 30 }, kinds,
-                              prts_stage_kind_, false, true);
-    if (k >= 0) prts_stage_kind_ = k;
-    y += 48;
-    std::wstring llm = set_llm_enabled_
-                           ? (L"已启用 · 模型 " + gui::widen(set_llm_model_))
-                           : L"未启用（可在 设置 → 智能规划（LLM） 配置）";
-    gui_.text(x, y, L"LLM 配置：" + llm, gui_.theme.dim, gui_.font_small);
-    y += 24;
-    std::wstring ctx = L"可用执行器：" + std::to_wstring(hub_->executors().size()) +
-                       L" 个；可用账号：" + std::to_wstring(hub_->accounts().list().size()) + L" 个";
-    gui_.text(x, y, ctx, gui_.theme.dim, gui_.font_small);
-    y += 36;
-    RECT info{ x, y, p.right - 20, y + 150 };
-    gui_.panel(info, L"");
-    gui_.text(info.left + 16, info.top + 16, L"预留能力", gui_.theme.text, gui_.font);
-    gui_.text(info.left + 16, info.top + 46, L"· 任意关卡选择与关卡信息采集",
-              gui_.theme.dim, gui_.font_small);
-    gui_.text(info.left + 16, info.top + 70, L"· 结合账号属性与执行器全属性配置生成关卡策略",
-              gui_.theme.dim, gui_.font_small);
-    gui_.text(info.left + 16, info.top + 94, L"· 由 LLM 生成、评审并回写任务参数（后续版本开放）",
-              gui_.theme.dim, gui_.font_small);
-    y += 174;
-    (void)gui_.button("prts-stage-start", { x, y, x + 200, y + 32 }, L"开始研究（预留）", 1, false);
-    if (gui_.button("prts-stage-draft", { x + 212, y, x + 360, y + 32 }, L"记录研究草稿")) {
+    gui_.text_input("prts-stage-input", { x + 56, y, x + 300, y + 30 }, prts_stage_input_,
+                    L"如 全息H6-3");
+    gui_.text(x + 314, y + 7, L"干员", gui_.theme.text, gui_.font_small);
+    gui_.text_input("prts-stage-ops", { x + 364, y, p.right - 20, y + 30 }, prts_stage_ops_,
+                    L"逗号分隔；留空用默认常用干员");
+    y += 40;
+
+    // 执行器选择（默认 MAA-1 / 第一个 MAA 执行器）
+    std::vector<ExecutorEntry> exs = hub_->executors();
+    std::vector<std::wstring> eopts;
+    std::vector<std::string> eids;
+    for (const auto& e : exs) {
+        std::wstring lb = gui::widen(e.label.empty() ? e.id : e.label);
+        lb += e.kind == "maa" ? L"（明日方舟）" : (e.kind == "maaend" ? L"（终末地）" : L"（星穹铁道）");
+        eopts.push_back(lb);
+        eids.push_back(e.id);
+    }
+    if (eids != prts_stage_exec_ids_) {
+        prts_stage_exec_ids_ = eids;
+        prts_stage_exec_idx_ = 0;
+        for (size_t i = 0; i < exs.size(); ++i) {
+            if (exs[i].kind == "maa") { prts_stage_exec_idx_ = (int)i; break; }
+        }
+    }
+    gui_.text(x, y + 7, L"执行器", gui_.theme.text, gui_.font_small);
+    if (eopts.empty()) {
+        gui_.text(x + 70, y + 7, L"暂无执行器（将仅使用 LLM 通用研究）", gui_.theme.dim, gui_.font_small);
+    } else {
+        if (prts_stage_exec_idx_ >= (int)eopts.size()) prts_stage_exec_idx_ = 0;
+        int sel = gui_.combo("prts-stage-exec", { x + 70, y, x + 340, y + 30 }, eopts, prts_stage_exec_idx_);
+        if (sel >= 0) prts_stage_exec_idx_ = sel;
+    }
+    y += 40;
+
+    AppSettings st = hub_->settings().get();
+    bool llm_ok = !st.llm_base_url.empty() && !st.llm_model.empty();
+    std::wstring llm = llm_ok ? (L"LLM：" + gui::widen(st.llm_model) + L" @ " + gui::widen(st.llm_base_url))
+                              : L"LLM 未配置（请在 设置 → 智能规划（LLM） 配置）";
+    gui_.text(x, y, llm, llm_ok ? gui_.theme.dim : gui_.theme.err, gui_.font_small);
+    y += 28;
+
+    bool running = false;
+    {
+        std::lock_guard<std::mutex> lk(prts_stage_mtx_);
+        running = prts_stage_running_;
+    }
+    if (gui_.button("prts-stage-start", { x, y, x + 180, y + 32 },
+                    running ? L"研究中…" : L"开始研究", 1, !running)) {
         if (prts_stage_input_.empty()) {
-            prts_stage_notice_ = L"请先填写关卡";
+            prts_stage_notice_ = L"请先填写关卡（例如 全息H6-3）";
+        } else if (!llm_ok) {
+            prts_stage_notice_ = L"请先在 设置 → 智能规划（LLM） 配置 LLM";
         } else {
-            prts_stage_notice_ = L"已记录草稿：" + kinds[prts_stage_kind_] + L" / " +
-                                 gui::widen(prts_stage_input_);
+            std::string stage = prts_stage_input_;
+            std::string ops = prts_stage_ops_;
+            std::string eid, ctx_json = "{}";
+            if (prts_stage_exec_idx_ >= 0 && prts_stage_exec_idx_ < (int)eids.size()) {
+                eid = eids[(size_t)prts_stage_exec_idx_];
+                ExecutorEntry ee;
+                if (hub_->get_executor(eid, ee)) {
+                    mj::Value ctx = mj::Value::object();
+                    ctx.set("executor_id", ee.id);
+                    ctx.set("executor_label", ee.label);
+                    ctx.set("executor_kind", ee.kind);
+                    Account acc;
+                    if (!ee.account_id.empty() && hub_->accounts().get(ee.account_id, acc)) {
+                        ctx.set("account_label", acc.label);
+                        ctx.set("account_identifier", acc.identifier);
+                        ctx.set("account_server", acc.server);
+                    }
+                    ctx_json = mj::Value::dump(ctx);
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(prts_stage_mtx_);
+                prts_stage_running_ = true;
+                prts_stage_error_.clear();
+                prts_stage_report_.clear();
+            }
+            prts_stage_notice_ = L"正在获取 PRTS Wiki 数据并调用 LLM 研究…";
+            AppSettings st_copy = st;
+            std::thread([this, stage, ops, st_copy, ctx_json, eid] {
+                stage_research::ResearchOutput out = stage_research::run(stage, ops, st_copy, ctx_json);
+                mj::Value saved = mj::Value::object();
+                saved.set("stage", out.stage);
+                saved.set("mode", out.mode);
+                saved.set("ok", out.ok);
+                saved.set("error", out.error);
+                saved.set("model", out.model);
+                saved.set("executor_id", eid);
+                saved.set("operators_csv", ops);
+                saved.set("fetched_at", out.fetched_at);
+                saved.set("report", out.report);
+                if (!out.ok && !out.llm_raw.empty()) saved.set("raw", out.llm_raw);
+                std::string path = util::data_sub("state") + "\\stage-research.json";
+                write_json_atomic(path, saved);
+                std::string pretty;
+                if (out.ok) pretty = mj::Value::dump_pretty(out.report);
+                else pretty = out.error + (out.llm_raw.empty() ? std::string() : (std::string("\n--- 原始输出 ---\n") + out.llm_raw));
+                {
+                    std::lock_guard<std::mutex> lk(prts_stage_mtx_);
+                    prts_stage_running_ = false;
+                    prts_stage_error_ = out.ok ? std::string() : out.error;
+                    prts_stage_report_ = pretty;
+                    prts_stage_saved_path_ = path;
+                }
+                if (hwnd_) PostMessageW(hwnd_, WM_APP_SNAP, 0, 0);
+            }).detach();
+        }
+    }
+    if (gui_.button("prts-stage-open-file", { x + 192, y, x + 380, y + 32 }, L"打开研究结果文件")) {
+        if (!prts_stage_saved_path_.empty() && util::file_exists(prts_stage_saved_path_)) {
+            ShellExecuteW(nullptr, L"open", util::utf8_to_wide(prts_stage_saved_path_).c_str(),
+                          nullptr, nullptr, SW_SHOWNORMAL);
         }
     }
     if (!prts_stage_notice_.empty()) {
-        gui_.text(x, y + 46, prts_stage_notice_, gui_.theme.primary, gui_.font_small);
+        gui_.text(x + 392, y + 7, prts_stage_notice_, gui_.theme.primary, gui_.font_small);
     }
+    y += 42;
+
+    RECT res{ x, y, p.right - 20, p.bottom - 14 };
+    gui_.panel(res, L"研究结果（PRTS Wiki → LLM）");
+    std::string report, err;
+    bool still_running = false;
+    {
+        std::lock_guard<std::mutex> lk(prts_stage_mtx_);
+        report = prts_stage_report_;
+        err = prts_stage_error_;
+        still_running = prts_stage_running_;
+    }
+    if (still_running) {
+        gui_.text(res.left + 16, res.top + 44, L"正在获取 PRTS 数据并调用 LLM 研究…", gui_.theme.dim, gui_.font_small);
+    } else if (!err.empty()) {
+        gui_.text_clipped({ res.left + 16, res.top + 44, res.right - 16, res.top + 64 },
+                          gui::widen("研究失败：" + err), gui_.theme.err, gui_.font_small);
+    }
+    std::string show = report;
+    if (show.empty() && !err.empty()) show = err;
+    if (still_running) show.clear();
+    if (show.empty() && !still_running && err.empty()) {
+        gui_.text(res.left + 16, res.top + 44, L"尚未开始研究。输入关卡（如 全息H6-3）后点击「开始研究」。",
+                  gui_.theme.dim, gui_.font_small);
+    }
+    if (!show.empty()) {
+        std::vector<std::wstring> lines;
+        std::wstring w = gui::widen(show);
+        size_t start = 0;
+        const size_t maxw = 76;
+        const wchar_t kNL = (wchar_t)10;
+        while (start <= w.size()) {
+            size_t nl = w.find(kNL, start);
+            std::wstring line = w.substr(start, nl == std::wstring::npos ? std::wstring::npos : nl - start);
+            if (line.empty()) lines.push_back(L"");
+            else for (size_t i = 0; i < line.size(); i += maxw) lines.push_back(line.substr(i, maxw));
+            if (nl == std::wstring::npos) break;
+            start = nl + 1;
+        }
+        const int lh = 20;
+        int top = res.top + 40;
+        gui_.begin_scroll({ res.left + 10, top, res.right - 10, res.bottom - 8 },
+                          (int)lines.size() * lh + 8, scroll_["prts_stage_res"]);
+        int ly = top + 4 - (int)scroll_["prts_stage_res"];
+        for (size_t i = 0; i < lines.size(); ++i) {
+            if (ly + lh <= top) { ly += lh; continue; }
+            if (ly >= res.bottom - 8) break;
+            gui_.text(res.left + 16, ly, lines[i], i == 0 ? gui_.theme.text : gui_.theme.dim, gui_.font_small);
+            ly += lh;
+        }
+        gui_.end_scroll();
+    }
+    gui_.flush_combo_popup();
 }
 
 // ================================================================ 事件页

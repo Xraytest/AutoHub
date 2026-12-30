@@ -1104,7 +1104,10 @@ public:
     // wrap：窄矩形下是否折行。任务列表行 hover 时右侧要让出工具按钮，
     //       此时传 false 走「单行 + 省略号」，避免折行溢出到下一行。
     bool checkbox3(const char* id, RECT r, const std::wstring& label, CheckState& st,
-                   int* label_lines = nullptr, bool wrap = true, bool enabled = true) {
+                   int* label_lines = nullptr, bool wrap = true, bool enabled = true,
+                   HFONT use_font = nullptr) {
+        HFONT f = use_font ? use_font : font;
+        const int gap = use_font ? 4 : 8;
         enabled = enabled && !control_disabled(id);
         bool hov = enabled && hovered(r);
         if (hov && in_.pressed) {
@@ -1161,30 +1164,30 @@ public:
             round_rect(mark, mark_c, CLR_INVALID, 2);
         }
         // 官方 CheckBox 文字 TextWrapping=Wrap：窄列下长标签换行显示，不被裁切
-        int tx = r.left + box + 8;
+        int tx = r.left + box + gap;
         int avail = r.right - tx;
-        SIZE full = text_size(label, font);
-        int tpad = ((r.bottom - r.top) - text_size(L"Ag", font).cy) / 2;
+        SIZE full = text_size(label, f);
+        int tpad = ((r.bottom - r.top) - text_size(L"Ag", f).cy) / 2;
         if (tpad < 0) tpad = 0;
         int lines = 1;
         if (full.cx <= avail) {
-            text(tx, r.top + tpad, label, label_c, font);
+            text(tx, r.top + tpad, label, label_c, f);
         } else if (!wrap) {
             // 单行 + 省略号（任务列表 hover 出工具按钮时用，绝不折行）
-            text(tx, r.top + tpad, ellipsize(label, avail, font), label_c, font);
+            text(tx, r.top + tpad, ellipsize(label, avail, f), label_c, f);
         } else {
             // 按可用宽度逐字换行（最多两行）
             std::wstring line1, line2;
             int used = 0;
             for (wchar_t ch : label) {
-                int cw = text_size(std::wstring(1, ch), font).cx;
+                int cw = text_size(std::wstring(1, ch), f).cx;
                 if (used + cw > avail) { line2 += ch; }
                 else { line1 += ch; used += cw; }
                 if (line2.size() > 26) { line2.resize(26); line2 += L"…"; break; }
             }
-            text(tx, r.top + tpad - 2, line1, label_c, font);
+            text(tx, r.top + tpad - 2, line1, label_c, f);
             if (!line2.empty()) {
-                text(tx, r.top + tpad + 16, line2, label_c, font);
+                text(tx, r.top + tpad + 16, line2, label_c, f);
                 lines = 2;
             }
         }
