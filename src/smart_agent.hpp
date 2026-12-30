@@ -190,6 +190,30 @@ inline void collect_texts(const mj::Value& v, std::vector<std::string>& out, int
     }
 }
 
+inline bool maaend_sanity_readout(const std::string& name) {
+    return name == "CommonSanityText" || name == "__SanityExtractorInjectPanelSanity";
+}
+
+inline bool is_sanity_fraction(const std::string& text) {
+    size_t i = 0;
+    auto spaces = [&] {
+        while (i < text.size() && std::isspace(static_cast<unsigned char>(text[i]))) ++i;
+    };
+    auto digits = [&] {
+        const auto start = i;
+        while (i < text.size() && text[i] >= '0' && text[i] <= '9') ++i;
+        return i > start;
+    };
+    spaces();
+    if (!digits()) return false;
+    spaces();
+    if (i == text.size() || text[i++] != '/') return false;
+    spaces();
+    if (!digits()) return false;
+    spaces();
+    return i == text.size();
+}
+
 // 合并一次游戏事件到执行器的智能状态。返回是否有改动。
 // MAA: SanityBeforeStage / StageDrops；MaaEnd: Node.Recognition.Succeeded 的 OCR 值。
 inline bool apply_event(mj::Value& st, const std::string& kind, const std::string& what,
@@ -249,6 +273,11 @@ inline bool apply_event(mj::Value& st, const std::string& kind, const std::strin
                 if (nums.empty()) continue;
                 int64_t cur = nums[0];
                 if (cur < 0 || cur > 100000) continue;
+                const bool measured_cap = maaend_sanity_readout(name) && nums.size() == 2 &&
+                    is_sanity_fraction(t) && cur <= nums[1] && nums[1] > 0 && nums[1] <= 100000 &&
+                    std::all_of(texts.begin(), texts.end(), [&](const std::string& other) {
+                        return other == t || extract_numbers(other).empty();
+                    });
                 int64_t maxs = nums.size() >= 2 && nums[1] > 0 ? nums[1] : 0;
                 if (maxs <= 0) {
                     maxs = st.get_int("sanity_max", 0);
@@ -261,6 +290,7 @@ inline bool apply_event(mj::Value& st, const std::string& kind, const std::strin
                 st.set("sanity_max", maxs);
                 st.set("sanity_ts", now_ts);
                 st.set("sanity_source", std::string("maaend:") + name);
+                st.set("sanity_cap_measured", measured_cap);
                 changed = true;
                 break;
             }

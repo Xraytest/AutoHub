@@ -211,7 +211,7 @@ int main() {
 
     // 9. Hub unified schedule CRUD
     {
-        hub::Hub h(mj::Value::object());
+        hub::Hub h(mj::Value::object(), true, false);
         mj::Value s = mj::Value::object();
         s.set("id", mj::Value("__test_sched_1"));
         s.set("exec_id", mj::Value("__test_exec_1"));
@@ -494,6 +494,17 @@ int main() {
         assert(apply_event(st, "maaend", "Node.Recognition.Succeeded", e2, 3000.0));
         assert(st.get_int("sanity_current", -1) == 360);
         assert(st.get_int("sanity_max", -1) == 360);
+        assert(st.get_bool("sanity_cap_measured", false));
+        auto single_read = e2;
+        single_read["reco_details"]["detail"].set("text", "359");
+        auto single_state = st;
+        assert(apply_event(single_state, "maaend", "Node.Recognition.Succeeded", single_read, 3010.0));
+        assert(single_state.get_int("sanity_max", -1) == 360);
+        assert(!single_state.get_bool("sanity_cap_measured", true));
+        auto ambiguous = e2;
+        ambiguous["reco_details"]["other"]["text"] = "359/360";
+        assert(apply_event(single_state, "maaend", "Node.Recognition.Succeeded", ambiguous, 3020.0));
+        assert(!single_state.get_bool("sanity_cap_measured", true));
         // MapMind 图标节点上的无关数字不得改写理智
         mj::Value em = mj::Value::object();
         em.set("name", std::string("SharedZiplineDeleteDismissNoMapMind"));
@@ -528,7 +539,7 @@ int main() {
 
     // 10d. Hub 智能代理计划：禁用手动触发、基线初始化、展示评估字段
     {
-        hub::Hub h(mj::Value::object());
+        hub::Hub h(mj::Value::object(), true, false);
         mj::Value s = mj::Value::object();
         s.set("id", std::string("__test_smart_1"));
         s.set("exec_id", std::string("__test_exec_smart"));
@@ -556,18 +567,52 @@ int main() {
         assert(ss["executors"].has("__test_exec_smart"));
         assert(ss["executors"]["__test_exec_smart"].get_str("last_daily_game_day", "").size() == 10);
         mj::Value disp = h.schedules_display_snapshot();
-        bool disp_ok = false;
+        mj::Value edited;
         for (const auto& e : disp["entries"].items()) {
             if (e.get_str("id", "") != "__test_smart_1") continue;
-            disp_ok = true;
+            assert(e.has("sanity_preview"));
             assert(e.has("smart_due"));
             assert(e.has("smart_next_reason"));
             assert(e.has("smart_summary"));
             assert(e.get_bool("smart_tasks_empty", false));
+            edited = e;
         }
-        assert(disp_ok);
-        mj::Value ev = h.evaluate_smart_entry(snap["entries"].items()[0]);
+        assert(edited.is_object());
+        mj::Value ev = h.evaluate_smart_entry(s);
         assert(ev.get_str("kind", "") == "maa");
+        edited.set("config", "Batch edit");
+        edited.set("last_smart_reason", "saved run history");
+        edited.set("smart_extension", "keep unknown config");
+        const auto path = util::data_sub("state") + "\\schedules.json";
+        auto check_saved = [&] {
+            std::string content;
+            mj::Value saved;
+            assert(util::read_file(path, content) && mj::try_parse(content, saved));
+            bool clean = false;
+            for (const auto& e : saved["entries"].items()) {
+                if (e.get_str("id", "") != "__test_smart_1") continue;
+                assert(!e.has("sanity_preview") && !e.has("smart_due") && !e.has("smart_summary"));
+                assert(e.get_str("config", "") == "Batch edit");
+                assert(e.get_str("last_smart_reason", "") == "saved run history");
+                assert(e.get_str("smart_extension", "") == "keep unknown config");
+                clean = true;
+            }
+            assert(clean);
+        };
+        assert(h.upsert_schedule(edited));
+        check_saved();
+        auto dirty = h.schedules_snapshot();
+        for (auto& e : dirty["entries"].items()) {
+            if (e.get_str("id", "") != "__test_smart_1") continue;
+            e.set("sanity_preview", edited["sanity_preview"]);
+            e.set("smart_due", edited["smart_due"]);
+            e.set("smart_summary", edited["smart_summary"]);
+        }
+        assert(util::write_file(path, mj::Value::dump_pretty(dirty)));
+        {
+            hub::Hub restored(mj::Value::object(), true, false);
+            check_saved();
+        }
         assert(h.remove_schedule("__test_smart_1"));
     }
 

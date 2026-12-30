@@ -628,19 +628,23 @@ inline void check_data_dir(const std::wstring& path, bool allow_missing = false)
     fail_data_dir(path);
 }
 
+inline std::string registered_data_path(const std::string& base) {
+    const auto root = base + "\\AutoHubData";
+    const auto legacy = base + "\\MaaHubData";
+    auto registered = [](const std::string& dir) {
+        for (auto name : {"executors.json", "emulators.json", "schedules.json", "cores.json"})
+            if (file_exists(dir + "\\state\\" + name)) return true;
+        return false;
+    };
+    return !registered(root) && registered(legacy) ? legacy : root;
+}
+
 inline std::string data_dir() {
     static const std::string dir = [] {
         const std::string base = exe_dir();
         if (base.empty()) fail_data_dir(L"<executable directory unavailable>");
-        std::string root = base + "\\AutoHubData";
         // A settings-only first launch must not mask an existing installation.
-        const auto legacy = base + "\\MaaHubData";
-        auto registered = [](const std::string& dir) {
-            for (auto name : {"executors.json", "emulators.json", "schedules.json", "cores.json"})
-                if (file_exists(dir + "\\state\\" + name)) return true;
-            return false;
-        };
-        if (!registered(root) && registered(legacy)) root = legacy;
+        const auto root = registered_data_path(base);
         const auto wbase = utf8_to_wide(base);
         const auto wroot = utf8_to_wide(root);
         CreateDirectoryW(wroot.c_str(), nullptr);
