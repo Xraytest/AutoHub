@@ -825,6 +825,7 @@ private:
             for (auto& p : params) t["params"].push(std::move(p));
             v.push_back(std::move(t));
         };
+        add("Start", "System", 4, "启动游戏", {});
         add("Dungeon", "Daily", 1, "每日副本", {
             mk_param("dungeon", "string", mj::Value("Calyx_Golden_Treasures_Jarilo_VI"), "副本关卡名"),
             mk_param("team", "number", mj::Value((int64_t)1), "使用编队"),
@@ -843,12 +844,12 @@ private:
             mk_param("duration", "number", mj::Value((int64_t)20), "委托时长（小时）"),
             mk_param("event", "bool", mj::Value(true), "活动委托"),
         });
-        add("DataUpdate", "Daily", 1, "仪表盘更新", {});
         add("Freebies", "Daily", 1, "白嫖奖励", {
             mk_param("support_reward", "bool", mj::Value(true), "支援奖励"),
             mk_param("mail_reward", "bool", mj::Value(true), "邮件奖励"),
             mk_param("redemption_code", "bool", mj::Value(true), "兑换码"),
         });
+        add("DataUpdate", "Daily", 1, "仪表盘更新", {});
         add("Weekly", "Weekly", 2, "历战余响", {
             mk_param("weekly", "string", mj::Value("Echo_of_War_The_Comedy_of_Doom"), "周本关卡名"),
             mk_param("team", "number", mj::Value((int64_t)1), "使用编队"),
@@ -861,13 +862,12 @@ private:
             mk_param("weekly_farming", "bool", mj::Value(false), "每周积分 farming"),
             mk_param("team", "string", mj::Value(""), "使用编队"),
         });
-        add("Daemon", "Tool", 3, "剧情连点器", {});
         add("PlannerScan", "Tool", 3, "角色养成规划", {
             mk_param("result_add", "bool", mj::Value(false), "把扫描结果加入规划"),
         });
-        add("Start", "System", 4, "启动游戏", {});
-        add("Stop", "System", 4, "关闭游戏", {});
+        add("Daemon", "Tool", 3, "剧情连点器", {});
         add("Restart", "System", 4, "重启游戏", {});
+        add("Stop", "System", 4, "关闭游戏", {});
         return v;
     }
     static mj::Value build_groups() {

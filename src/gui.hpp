@@ -1049,12 +1049,15 @@ public:
     // 官方 hc:NumericUpDown：一个圆角框，右端上下箭头在框内（不是 -/+ 两个按钮）。
     // 标签为空时文本顶满左边界，窄格（面板右列 ~110px）也能正常显示。
     void number_input(const char* id, RECT r, const std::wstring& label,
-                      int& value, int step = 1, int min_v = 0, int max_v = 9999) {
+                      int& value, int step = 1, int min_v = 0, int max_v = 9999,
+                      bool enabled = true) {
+        enabled = enabled && !control_disabled(id);
         int lw = 0;
         if (!label.empty()) {
             lw = text_size(label, font).cx + 8;
             if (lw > 150) lw = 150;
-            text(r.left, r.top + (r.bottom - r.top - 17) / 2, label, theme.text, font);
+            text(r.left, r.top + (r.bottom - r.top - 17) / 2, label,
+                 enabled ? theme.text : theme.disabled_text, font);
         }
         const int spin = 16;
         bool narrow = (r.right - r.left) < 60;
@@ -1063,27 +1066,29 @@ public:
         // 字符串，于是 "999" 想改成 "1" 只能往后追加（9991→夹到上限）；退格删空时
         // stoi 抛异常又把旧 value 保留回去——数值输入框实际上改不动。
         std::string& edit = num_edit_[id];
-        if (focus_ != id) edit = std::to_string(value);   // 未聚焦 = 始终以真实值为准
-        text_input(id, box, edit, nullptr, lw == 0 ? 1 : 0);
-        int raw = value;
-        bool parsed = false;
-        if (!edit.empty()) {
-            try { raw = std::stoi(edit); parsed = true; } catch (...) {}
+        if (!enabled || focus_ != id) edit = std::to_string(value);   // 未聚焦 = 始终以真实值为准
+        text_input(id, box, edit, nullptr, lw == 0 ? 1 : 0, false, true, 4, enabled);
+        if (enabled) {
+            int raw = value;
+            bool parsed = false;
+            if (!edit.empty()) {
+                try { raw = std::stoi(edit); parsed = true; } catch (...) {}
+            }
+            int nv = raw;
+            if (nv < min_v) nv = min_v;
+            if (nv > max_v) nv = max_v;
+            // 超范围夹取后立刻回填显示，避免"显示的数和生效的数"脱节
+            if (parsed && nv != raw) edit = std::to_string(nv);
+            value = nv;
         }
-        int nv = raw;
-        if (nv < min_v) nv = min_v;
-        if (nv > max_v) nv = max_v;
-        // 超范围夹取后立刻回填显示，避免"显示的数和生效的数"脱节
-        if (parsed && nv != raw) edit = std::to_string(nv);
-        value = nv;
         if (narrow) return;
         int mid = (r.top + r.bottom) / 2;
         RECT up{ r.right - spin, r.top + 1, r.right - 1, mid };
         RECT dn{ r.right - spin, mid, r.right - 1, r.bottom - 1 };
-        bool hup = hovered(up), hdn = hovered(dn);
+        bool hup = enabled && hovered(up), hdn = enabled && hovered(dn);
         // 官方样式：右端只有一个菱形（上下箭头共用轮廓），无分隔线、无 hover 底色
         icon_diamond({ r.right - spin, r.top, r.right - 2, r.bottom },
-                     (hup || hdn) ? theme.primary : theme.dim);
+                     !enabled ? theme.disabled_text : ((hup || hdn) ? theme.primary : theme.dim));
         if (hup && in_.pressed) {
             value = (value + step > max_v) ? max_v : value + step;
             edit = std::to_string(value);   // 箭头改的是真实值，编辑缓冲同步刷新
@@ -1197,7 +1202,9 @@ public:
 
 
     void text_input(const char* id, RECT r, std::string& value, const wchar_t* hint = nullptr,
-                    int align = 0, bool password = false, bool border = true, int right_pad = 4) {
+                    int align = 0, bool password = false, bool border = true, int right_pad = 4,
+                    bool enabled = true) {
+        enabled = enabled && !control_disabled(id);
         auto prev_utf8 = [](const std::string& s, size_t pos) {
             if (pos == 0) return size_t(0);
             --pos;
@@ -1222,7 +1229,7 @@ public:
             edit.scroll = 0;
         }
 
-        bool hov = hovered(r);
+        bool hov = enabled && hovered(r);
         if (hov && in_.pressed) {
             active_ = id;
             focus_ = id;
@@ -1242,7 +1249,8 @@ public:
             edit.dragging = true;
             (void)w;
         }
-        bool focused = focus_ == id;
+        bool focused = enabled && focus_ == id;
+        if (!enabled && focus_ == id) focus_.clear();
         if (focused && in_.pressed && !hov) {
             focus_.clear();
             focused = false;
@@ -1381,7 +1389,10 @@ public:
             value = edit.value;
         }
 
-        if (border) round_rect(r, theme.card_bg, focused ? theme.primary : theme.border, 4);
+        if (border) {
+            round_rect(r, enabled ? theme.card_bg : theme.disabled_bg,
+                       !enabled ? theme.disabled_border : (focused ? theme.primary : theme.border), 4);
+        }
         std::wstring w = widen(edit.value);
         std::wstring disp = password ? std::wstring(w.size(), L'\u2022') : w;
         int ty = r.top + ((r.bottom - r.top) - text_size(L"Ag", font).cy) / 2;
@@ -1414,7 +1425,7 @@ public:
                 int x2 = x + width_to(sel_b);
                 fill({ x1, r.top + 4, x2, r.bottom - 4 }, theme.primary_light);
             }
-            text(x, ty, disp, theme.text, font);
+            text(x, ty, disp, enabled ? theme.text : theme.disabled_text, font);
             if (focused && (GetTickCount() / 530) % 2 == 0) {
                 int cx = (std::min)(x + caret_w + 1, (int)r.right - right_pad - 3);
                 HPEN p = CreatePen(PS_SOLID, 1, theme.text);

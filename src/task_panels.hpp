@@ -319,8 +319,13 @@ inline int lookup_client_idx(const PanelCtx& c) {
     return 0;
 }
 
+inline std::string pc_task_base_name(const std::string& key) {
+    size_t pos = key.find('#');
+    return pos == std::string::npos ? key : key.substr(0, pos);
+}
+
 inline bool task_has_advanced(const std::string& task) {
-    return task == "Fight" || task == "Depot" || task == "DepotMaintain";
+    return pc_task_base_name(task) == "Fight";
 }
 
 inline int pc_select(PanelCtx& c, const std::string& key,
@@ -410,10 +415,13 @@ inline bool panel_src(PanelCtx& c, const std::vector<mj::Value>* specs) {
     const int lbl_w = (std::max)(72, total_w - ctrl_w - gap);
     std::string cur_group;
     bool first_group = true;
+    int rendered_fields = 0;
 
     for (auto& p : *specs) {
         const std::string key = p.get_str("name", "");
-        if (key.empty()) continue;
+        // 左侧队列勾选已控制任务启停，避免在右侧重复展示「启用该功能」开关。
+        if (key.empty() || key == "scheduler_enable") continue;
+        ++rendered_fields;
         const std::string group = p.get_str("group", "");
         if (group != cur_group) {
             cur_group = group;
@@ -548,6 +556,11 @@ inline bool panel_src(PanelCtx& c, const std::vector<mj::Value>* specs) {
         c.y = (std::max)(row_bottom, ly) + 8;
         c.note_bottom(row_bottom);
     }
+    if (rendered_fields == 0) {
+        c.g.tip_line(c.x, c.y, c.right, L"\u7531\u5de6\u4fa7\u961f\u5217\u52fe\u9009\u63a7\u5236\u542f\u7528\uff0c\u65e0\u9700\u989d\u5916\u53c2\u6570");
+        c.note_bottom(c.y + 16);
+        c.y += 20;
+    }
     return true;
 }
 
@@ -580,7 +593,7 @@ inline bool panel_startup(PanelCtx& c) {
     }
     c.y += 4;
 
-    pc_group_title(c, L"\u8fde\u63a5");
+    pc_group_title(c, L"\u8fde\u63a5\uff08\u7559\u7a7a\u6cbf\u7528\u6267\u884c\u5668\u914d\u7f6e\uff09");
     c.y += 16;
     pc_check(c, "auto_detect", L"\u81ea\u52a8\u68c0\u6d4b\u8fde\u63a5");
     pc_check(c, "always_auto_detect", L"\u6bcf\u6b21\u91cd\u65b0\u68c0\u6d4b");
@@ -599,17 +612,13 @@ inline bool panel_startup(PanelCtx& c) {
         pc_number(c, "emulator_wait_sec", L"\u542f\u52a8\u7b49\u5f85\u79d2", 90, 10, 10, 300);
     }
     c.y += 4;
-    pc_group_title(c, L"\u6a21\u62df\u5668\u589e\u5f3a");
-    c.y += 16;
-    pc_check(c, "mumu_extras", L"\u542f\u7528 MuMu \u622a\u56fe\u589e\u5f3a");
-    pc_check(c, "mumu_bridge", L"MuMu \u7f51\u7edc\u6865\u63a5\u6a21\u5f0f");
-    pc_check(c, "ld_extras", L"\u542f\u7528 LD \u622a\u56fe\u589e\u5f3a");
-    pc_check(c, "ld_manual_index", L"\u624b\u52a8\u586b\u5199 \u300c\u5b9e\u4f8b\u7f16\u53f7\u300d");
-    c.y += 4;
     pc_group_title(c, L"\u622a\u56fe\u4e0e\u8f93\u5165");
     c.y += 16;
     pc_radio(c, "screencap_method", { L"\u9ed8\u8ba4", L"\u540e\u53f0", L"\u76f4\u8fde" }, 0);
     pc_radio(c, "touch_mode", { L"\u9ed8\u8ba4", L"MuMu", L"\u5176\u4ed6" }, 0);
+    c.g.tip_line(c.x, c.y, c.right, L"MuMu/LD \u622a\u56fe\u589e\u5f3a\u9879\u6682\u672a\u63a5\u5165\u6838\u5fc3");
+    c.note_bottom(c.y + 16);
+    c.y += 20;
     return true;
 }
 
@@ -626,17 +635,16 @@ inline bool panel_fight(PanelCtx& c) {
     const int LC = 100;
     auto cell_l = [&]() { return RECT{ c.x + M, c.y + M, c.x + LC, c.y + RH - M }; };
     auto cell_r = [&]() { return RECT{ c.x + LC + M, c.y + M, c.right - M, c.y + RH - M }; };
-    // 官方左列标签：controls:TextBlock 居中，格右端再压一个 TooltipBlock「?」
+    // 左列标签居中绘制（移除无悬浮交互的装饰性「?」，避免挤占窄列）
     auto label_cell = [&](const std::wstring& s) {
         int w = c.g.text_size(s, c.g.font).cx;
         c.g.text(c.x + (LC - w) / 2, c.y + (RH - c.g.text_size(L"Ag", c.g.font).cy) / 2, s,
                  c.g.theme.text, c.g.font);
-        c.g.icon_tip({ c.x + LC - 18, c.y + 4, c.x + LC - 6, c.y + 16 }, c.g.theme.faint);
     };
     // 官方 hc:NumericUpDown：Width=70、Margin=6、HorizontalAlignment=Left —— 不撑满右列
-    auto num_box = [&](const std::string& key, int& v, int lo, int hi, int top) {
+    auto num_box = [&](const std::string& key, int& v, int lo, int hi, int top, bool enabled = true) {
         c.g.number_input((c.exec_id + ":" + c.task + ":" + key).c_str(),
-                         { c.x + LC + M, top, c.x + LC + M + 70, top + 30 }, L"", v, 1, lo, hi);
+                         { c.x + LC + M, top, c.x + LC + M + 70, top + 30 }, L"", v, 1, lo, hi, enabled);
         c.note_bottom(top + 30);
     };
     auto cb_num = [&](const std::string& key, const std::wstring& label,
@@ -647,12 +655,13 @@ inline bool panel_fight(PanelCtx& c) {
         bool chg = c.g.checkbox3((c.exec_id + ":" + c.task + ":" + key).c_str(), cell_l(), label, st, &lines);
         c.set_bool(key, st == CheckState::On, chg);
         c.set_once(key, st == CheckState::Once, chg);
+        bool active = (st == CheckState::On || st == CheckState::Once);
         int before = c.get_int(nkey, def);
         int nv = before;
         if (nv < lo) nv = def;          // 历史脏值（旧的「-1=无限」）显示官方默认，仅改动时回写
         int disp_before = nv;
-        num_box(nkey, nv, lo, hi, c.y + M);
-        if (nv != disp_before) c.set_int(nkey, nv);
+        num_box(nkey, nv, lo, hi, c.y + M, active);
+        if (active && nv != disp_before) c.set_int(nkey, nv);
         c.note_bottom(c.y + RH - M + (lines > 1 ? 16 : 0));
         c.y += RH + (lines > 1 ? 16 : 0);
     };
@@ -674,7 +683,6 @@ inline bool panel_fight(PanelCtx& c) {
                                          L"指定材料", mat_st);
             c.set_bool("assigned_material", mat_st == CheckState::On, mat_chg);
             c.set_once("assigned_material", mat_st == CheckState::Once, mat_chg);
-            c.g.icon_tip({ c.x + LC - 18, c.y + 4, c.x + LC - 6, c.y + 16 }, c.g.theme.faint);
             static const char* kMats[] = {
                 "固源岩", "固源岩组", "提纯源岩", "糖组", "聚酸酯组", "异铁组",
                 "酮凝集组", "全新装置", "扭转醇", "轻锰矿", "研磨石", "RMA70-12",
@@ -943,22 +951,19 @@ inline bool panel_infrast(PanelCtx& c) {
         pc_file(c, "custom_infrast_file", L"\u6392\u73ed\u6587\u4ef6",
                 L"\u7559\u7a7a\u4f7f\u7528\u5185\u7f6e\u914d\u7f6e");
         pc_number(c, "plan_index", L"\u6392\u73ed\u65b9\u6848\u7d22\u5f15", 0, 1, 0, 15);
-    } else {
-        pc_combo(c, "builtin_plan", L"\u5185\u7f6e\u914d\u7f6e",
-                 { L"\u9ed8\u8ba4\u65b9\u6848",
-                   L"153 \u4e00\u5929 3 \u6362",
-                   L"243 \u4e00\u5929 3 \u6362",
-                   L"333 \u4e00\u5929 3 \u6362" }, 0);
     }
     c.y += 4;
 
     pc_group_title(c, L"\u65e0\u4eba\u673a");
     c.y += 16;
     pc_combo(c, "drones_idx", L"\u65e0\u4eba\u673a\u7528\u9014",
-             { L"\u4e0d\u4f7f\u7528", L"\u8d38\u6613\u7ad9",
-               L"\u5236\u9020\u7ad9", L"\u53d1\u7535\u7ad9",
-               L"\u529e\u516c\u5ba4", L"\u52a0\u5de5\u7ad9",
-               L"\u4f1a\u5ba2\u5ba4" }, 0);
+             { L"\u4e0d\u4f7f\u7528",
+               L"\u8d38\u6613\u7ad9 - \u9f99\u95e8\u5e01",
+               L"\u8d38\u6613\u7ad9 - \u5408\u6210\u7389",
+               L"\u5236\u9020\u7ad9 - \u4f5c\u6218\u8bb0\u5f55",
+               L"\u5236\u9020\u7ad9 - \u82af\u7247\u7ec4",
+               L"\u5236\u9020\u7ad9 - \u8d64\u91d1",
+               L"\u5236\u9020\u7ad9 - \u6e90\u77f3\u788e\u7247" }, 0);
     pc_number(c, "dorm_threshold", L"\u5bbf\u820d\u5fc3\u60c5\u9608\u503c", 30, 5, 0, 100);
     c.y += 6;
 
@@ -1074,38 +1079,10 @@ inline bool panel_recruit(PanelCtx& c) {
     c.y += 6;
     pc_group_title(c, L"自动确认星级");
     c.y += 16;
-    // 官方：CheckBox + 两个 NumericUpDown(Width=55) 同行
-    {
-        // 两个数字框按官方收窄到 52px（仍容 3 位数+步进箭头），给「自动确认 N 星」留出整行文字，
-        // 否则标签会被折成两行并压到下一行星级。
-        const int NB = 52;
-        const int GAP = 4;
-        int split = c.right - (NB * 2 + GAP);
-        auto row_star = [&](const std::string& key, const std::wstring& label,
-                            const std::string& k1, const std::string& k2) {
-            bool v = c.get_bool(key);
-            CheckState st = c.get_once(key) ? CheckState::Once
-                                            : (v ? CheckState::On : CheckState::Off);
-            int lines = 1;
-            c.g.checkbox3((c.exec_id + ":Recruit:" + key).c_str(),
-                          { c.x, c.y, split - 2, c.y + 22 }, label, st, &lines);
-            c.set_bool(key, st == CheckState::On);
-            c.set_once(key, st == CheckState::Once);
-            int a = c.get_int(k1, 0), b = c.get_int(k2, 0);
-            c.g.number_input((c.exec_id + ":Recruit:" + k1).c_str(),
-                             { split, c.y - 2, split + NB, c.y + 24 }, L"", a, 1, 0, 999);
-            c.g.number_input((c.exec_id + ":Recruit:" + k2).c_str(),
-                             { split + NB + GAP, c.y - 2, c.right, c.y + 24 }, L"", b, 1, 0, 999);
-            c.set_int(k1, a);
-            c.set_int(k2, b);
-            c.note_bottom(c.y + 24 + (lines > 1 ? 16 : 0));
-            c.y += 28 + (lines > 1 ? 16 : 0);
-        };
-        row_star("confirm_3", L"自动确认 3 星", "star3_a", "star3_b");
-        row_star("confirm_4", L"自动确认 4 星", "star4_a", "star4_b");
-        row_star("confirm_5", L"自动确认 5 星", "star5_a", "star5_b");
-        row_star("confirm_6", L"自动确认 6 星", "star6_a", "star6_b");
-    }
+    pc_check(c, "confirm_3", L"自动确认 3 星");
+    pc_check(c, "confirm_4", L"自动确认 4 星");
+    pc_check(c, "confirm_5", L"自动确认 5 星");
+    pc_check(c, "confirm_6", L"自动确认 6 星");
     pc_check(c, "auto_expedite", L"自动使用加急许可");
     c.y += 4;
 
@@ -1115,7 +1092,7 @@ inline bool panel_recruit(PanelCtx& c) {
     c.g.text(c.x, c.y + 4, L"公招多选 Tag 的策略", c.g.theme.dim, c.g.font_small);
     c.note_bottom(c.y + 16);
     c.y += 22;
-    pc_radio(c, "select_strategy", { L"策略 1", L"策略 2", L"策略 3" }, 0);
+    pc_radio(c, "select_strategy", { L"策略 1（高星优先）", L"策略 2（含 1 星）", L"策略 3（平衡）" }, 0);
     // 官方 CheckBox「3 星 Tag 时的 Tag 倾向」
     pc_check(c, "tag_preference_3star", L"3 星 Tag 时的 Tag 倾向");
     pc_text(c, "select_tags", L"点击的 Tag 等级", L"如 5;4;3");
@@ -1278,7 +1255,9 @@ inline bool panel_end_daily(PanelCtx& c) {
     pc_check(c, "DailyTaskUpgradeWeapon", L"\u5347\u7ea7\u6b66\u5668");
     pc_check(c, "DailyTaskAssemble", L"\u5236\u9020\u88c5\u5907");
     pc_check(c, "DailyTaskLevelUpOperator", L"\u5e72\u5458\u5347\u7ea7");
-    pc_number(c, "LevelUpOperatorMaxLevelThreshold", L"\u7b49\u7ea7\u8bbe\u7f6e", 0, 1, 0, 90);
+    if (c.get_bool("DailyTaskLevelUpOperator")) {
+        pc_number(c, "LevelUpOperatorMaxLevelThreshold", L"\u7b49\u7ea7\u4e0a\u9650", 0, 1, 0, 90);
+    }
     pc_check(c, "DailyTaskCreation", L"\u7b80\u6613\u5236\u4f5c");
     return true;
 }
@@ -1288,18 +1267,30 @@ inline bool panel_end_collect(PanelCtx& c) {
     pc_group_title(c, L"\u91c7\u96c6\u533a\u57df");
     c.y += 16;
     pc_check(c, "AutoCollectValleyIV", L"\u56db\u53f7\u8c37\u5730");
-    pc_check(c, "AutoCollectValleyIVRareRoutes", L"\u7a00\u6709\u91c7\u96c6\u7269");
-    pc_check(c, "AutoCollectValleyIVCommonRoutes", L"\u4e00\u822c\u91c7\u96c6\u7269");
+    if (c.get_bool("AutoCollectValleyIV")) {
+        int saved_x = c.x;
+        c.x += 16;
+        pc_check(c, "AutoCollectValleyIVRareRoutes", L"\u2514 \u7a00\u6709\u91c7\u96c6\u7269");
+        pc_check(c, "AutoCollectValleyIVCommonRoutes", L"\u2514 \u4e00\u822c\u91c7\u96c6\u7269");
+        c.x = saved_x;
+    }
     pc_check(c, "AutoCollectWuling", L"\u6b66\u9675");
-    pc_check(c, "AutoCollectWulingRareRoutes", L"\u7a00\u6709\u91c7\u96c6\u7269");
-    pc_check(c, "AutoCollectWulingCommonRoutes", L"\u4e00\u822c\u91c7\u96c6\u7269");
+    if (c.get_bool("AutoCollectWuling")) {
+        int saved_x = c.x;
+        c.x += 16;
+        pc_check(c, "AutoCollectWulingRareRoutes", L"\u2514 \u7a00\u6709\u91c7\u96c6\u7269");
+        pc_check(c, "AutoCollectWulingCommonRoutes", L"\u2514 \u4e00\u822c\u91c7\u96c6\u7269");
+        c.x = saved_x;
+    }
     c.y += 6;
     pc_group_title(c, L"\u6a21\u5f0f");
     c.y += 16;
     pc_radio_choice(c, "AutoCollectMode",
                     { L"\u6309\u52fe\u9009\u91c7\u96c6\u7269\u91c7\u96c6", L"\u6309\u76ee\u6807\u5e93\u5b58\u91c7\u96c6" },
                     { "Always", "TargetInventory" }, 0);
-    pc_number(c, "AutoCollectTargetInventory", L"\u76ee\u6807\u5e93\u5b58", 0, 1, 0, 99999);
+    if (c.get_str("AutoCollectMode", "Always") == "TargetInventory") {
+        pc_number(c, "AutoCollectTargetInventory", L"\u76ee\u6807\u5e93\u5b58", 0, 1, 0, 99999);
+    }
     pc_check(c, "AutoCollectStashBackpackSubTask", L"\u4efb\u52a1\u524d\u540e\u5b58\u653e\u80cc\u5305");
     return true;
 }
@@ -1333,9 +1324,11 @@ inline bool panel_end_protocol(PanelCtx& c) {
 inline bool panel_end_gift(PanelCtx& c) {
     pc_group_title(c, L"\u8d60\u9001");
     c.y += 16;
-    pc_text(c, "SelectOperator", L"\u8d60\u9001\u5e72\u5458", L"\u5e72\u5458\u540d\u79f0");
-    pc_number(c, "GiftCount", L"\u8d60\u9001\u6570\u91cf", 1, 1, 1, 999);
     pc_check(c, "OnlyReceiveGift", L"\u53ea\u6536\u793c\u7269");
+    if (!c.get_bool("OnlyReceiveGift")) {
+        pc_text(c, "SelectOperator", L"\u8d60\u9001\u5e72\u5458", L"\u5e72\u5458\u540d\u79f0");
+        pc_number(c, "GiftCount", L"\u8d60\u9001\u6570\u91cf", 1, 1, 1, 999);
+    }
     pc_check(c, "AcceptAllGifts", L"\u63a5\u53d7\u5168\u90e8\u793c\u7269");
     return true;
 }
@@ -1347,10 +1340,12 @@ inline bool panel_end_friends(PanelCtx& c) {
     pc_check(c, "VisitFriendsRemark", L"\u4f18\u5148\u62dc\u8bbf\u5e26\u5907\u6ce8\u7684\u597d\u53cb");
     pc_check(c, "VisitFriendsPriorityRemarkEnable",
              L"\u4f18\u5148\u62dc\u8bbf\u6307\u5b9a\u597d\u53cb\uff08\u4f18\u5148\u7ea7\u66f4\u9ad8\uff09");
-    pc_text(c, "VisitFriendsPriorityRemark", L"\u4f18\u5148\u62dc\u8bbf\u7684\u597d\u53cb",
-            L"\u591a\u4e2a\u7528\u5206\u53f7\u5206\u9694");
-    pc_check(c, "VisitFriendsPrioritySearchEnable",
-             L"\u901a\u8fc7\u641c\u7d22\u6846\u5b9a\u4f4d\u4f18\u5148\u597d\u53cb");
+    if (c.get_bool("VisitFriendsPriorityRemarkEnable")) {
+        pc_text(c, "VisitFriendsPriorityRemark", L"\u4f18\u5148\u62dc\u8bbf\u7684\u597d\u53cb",
+                L"\u591a\u4e2a\u7528\u5206\u53f7\u5206\u9694");
+        pc_check(c, "VisitFriendsPrioritySearchEnable",
+                 L"\u901a\u8fc7\u641c\u7d22\u6846\u5b9a\u4f4d\u4f18\u5148\u597d\u53cb");
+    }
     return true;
 }
 
@@ -1385,66 +1380,24 @@ inline bool panel_switch_theme(PanelCtx& c) {
 }
 
 inline bool panel_depot(PanelCtx& c) {
-    if (c.advanced) {
-        pc_group_title(c, L"\u4efb\u52a1\u884c\u4e3a");
-        c.y += 16;
-        pc_check(c, "update_before_start", L"\u4efb\u52a1\u5f00\u59cb\u524d\u66f4\u65b0\u5e93\u5b58\u6570\u636e");
-        pc_check(c, "skip_during_activity", L"\u6d3b\u52a8\u6719\u95f4\u8df3\u8fc7");
-        pc_check(c, "skip_during_resource_collection",
-                 L"\u8d44\u6e90\u91c7\u96c6\u9650\u65f6\u5168\u5929\u5f00\u653e\u6719\u95f4\u8df3\u8fc7");
-        pc_check(c, "only_first_insufficient_plan", L"\u4ec5\u6265\u884c\u7b2c\u4e00\u4e2a\u5e93\u5b58\u4e0d\u8db3\u7684\u8ba1\u5212");
-        pc_check(c, "sort_by_progress", L"\u6309\u5e93\u5b58\u8fbe\u6210\u7387\u6392\u5e8f\u6265\u884c");
-        pc_check(c, "count_dual_chip_as_chip_pack", L"\u82af\u7247\u7ec4\u8ba1\u5165\u53cc\u82af\u7247\u6298\u7b97");
-        pc_check(c, "use_48h_expire_medicine", L"\u4f7f\u7528 48 \u5c0f\u65f6\u5185\u8fc7\u671f\u7684\u7406\u667a\u8362");
-        return true;
-    }
-    // 官方 DepotMaintainTaskUserControl：14 个控件
-    pc_group_title(c, L"\u4efb\u52a1\u884c\u4e3a");
+    pc_group_title(c, L"\u4ed3\u5e93\u8bc6\u522b");
     c.y += 16;
-    pc_check(c, "update_before_start", L"\u4efb\u52a1\u5f00\u59cb\u524d\u66f4\u65b0\u5e93\u5b58\u6570\u636e");
-    pc_check(c, "skip_during_activity", L"\u6d3b\u52a8\u671f\u95f4\u8df3\u8fc7");
-    pc_check(c, "skip_during_resource_collection",
-             L"\u8d44\u6e90\u6536\u96c6\u9650\u65f6\u5168\u5929\u5f00\u653e\u671f\u95f4\u8df3\u8fc7");
-    pc_check(c, "only_first_insufficient_plan", L"\u4ec5\u6267\u884c\u7b2c\u4e00\u4e2a\u5e93\u5b58\u4e0d\u8db3\u7684\u8ba1\u5212");
-    pc_check(c, "sort_by_progress", L"\u6309\u5e93\u5b58\u8fbe\u6210\u7387\u6392\u5e8f\u6267\u884c");
-    pc_check(c, "count_dual_chip_as_chip_pack", L"\u82af\u7247\u7ec4\u8ba1\u5165\u53cc\u82af\u7247\u6298\u7b97");
-    c.y += 4;
-
-    pc_group_title(c, L"\u5173\u5361");
-    c.y += 16;
-    pc_text(c, "stage", L"\u5173\u5361", L"\u7559\u7a7a\u4e3a \u5f53\u524d/\u4e0a\u6b21");
-    pc_check(c, "use_custom_stage", L"\u624b\u52a8\u8f93\u5165\u5173\u5361\u540d");
-    pc_check(c, "auto_series", L"AUTO \u4ee3\u7406\u500d\u7387");
-    c.y += 4;
-
-    pc_group_title(c, L"\u5236\u5242\u4e0e\u7269\u6599");
-    c.y += 16;
-    pc_check(c, "use_medicine", L"\u542f\u7528 \u300c\u4f7f\u7528\u836f\u5242\u300d",
-             L"\u8be5\u9009\u9879\u53f3\u952e\u9009\u4e2d\u65f6\u4ec5\u751f\u6548\u4e00\u6b21");
-    pc_check(c, "use_stone", L"\u542f\u7528 \u300c\u4f7f\u7528\u6e90\u77f3\u300d",
-             L"\u8be5\u9009\u9879\u4ec5\u751f\u6548\u4e00\u6b21");
-    pc_check(c, "use_48h_expire_medicine", L"\u4f7f\u7528 48 \u5c0f\u65f6\u5185\u8fc7\u671f\u7684\u7406\u667a\u836f");
+    c.g.tip_line(c.x, c.y, c.right,
+                 L"\u76f4\u63a5\u626b\u63cf\u5f53\u524d\u4ed3\u5e93\u7269\u54c1\u5e76\u5bfc\u51fa\u6570\u636e\uff0c\u65e0\u9700\u989d\u5916\u53c2\u6570\u3002");
+    c.note_bottom(c.y + 18);
+    c.y += 22;
     return true;
 }
 
 
 // ---- OperBox：干员识别 ----
 inline bool panel_operbox(PanelCtx& c) {
-    pc_group_title(c, L"\u8bc6\u522b\u8303\u56f4");
+    pc_group_title(c, L"\u5e72\u5458\u8bc6\u522b");
     c.y += 16;
-    pc_check(c, "update_all", L"\u5168\u91cf\u8bc6\u522b");
-    pc_check(c, "update_elite", L"\u7cbe\u82f1\u5316");
-    pc_check(c, "update_level", L"\u5e72\u5458\u7b49\u7ea7");
-    pc_check(c, "update_skill", L"\u6280\u80fd\u7b49\u7ea7");
-    pc_check(c, "update_module", L"\u6a21\u7ec4");
-    pc_check(c, "update_potential", L"\u6f5c\u80fd");
-    c.y += 4;
-    pc_group_title(c, L"\u517b\u6210\u76ee\u6807\uff08\u5bfc\u51fa\u4e0e\u5206\u6790\uff09");
-    c.y += 16;
-    pc_text(c, "target_oper", L"\u76ee\u6807\u5e72\u5458", L"\u591a\u4e2a\u7528\u5206\u53f7\u5206\u9694");
-    pc_number(c, "target_elite", L"\u76ee\u6807\u7cbe\u82f1\u5316", 2, 1, 0, 2);
-    pc_number(c, "target_level", L"\u76ee\u6807\u7b49\u7ea7", 60, 5, 1, 90);
-    pc_number(c, "target_skill", L"\u76ee\u6807\u6280\u80fd\u7b49\u7ea7", 7, 1, 1, 10);
+    c.g.tip_line(c.x, c.y, c.right,
+                 L"\u76f4\u63a5\u626b\u63cf\u5f53\u524d\u5e72\u5458\u5217\u8868\u5e76\u5bfc\u51fa\u6570\u636e\uff0c\u65e0\u9700\u989d\u5916\u53c2\u6570\u3002");
+    c.note_bottom(c.y + 18);
+    c.y += 22;
     return true;
 }
 
@@ -1495,7 +1448,8 @@ inline bool panel_copilot(PanelCtx& c) {
     pc_check(c, "ignore_requirements", L"\u5ffd\u7565\u5e72\u5458\u7ec3\u5ea6\u8981\u6c42");
     pc_check(c, "use_sanity_potion", L"\u81ea\u52a8\u4f7f\u7528\u7406\u667a\u836f");
     pc_combo(c, "support_unit_usage", L"\u52a9\u6218\u7b56\u7565",
-             { L"\u4e0d\u4f7f\u7528\u52a9\u6218", L"\u6309\u9700\u4f7f\u7528\u52a9\u6218", L"\u968f\u673a\u9009\u62e9\u52a9\u6218" }, 0);
+             { L"\u4e0d\u4f7f\u7528\u52a9\u6218", L"\u4ec5\u7f3a\u4e00\u8865\u6f0f",
+               L"\u6307\u5b9a\u52a9\u6218", L"\u8865\u6f0f\u5426\u5219\u968f\u673a" }, 0);
     if (c.get_int("support_unit_usage", 0) > 0) {
         pc_text(c, "support_unit_name", L"\u6307\u5b9a\u52a9\u6218", L"\u5e72\u5458\u540d\uff08\u53ef\u9009\uff09");
     }
@@ -1599,9 +1553,12 @@ inline bool panel_generic(PanelCtx& c, const std::vector<mj::Value>* specs) {
                                  c.g.theme.dim, c.g.font_small);
                 c.note_bottom(c.y + 16);
                 c.y += 18;
+                int before_sel = sel;
                 sel = pc_select(c, key, opts, sel);
-                // 回写为选中项的中文名（与 cases 展示一致）
-                c.set_str(key, util::wide_to_utf8(opts[sel]));
+                // 仅在选项变更时回写（与 cases 展示一致）
+                if (sel != before_sel) {
+                    c.set_str(key, util::wide_to_utf8(opts[sel]));
+                }
                 if (!tip.empty()) { c.g.tip_line(c.x + 24, c.y, c.right, tip); c.y += 16; c.note_bottom(c.y); }
             }
         } else if (type == "number") {
@@ -1616,19 +1573,24 @@ inline bool panel_generic(PanelCtx& c, const std::vector<mj::Value>* specs) {
                     cur += e.as_string();
                 }
             }
-            RECT r{ c.x, c.y, c.x + 460, c.y + 26 };
+            pc_label(c, { c.x, c.y, c.right, c.y + 18 }, label);
+            c.y += 20;
+            std::string before = cur;
+            RECT r{ c.x, c.y, c.right, c.y + 26 };
             c.g.text_input((c.exec_id + ":" + c.task + ":" + key).c_str(), r, cur,
                            L"\u591a\u4e2a\u7528\u5206\u53f7\u5206\u9694");
-            mj::Value arr = mj::Value::array();
-            std::string part;
-            for (char ch : cur + ";") {
-                if (ch == ';') {
-                    if (!part.empty()) { arr.push(part); part.clear(); }
-                } else if (ch != ' ') {
-                    part += ch;
+            if (cur != before) {
+                mj::Value arr = mj::Value::array();
+                std::string part;
+                for (char ch : cur + ";") {
+                    if (ch == ';') {
+                        if (!part.empty()) { arr.push(part); part.clear(); }
+                    } else if (ch != ' ') {
+                        part += ch;
+                    }
                 }
+                c.params[key] = arr;
             }
-            c.params[key] = arr;
             c.note_bottom(c.y + 26);
             c.y += 32;
             if (!tip.empty()) { c.g.tip_line(c.x + 24, c.y, c.right, tip); c.y += 16; c.note_bottom(c.y); }
@@ -2019,29 +1981,37 @@ inline bool draw_task_panel(PanelCtx& c, const std::vector<mj::Value>* specs = n
     // 先用官方 default 预填充，保证面板打开即显示默认值
     c.apply_defaults(specs);
     if (c.kind == "src") return panel_src(c, specs);
-    if (c.task == "StartUp") return panel_startup(c);
-    if (c.task == "Fight") return panel_fight(c);
-    if (c.task == "Infrast") return panel_infrast(c);
-    if (c.task == "Recruit") return panel_recruit(c);
-    if (c.task == "Mall") return panel_mall(c);
-    if (c.task == "Award") return panel_award(c);
-    if (c.task == "Roguelike") return panel_roguelike(c);
-    if (c.task == "AccountSwitch") return panel_account_switch(c);
-    if (c.task == "Depot" || c.task == "DepotMaintain") return panel_depot(c);
-    if (c.task == "OperProgress") return panel_oper_progress(c);
-    if (c.task == "UserDataUpdate") return panel_user_data_update(c);
-    if (c.task == "SwitchTheme") return panel_switch_theme(c);
-    if (c.task == "OperBox") return panel_operbox(c);
-    if (c.task == "Reclamation") return panel_reclamation(c);
-    if (c.task == "Copilot") return panel_copilot(c);
-    if (c.task == "Custom") return panel_custom(c);
-    if (c.task == "CloseDown") return panel_closedown(c);
-    if (c.task == "DailyRewards") return panel_end_daily(c);
-    if (c.task == "AutoCollect") return panel_end_collect(c);
-    if (c.task == "AutoEssence") return panel_end_essence(c, specs);
-    if (c.task == "ProtocolSpace") return panel_end_protocol(c);
-    if (c.task == "GiftOperator") return panel_end_gift(c);
-    if (c.task == "VisitFriends") return panel_end_friends(c);
+    const std::string base = pc_task_base_name(c.task);
+    if (base == "StartUp") return panel_startup(c);
+    if (base == "Fight") return panel_fight(c);
+    if (base == "Infrast") return panel_infrast(c);
+    if (base == "Recruit") return panel_recruit(c);
+    if (base == "Mall") return panel_mall(c);
+    if (base == "Award") return panel_award(c);
+    if (base == "Roguelike") return panel_roguelike(c);
+    if (base == "AccountSwitch") return panel_account_switch(c);
+    if (base == "Depot" || base == "DepotMaintain") return panel_depot(c);
+    if (base == "OperProgress") return panel_oper_progress(c);
+    if (base == "UserDataUpdate") return panel_user_data_update(c);
+    if (base == "SwitchTheme") return panel_switch_theme(c);
+    if (base == "OperBox") return panel_operbox(c);
+    if (base == "Reclamation") return panel_reclamation(c);
+    if (base == "Copilot") return panel_copilot(c);
+    if (base == "Custom") return panel_custom(c);
+    if (base == "CloseDown") return panel_closedown(c);
+    if (c.kind == "maaend" && specs) {
+        for (auto& p : *specs) {
+            if (p.has("case_meta") || p.get_bool("root", false)) {
+                return panel_end_essence(c, specs);
+            }
+        }
+    }
+    if (base == "DailyRewards") return panel_end_daily(c);
+    if (base == "AutoCollect") return panel_end_collect(c);
+    if (base == "AutoEssence") return panel_end_essence(c, specs);
+    if (base == "ProtocolSpace") return panel_end_protocol(c);
+    if (base == "GiftOperator") return panel_end_gift(c);
+    if (base == "VisitFriends") return panel_end_friends(c);
     // 未定制任务：按 catalog 类型渲染通用面板（与官方视觉一致）
     return panel_generic(c, specs);
 }

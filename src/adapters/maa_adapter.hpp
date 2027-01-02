@@ -730,29 +730,31 @@ private:
             p("start_game_enabled", "bool", false, mj::Value(true), "是否自动启动客户端（MAA 默认开启）"),
             p("account_name", "string", false, mj::Value(""), "切换账号（登录名片段）"),
         });
-        add("CloseDown", "关闭游戏客户端", {
-            p("client_type", "string", true, mj::Value("Official"), "客户端版本"),
-        });
-        add("Fight", "理智作战（刷关卡/掉落统计）", {
-            p("stage", "string", false, mj::Value(""), "关卡名，空=当前/上次"),
-            p("medicine", "number", false, mj::Value(0), "最大理智药数量"),
-            p("stone", "number", false, mj::Value(0), "最大吃石头数量"),
-            p("times", "number", false, mj::Value(2147483647), "战斗次数"),
-            p("series", "number", false, mj::Value(1), "代理倍率 -1~10"),
-            p("drops", "object", false, mj::Value::object(), "指定掉落即停 {item_id: qty}"),
-            p("report_to_penguin", "bool", false, mj::Value(false), "上报企鹅数据"),
-        });
         add("Recruit", "公开招募", {
-            p("refresh", "bool", false, mj::Value(false), "刷新三星 Tag"),
-            p("select", "array", true, mj::Value::array(), "点击的 Tag 等级"),
-            p("confirm", "array", true, mj::Value::array(), "确认的 Tag 等级"),
-            p("times", "number", false, mj::Value(0), "招募次数，0=仅计算"),
+            p("refresh", "bool", false, mj::Value(true), "刷新三星 Tag"),
+            p("select", "array", true, [&] {
+                mj::Value a = mj::Value::array();
+                a.push((int64_t)5); a.push((int64_t)4); a.push((int64_t)3);
+                return a;
+            }(), "点击的 Tag 等级"),
+            p("confirm", "array", true, [&] {
+                mj::Value a = mj::Value::array();
+                a.push((int64_t)3); a.push((int64_t)4); a.push((int64_t)5);
+                return a;
+            }(), "确认的 Tag 等级"),
+            p("times", "number", false, mj::Value(4), "招募次数，0=仅计算"),
         });
         add("Infrast", "基建换班", {
             p("mode", "number", false, mj::Value(0), "0默认 10000自定义 20000轮换"),
-            p("facility", "array", true, mj::Value::array(), "设施列表"),
+            p("facility", "array", true, [&] {
+                mj::Value a = mj::Value::array();
+                for (const char* f : { "Control", "Mfg", "Trade", "Power",
+                                       "Reception", "Office", "Training", "Processing" })
+                    a.push(mj::Value(f));
+                return a;
+            }(), "设施列表"),
             p("drones", "string", false, mj::Value("_NotUse"), "无人机用途",
-              { "_NotUse", "Money", "SyntheticJade", "CombatRecord", "PureGold", "OriginStone", "Chip" }),
+              { "_NotUse", "Money", "SyntheticJade", "CombatRecord", "Chip", "PureGold", "OriginStone" }),
             p("filename", "string", false, mj::Value(""), "自定义排班 JSON 路径"),
             p("plan_index", "number", false, mj::Value(0), "自定义排班方案索引"),
             p("continue_training", "bool", false, mj::Value(false), "继续当前专精训练"),
@@ -760,15 +762,32 @@ private:
             p("fiammetta_recovery_enabled", "bool", false, mj::Value(false), "使用菲亚梅塔恢复心情"),
             p("fiammetta_targets", "array", false, mj::Value::array(), "菲亚梅塔指定干员"),
         });
+        add("Fight", "理智作战（刷关卡/掉落统计）", {
+            p("stage", "string", false, mj::Value(""), "关卡名，空=当前/上次"),
+            p("medicine", "number", false, mj::Value(0), "最大理智药数量"),
+            p("stone", "number", false, mj::Value(0), "最大吃石头数量"),
+            p("times", "number", false, mj::Value(2147483647), "战斗次数"),
+            p("series", "number", false, mj::Value(-1), "代理倍率 -1~6（-1=AUTO）"),
+            p("drops", "object", false, mj::Value::object(), "指定掉落即停 {item_id: qty}"),
+            p("report_to_penguin", "bool", false, mj::Value(false), "上报企鹅数据"),
+        });
         add("Mall", "领取信用并购物", {
             p("visit_friends", "bool", false, mj::Value(true), "访问好友基建"),
             p("shopping", "bool", false, mj::Value(true), "购物"),
-            p("buy_first", "array", false, mj::Value::array(), "优先购买"),
-            p("blacklist", "array", false, mj::Value::array(), "黑名单"),
+            p("buy_first", "array", false, [&] {
+                mj::Value a = mj::Value::array();
+                a.push(mj::Value("招聘许可"));
+                return a;
+            }(), "优先购买"),
+            p("blacklist", "array", false, [&] {
+                mj::Value a = mj::Value::array();
+                a.push(mj::Value("加急许可"));
+                return a;
+            }(), "黑名单"),
         });
         add("Award", "领取日常/邮件等奖励", {
             p("award", "bool", false, mj::Value(true), "每日/每周任务奖励"),
-            p("mail", "bool", false, mj::Value(false), "邮件奖励"),
+            p("mail", "bool", false, mj::Value(true), "邮件奖励"),
             p("recruit", "bool", false, mj::Value(false), "每日免费单抽"),
         });
         add("Roguelike", "集成战略（肉鸽）", {
@@ -787,7 +806,7 @@ private:
             p("add_trust", "bool", false, mj::Value(false), "补充低信赖干员"),
             p("ignore_requirements", "bool", false, mj::Value(false), "忽略干员属性要求"),
             p("use_sanity_potion", "bool", false, mj::Value(false), "自动使用理智药"),
-            p("support_unit_usage", "number", false, mj::Value(0), "借助战策略 0不借 1按需 2随机"),
+            p("support_unit_usage", "number", false, mj::Value(0), "借助战策略 0不借 1补漏 2指定助战 3补漏否则随机"),
             p("support_unit_name", "string", false, mj::Value(""), "指定助战干员"),
             p("loop_times", "number", false, mj::Value(1), "循环次数"),
         });
@@ -803,6 +822,9 @@ private:
         });
         add("Custom", "自定义 pipeline 任务", {
             p("task_names", "array", true, mj::Value::array(), "任务名列表"),
+        });
+        add("CloseDown", "关闭游戏客户端", {
+            p("client_type", "string", true, mj::Value("Official"), "客户端版本"),
         });
         return v;
     }

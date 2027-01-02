@@ -426,6 +426,127 @@ public:
         return true;
     }
 
+    // 为新建执行器一次性写入默认任务队列、顺序、勾选与参数（仅在该执行器尚无记录时写入）。
+    static mj::Value default_task_params_for(const std::string& kind,
+                                             const std::string& account_id = "") {
+        mj::Value tasks = mj::Value::object();
+        if (kind == "maa") {
+            mj::Value su = mj::Value::object();
+            su.set("client_type", "Official");
+            su.set("start_game_enabled", true);
+            su.set("account_name_set", !account_id.empty());
+            tasks.set("StartUp", std::move(su));
+
+            mj::Value rc = mj::Value::object();
+            rc.set("times", (int64_t)4);
+            rc.set("refresh", true);
+            rc.set("confirm_3", true);
+            rc.set("confirm_4", true);
+            rc.set("confirm_5", true);
+            rc.set("confirm_6", false);
+            rc.set("select_tags", "5;4;3");
+            tasks.set("Recruit", std::move(rc));
+
+            mj::Value inf = mj::Value::object();
+            inf.set("mode", (int64_t)0);
+            inf.set("drones_idx", (int64_t)0);
+            inf.set("dorm_threshold", (int64_t)30);
+            for (int k = 0; k < (int)kFacilityCount; ++k)
+                inf.set("facility_" + std::to_string(k), true);
+            inf.set("dorm_trust", true);
+            inf.set("reception_message_board", true);
+            inf.set("reception_clue_exchange", true);
+            tasks.set("Infrast", std::move(inf));
+
+            mj::Value fg = mj::Value::object();
+            fg.set("stage", "");
+            fg.set("series", (int64_t)-1);
+            fg.set("times", (int64_t)-1);
+            fg.set("medicine", (int64_t)0);
+            fg.set("stone", (int64_t)0);
+            fg.set("report_to_penguin", false);
+            tasks.set("Fight", std::move(fg));
+
+            mj::Value ml = mj::Value::object();
+            ml.set("visit_friends", true);
+            ml.set("shopping", true);
+            ml.set("only_buy_discount", true);
+            ml.set("reserve_max_credit", (int64_t)300);
+            ml.set("buy_first_str", "招聘许可");
+            ml.set("blacklist_str", "加急许可");
+            tasks.set("Mall", std::move(ml));
+
+            mj::Value aw = mj::Value::object();
+            aw.set("award", true);
+            aw.set("mail", true);
+            aw.set("orundum", true);
+            aw.set("special_access", true);
+            aw.set("recruit", false);
+            aw.set("mining", false);
+            aw.set("sign_in_event", false);
+            tasks.set("Award", std::move(aw));
+        } else if (kind == "src") {
+            mj::Value fb = mj::Value::object();
+            fb.set("redemption_code", false);
+            tasks.set("Freebies", std::move(fb));
+        }
+        return tasks;
+    }
+
+    void seed_executor_defaults(const std::string& exec_id, const std::string& kind,
+                                const std::string& account_id = "") {
+        if (exec_id.empty()) return;
+        std::vector<std::string> queue, checked;
+        if (kind == "maa") {
+            queue = { "StartUp", "Recruit", "Infrast", "Fight", "Mall", "Award" };
+            checked = queue;
+        } else if (kind == "src") {
+            queue = { "Start", "Dungeon", "DailyQuest", "BattlePass",
+                      "Assignment", "Freebies", "Weekly", "DataUpdate", "Ornament" };
+            checked = { "Start", "Dungeon", "DailyQuest", "BattlePass",
+                        "Assignment", "Freebies", "Weekly" };
+        } else {
+            return; // maaend 依赖核心预设 DailyFull，在预设就绪后铺设
+        }
+        auto write_if_absent = [&](const std::string& filename, const std::vector<std::string>& items) {
+            const std::string path = util::data_sub("state") + "\\" + filename;
+            mj::Value obj = mj::Value::object();
+            std::string raw;
+            if (util::read_file(path, raw)) {
+                mj::Value parsed;
+                if (mj::try_parse(raw, parsed) && parsed.is_object()) obj = std::move(parsed);
+            }
+            if (obj.find(exec_id)) return;
+            mj::Value arr = mj::Value::array();
+            for (const auto& s : items) arr.push(s);
+            obj.set(exec_id, std::move(arr));
+            const std::string tmp = path + ".tmp";
+            if (util::write_file(tmp, mj::Value::dump_pretty(obj)))
+                MoveFileExW(util::utf8_to_wide(tmp).c_str(),
+                            util::utf8_to_wide(path).c_str(),
+                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+        };
+        write_if_absent("task-lists.json", queue);
+        write_if_absent("task-order.json", queue);
+        write_if_absent("task-checks.json", checked);
+
+        mj::Value defs = default_task_params_for(kind, account_id);
+        if (defs.is_object() && !defs.members().empty()) {
+            std::lock_guard<std::mutex> lk(tp_mtx_);
+            if (task_params_.find(exec_id) == task_params_.end()
+                || task_params_[exec_id].empty()) {
+                auto& dst = task_params_[exec_id];
+                for (auto& t : defs.members()) {
+                    if (!t.second.is_object()) continue;
+                    for (auto& kv : t.second.members()) dst[t.first][kv.first] = kv.second;
+                }
+                last_tp_save_ = GetTickCount64();
+                tp_pending_ = false;
+                save_task_params_locked();
+            }
+        }
+    }
+
     // 创建执行器：kind + label + account + core（core 为空用默认核心）。
     // 失败原因写进 last_executor_error()，界面据此提示，不再一律报“没有可用核心”。
     std::string create_executor(const std::string& kind, const std::string& label,
@@ -471,6 +592,7 @@ public:
             }
             executors_.emplace(e.id, e);
         }
+        seed_executor_defaults(e.id, e.kind, e.account_id);
         rebind_schedules();
         // 不在这里 spawn：由 start_all() 统一并行启动。
         return e.id;
@@ -1745,18 +1867,30 @@ public:
             return tasks;
         }
         if (kind == "maaend") {
-            auto is_close = [](const std::string& t) {
+            auto rank_of = [&](const std::string& t) -> int {
                 const std::string base = task_base_name(t);
-                return base == "CloseGamePC" || base == "CloseGame";
+                if (base == "LaunchGamePC" || base == "StartGame" || base == "StartGamePC") return 0;
+                if (base == "CloseGamePC" || base == "CloseGame") return 100;
+                return 50;
             };
-            if (!tasks.empty() && !is_close(tasks.back())) {
-                auto it = std::find_if(tasks.begin(), tasks.end(), is_close);
-                if (it != tasks.end()) {  // 存在且不在末位 -> 移到末尾
-                    std::string moved = *it;
-                    tasks.erase(it);
-                    tasks.push_back(std::move(moved));
-                }
-            }
+            std::stable_sort(tasks.begin(), tasks.end(),
+                             [&](const std::string& a, const std::string& b) {
+                                 return rank_of(a) < rank_of(b);
+                             });
+            return tasks;
+        }
+        if (kind == "src") {
+            auto rank_of = [&](const std::string& t) -> int {
+                const std::string base = task_base_name(t);
+                if (base == "Start") return 0;
+                if (base == "Stop") return 100;
+                return 50;
+            };
+            std::stable_sort(tasks.begin(), tasks.end(),
+                             [&](const std::string& a, const std::string& b) {
+                                 return rank_of(a) < rank_of(b);
+                             });
+            return tasks;
         }
         return tasks;
     }
@@ -4257,7 +4391,7 @@ public:
             }
         }
         auto* arr = checks.find(exec_id);
-        if (!arr || !arr->is_array()) return queue;
+        if (!arr || !arr->is_array()) return canonical_task_order(kind, std::move(queue));
         std::vector<std::string> checked;
         std::set<std::string> checked_set;
         for (auto& t : arr->items()) {
@@ -4265,15 +4399,16 @@ public:
             const std::string name = t.as_string();
             if (!name.empty() && checked_set.insert(name).second) checked.push_back(name);
         }
-        std::vector<std::string> tasks;
         if (has_queue) {
+            // task-lists.json 已按用户拖拽后的 task_order_ 落盘，与 Link Start! 保持同序，
+            // 不再用 canonical_task_order 强行覆盖中段顺序。
+            std::vector<std::string> tasks;
             std::set<std::string> emitted;
             for (const auto& t : queue)
                 if (checked_set.count(t) && emitted.insert(t).second) tasks.push_back(t);
-        } else {
-            tasks = checked;
+            return tasks;
         }
-        return canonical_task_order(kind, std::move(tasks));
+        return canonical_task_order(kind, std::move(checked));
     }
 
 private:

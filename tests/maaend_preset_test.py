@@ -222,17 +222,19 @@ def main():
               '"package": "com.hypergryph.endfield"' in cg_txt
               and "cloud.endfield" not in cg_txt, cg_txt[:240])
 
-        # 3) 首次打开无队列：默认按官方 DailyFull 铺设（含顺序/勾选/选项参数）
+        # 3) 首次打开无队列：基于 DailyFull 铺设（ADB 前置 AndroidOpenGame，默认不勾选关游）
         r = run(exe, ["--dump-render", str(sandbox / "default.png"), "executor"])
         check("默认种子渲染退出 0", r.returncode == 0, r.stderr.strip()[-200:])
         lists = json.loads((state / "task-lists.json").read_text(encoding="utf-8"))
         checks = json.loads((state / "task-checks.json").read_text(encoding="utf-8"))
-        check("默认队列为 DailyFull 顺序 20 项（ADB CloseGame 映射）",
-              lists.get(eid) == exp_daily_names, str(lists.get(eid))[:120])
-        exp_daily_enabled = {"CloseGame" if t["name"] == "CloseGamePC" else t["name"]
+        exp_seed_names = ["AndroidOpenGame"] + exp_daily_names
+        check("默认队列为 DailyFull 顺序并前置 AndroidOpenGame（ADB CloseGame 映射）",
+              lists.get(eid) == exp_seed_names, str(lists.get(eid))[:140])
+        exp_seed_enabled = ({"CloseGame" if t["name"] == "CloseGamePC" else t["name"]
                              for t in daily if t.get("enabled", True)}
-        check("默认勾选 16 项（4 项 enabled=false 未勾选）",
-              set(checks.get(eid) or []) == exp_daily_enabled
+                            - {"CloseGame", "CloseGamePC"}) | {"AndroidOpenGame"}
+        check("默认勾选 16 项（前置 AndroidOpenGame，默认不勾选 CloseGame）",
+              set(checks.get(eid) or []) == exp_seed_enabled
               and len(checks.get(eid) or []) == 16, f"{len(checks.get(eid) or [])} checked")
         params = (json.loads((state / "task-params.json").read_text(encoding="utf-8")) or {}).get(eid, {})
         check("默认种子写入官方选项参数",

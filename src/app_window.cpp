@@ -136,9 +136,13 @@ static std::vector<mj::Value> add_builtin_maa_tasks(const std::string& kind,
     static const Builtin extra[] = {
         { "OperProgress", "干员培养" },
         { "UserDataUpdate", "更新数据" },
-        { "DepotMaintain", "库存保持" },
         { "SwitchTheme", "更换主题" },
     };
+    // 内置任务插在 CloseDown 之前，保持关游始终在目录末位。
+    auto close_pos = std::find_if(items.begin(), items.end(), [](const mj::Value& t) {
+        return t.get_str("name", "") == "CloseDown";
+    });
+    size_t insert_at = (size_t)(close_pos - items.begin());
     for (auto& b : extra) {
         bool found = false;
         for (auto& t : items) if (t.get_str("name", "") == b.name) { found = true; break; }
@@ -147,7 +151,8 @@ static std::vector<mj::Value> add_builtin_maa_tasks(const std::string& kind,
         t.set("name", mj::Value(b.name));
         t.set("description", mj::Value(b.description));
         t.set("params", mj::Value::array());
-        items.push_back(std::move(t));
+        items.insert(items.begin() + (ptrdiff_t)insert_at, std::move(t));
+        ++insert_at;
     }
     return items;
 }
@@ -2528,15 +2533,30 @@ void AutoHubWindow::add_task_instance(const std::string& id, const std::string& 
     std::string key = has_type ? next_task_key(id, type) : type;
     list.insert(key);
     auto& order = task_order_[id];
+    auto is_close_task = [](const std::string& item) {
+        std::string bt = task_type_name(item);
+        return bt == "CloseDown" || bt == "CloseGame" || bt == "CloseGamePC" || bt == "Stop";
+    };
     if (key != type) {
         auto pos = std::find_if(order.begin(), order.end(), [&](const std::string& item) {
             return task_type_name(item) == type;
         });
         order.insert(pos == order.end() ? order.end() : pos + 1, key);
+    } else if (std::find(order.begin(), order.end(), key) == order.end()) {
+        if (is_close_task(key)) {
+            order.push_back(key);
+        } else {
+            auto close_pos = std::find_if(order.begin(), order.end(), is_close_task);
+            order.insert(close_pos, key);
+        }
     }
-    task_ui_[id][key]; // 新实例使用面板默认参数；首次绘制时按执行器规则初始化勾选。
+    TaskUiState& st = task_ui_[id][key];
+    st.checked = true;
+    task_ui_init_[id].insert(key);
+    task_checks_[id].insert(key);
     save_task_list();
     save_task_order();
+    save_task_checks();
     set_notice("已添加任务实例：" + type);
 }
 
@@ -3795,39 +3815,144 @@ void AutoHubWindow::page_executor(RECT content) {
     std::string core_version = ex.get_str("core_version", "");
 
     std::vector<mj::Value> all_tasks = catalog_of(kind);
-    // 首次打开 MaaEnd 实例：默认任务列表取官方核心预设「全套日常」(DailyFull)。
+    // 首次打开未建队列的实例：按核心类型初始化合理的默认日常队列与顺序，
+    // 避免全目录（含 CloseDown/Roguelike/Daemon/Stop 等）默认全勾选或顺序倒置。
     // 只在 state/task-lists.json 里该实例还没有记录时初始化一次，之后完全交给用户。
-    // 目录还没就绪（启动首帧的快速快照没有 catalog）时不能烧掉一次性标志，
-    // 否则 MaaEnd 永远没有默认队列，定时也会以「no task list」跳过。
-    if (kind == "maaend" && !task_ui_seeded_[id] && !all_tasks.empty()) {
+    if (!task_ui_seeded_[id] && !all_tasks.empty()) {
         task_ui_seeded_[id] = true;
         if (task_list_.find(id) == task_list_.end()) {
-            // 优先读取 MaaEndCore 官方预设队列「全套日常」(DailyFull)：按官方顺序、
-            // enabled 初态与 option 覆盖值铺设，而不是只按 presets 归属猜勾选。
-            bool applied = false;
-            std::vector<mj::Value> presets = task_presets_of(id);
-            for (const auto& p : presets) {
-                if (p.get_str("name", "") == "DailyFull") {
-                    applied = apply_maaend_preset(id, p, /*notify=*/false);
-                    break;
-                }
+            // 先尝试从磁盘补读（可能已由 Hub::create_executor / CLI 提前写入）
+            load_task_list();
+            load_task_order();
+            load_task_checks();
+        }
+        if (task_list_.find(id) == task_list_.end()) {
+            std::set<std::string> known;
+            for (const auto& t : all_tasks) {
+                std::string nm = t.get_str("name", "");
+                if (!nm.empty()) known.insert(nm);
             }
-            if (!applied) {
-                std::set<std::string> picked;
-                for (auto& t : all_tasks) {
-                    std::string nm = t.get_str("name", "");
-                    auto* ps = t.find("presets");
-                    if (!ps || !ps->is_array()) continue;
-                    for (auto& p : ps->items()) {
-                        if (p.is_string() && p.as_string() == "DailyFull") {
-                            picked.insert(nm);
-                            break;
-                        }
+            if (kind == "maaend") {
+                // 优先读取 MaaEndCore 官方预设队列「全套日常」(DailyFull)：按官方顺序、
+                // enabled 初态与 option 覆盖值铺设，然后做默认调整（不默认勾选关游，
+                // ADB 模式下前置并勾选 AndroidOpenGame）。
+                bool applied = false;
+                std::vector<mj::Value> presets = task_presets_of(id);
+                for (const auto& p : presets) {
+                    if (p.get_str("name", "") == "DailyFull") {
+                        applied = apply_maaend_preset(id, p, /*notify=*/false);
+                        break;
                     }
                 }
-                if (!picked.empty()) {
+                if (applied) {
+                    bool changed = false;
+                    // 默认队列统一不勾选关游任务，交由「完成后」开关管控
+                    for (const char* cg : { "CloseGame", "CloseGamePC" }) {
+                        if (task_checks_[id].erase(cg) > 0) {
+                            task_ui_[id][cg].checked = false;
+                            changed = true;
+                        }
+                    }
+                    // ADB 托管模拟器默认前置并勾选启动游戏
+                    ExecutorEntry ee;
+                    bool adb_exec = hub_->get_executor(id, ee)
+                        && (!ee.emulator_id.empty()
+                            || ee.connect.get_str("mode", "") == "adb"
+                            || ee.config.get_path_str("connect.mode", "") == "adb");
+                    if (adb_exec && known.count("AndroidOpenGame")
+                        && !task_list_[id].count("AndroidOpenGame")) {
+                        task_list_[id].insert("AndroidOpenGame");
+                        task_order_[id].insert(task_order_[id].begin(), "AndroidOpenGame");
+                        task_checks_[id].insert("AndroidOpenGame");
+                        TaskUiState st;
+                        st.checked = true;
+                        task_ui_[id]["AndroidOpenGame"] = std::move(st);
+                        task_ui_init_[id].insert("AndroidOpenGame");
+                        changed = true;
+                    }
+                    if (changed) {
+                        save_task_list();
+                        save_task_order();
+                        save_task_checks();
+                    }
+                } else {
+                    std::vector<std::string> order;
+                    std::set<std::string> picked;
+                    for (auto& t : all_tasks) {
+                        std::string nm = t.get_str("name", "");
+                        auto* ps = t.find("presets");
+                        if (!ps || !ps->is_array()) continue;
+                        for (auto& p : ps->items()) {
+                            if (p.is_string() && p.as_string() == "DailyFull") {
+                                if (picked.insert(nm).second) order.push_back(nm);
+                                break;
+                            }
+                        }
+                    }
+                    if (!order.empty()) {
+                        order = Hub::canonical_task_order("maaend", std::move(order));
+                        task_list_[id] = picked;
+                        task_order_[id] = order;
+                        save_task_order();
+                        save_task_list();
+                    }
+                }
+            } else if (kind == "maa") {
+                static const char* kDefaultMaa[] = {
+                    "StartUp", "Recruit", "Infrast", "Fight", "Mall", "Award"
+                };
+                std::vector<std::string> order;
+                std::set<std::string> picked;
+                for (const char* nm : kDefaultMaa) {
+                    if (known.count(nm) && picked.insert(nm).second) order.push_back(nm);
+                }
+                if (!order.empty()) {
                     task_list_[id] = picked;
+                    task_order_[id] = order;
+                    if (task_checks_.find(id) == task_checks_.end()) {
+                        task_checks_[id] = picked;
+                        save_task_checks();
+                    }
+                    save_task_order();
                     save_task_list();
+                    ExecutorEntry ee;
+                    hub_->get_executor(id, ee);
+                    mj::Value defs = Hub::default_task_params_for("maa", ee.account_id);
+                    for (auto& t : defs.members()) {
+                        if (!t.second.is_object()) continue;
+                        if (!hub_->task_params(id, t.first).members().empty()) continue;
+                        for (auto& kv : t.second.members())
+                            hub_->set_task_param(id, t.first, kv.first, kv.second);
+                    }
+                }
+            } else if (kind == "src") {
+                static const char* kDefaultSrc[] = {
+                    "Start", "Dungeon", "DailyQuest", "BattlePass",
+                    "Assignment", "Freebies", "Weekly", "DataUpdate", "Ornament"
+                };
+                static const char* kDefaultSrcChecked[] = {
+                    "Start", "Dungeon", "DailyQuest", "BattlePass",
+                    "Assignment", "Freebies", "Weekly"
+                };
+                std::vector<std::string> order;
+                std::set<std::string> picked, checked;
+                for (const char* nm : kDefaultSrc) {
+                    if (known.count(nm) && picked.insert(nm).second) order.push_back(nm);
+                }
+                for (const char* nm : kDefaultSrcChecked) {
+                    if (picked.count(nm)) checked.insert(nm);
+                }
+                if (!order.empty()) {
+                    task_list_[id] = picked;
+                    task_order_[id] = order;
+                    if (task_checks_.find(id) == task_checks_.end()) {
+                        task_checks_[id] = checked;
+                        save_task_checks();
+                    }
+                    save_task_order();
+                    save_task_list();
+                    if (hub_->task_params(id, "Freebies").members().empty())
+                        hub_->set_task_param(id, "Freebies", "redemption_code", mj::Value(false));
                 }
             }
         }
@@ -4082,9 +4207,9 @@ void AutoHubWindow::page_executor(RECT content) {
         std::string type = task_type_name(name);
         TaskUiState& ui = task_ui_[id][name];
         if (task_ui_init_[id].insert(name).second) {
-            // 没有勾选记录 = 首次使用该执行器，官方行为是新任务默认勾选
+            // 缺失勾选记录时不默认全选，避免把关游戏/肉鸽/停止等任务误勾上
             auto cit = task_checks_.find(id);
-            ui.checked = cit == task_checks_.end() || cit->second.count(name) > 0;
+            ui.checked = cit != task_checks_.end() && cit->second.count(name) > 0;
         }
         if (y + item_h < list_top) { y += item_h; continue; }
         if (y + item_h - 1 > list_bottom) break;
@@ -4341,7 +4466,7 @@ void AutoHubWindow::page_executor(RECT content) {
         if (sel_type == "StartUp") {
             // 这些增强项尚未接入 MaaAdapter，明确禁用，避免“保存但无效”的伪控件。
             for (const char* key : { "mumu_extras", "mumu_bridge", "ld_extras", "ld_manual_index" })
-                gui_.set_control_disabled((id + ":StartUp:" + key).c_str(), true);
+                gui_.set_control_disabled((id + ":" + sel_task + ":" + key).c_str(), true);
         }
         if (kind == "maa" && sel_type == "UserDataUpdate") {
             gui_.text_clipped({ rx, pctx.y, right_col.right, pctx.y + 20 },
@@ -4356,14 +4481,16 @@ void AutoHubWindow::page_executor(RECT content) {
             pctx.y += 22;
             // 副本也使用专用面板；保留完整 key 区分控件与配置。
             panel_user_data_update(pctx);
+        } else if (kind == "maa" && sel_type == "DepotMaintain") {
+            gui_.text_clipped({ rx, pctx.y, right_col.right, pctx.y + 20 },
+                              L"库存保持暂未支持，运行时跳过",
+                              gui_.theme.warn, gui_.font_small);
+            pctx.note_bottom(pctx.y + 20);
+            pctx.y += 24;
+            gui_.tip_line(rx, pctx.y, RC_RIGHT, L"该任务尚未接入核心，当前无可生效配置项");
+            pctx.note_bottom(pctx.y + 16);
+            pctx.y += 20;
         } else {
-            if (kind == "maa" && sel_type == "DepotMaintain") {
-                gui_.text_clipped({ rx, pctx.y, right_col.right, pctx.y + 20 },
-                                  L"库存保持暂未支持，运行时跳过",
-                                  gui_.theme.warn, gui_.font_small);
-                pctx.note_bottom(pctx.y + 20);
-                pctx.y += 22;
-            }
             draw_task_panel(pctx, &specs);
         }
         // 面板三态与任务勾选共用同一规则：Once 只覆盖本次运行，原始 bool 不得变 false。
@@ -4403,7 +4530,7 @@ void AutoHubWindow::page_executor(RECT content) {
 
     // 中列 Grid.Row=1：常规设置 / 高级设置（仅对拆分为两页的任务显示，避免无效切换）
     {
-        if (task_has_advanced(sel_type) && !sel_type.empty()) {
+        if (has_adv) {
             int gh = gui_.option_strip(("tg-" + id + "-" + sel_task).c_str(),
                                        { RC_LEFT, TG_TOP, RC_RIGHT, TG_TOP + TG_H },
                                        { L"\u5e38\u89c4\u8bbe\u7f6e", L"\u9ad8\u7ea7\u8bbe\u7f6e" },
@@ -13202,10 +13329,10 @@ std::vector<std::pair<std::string, mj::Value>> AutoHubWindow::collect_checked_st
                 once = tit->second.once;
                 for (auto& kv : tit->second.params) params.set(kv.first, kv.second);
             } else {
-                checked = (cit == task_checks_.end() || cit->second.count(key) > 0);
+                checked = (cit != task_checks_.end() && cit->second.count(key) > 0);
             }
         } else {
-            checked = (cit == task_checks_.end() || cit->second.count(key) > 0);
+            checked = (cit != task_checks_.end() && cit->second.count(key) > 0);
         }
         if (!checked && !once) continue;
         params = Hub::resolve_once_params(params);
